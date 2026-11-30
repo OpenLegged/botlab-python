@@ -19,7 +19,14 @@ from botlab._project import (
     python_release_project_digest,
     validate_compiled_plan,
 )
-from botlab._release import create_release_package
+from botlab._release import (
+    COMPILED_ATTACHMENT_ENTRY,
+    EXPORT_MANIFEST_ENTRY,
+    PROJECT_ARCHIVE_ENTRY,
+    WORKSPACE_ARCHIVE_MANIFEST,
+    create_release_package,
+)
+from tests.conftest import read_release_package
 
 # Packaging validates model bytes when the optional `onnx` dependency is
 # installed, so fixtures must be a real (minimal) model, not placeholder bytes.
@@ -157,33 +164,61 @@ def test_digest_matches_js_stringify():
 
 def test_create_release_package_roundtrip(project_dir: Path):
     project = load_project(project_dir)
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    names = archive.namelist()
-    assert "release.json" in names
-    assert "project/main.py" in names
-    assert "project/controller.py" in names
-    assert "project/robot.preset.yaml" in names
-    assert "assets/models/policy.onnx" in names if False else True
-    config = json.loads(archive.read("release.json"))
-    assert config["format"] == "botlab-release"
-    assert config["version"] == 3
-    assert config["runtime"] == "python"
-    assert config["project"]["assetBase"] == "project"
-    assert "assets/robot/scene.xml" in config["project"]["assetPaths"]
-    compiled = config["project"]["compiledController"]
-    assert compiled["kind"] == "policy-controller-plan"
-    assert compiled["runtime"]["abi"] == 1
-    # the ONNX model travels in assets/
-    assert any(a["name"] == "policy.onnx" for a in config["assets"])
-    # the robot XML stays project-relative (resolved via /project/)
-    robot = next(r for r in config["project"]["manifest"]["resources"] if r["kind"] == "robot")
-    assert robot["source"] == "assets/robot/scene.xml"
-    # every packaged asset entry is present in the archive with a good digest
-    for asset in config["assets"]:
-        data = archive.read(asset["path"])
-        assert hashlib.sha256(data).hexdigest() == asset["integrity"]["digest"]
-        assert asset["integrity"]["byteLength"] == len(data)
+    package = create_release_package(project, metadata={"name": "Test Duck", "author": "  ", "note": 7})
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        assert outer.namelist() == [EXPORT_MANIFEST_ENTRY, PROJECT_ARCHIVE_ENTRY, COMPILED_ATTACHMENT_ENTRY]
+        compiled_bytes = outer.read(COMPILED_ATTACHMENT_ENTRY)
+    release = read_release_package(package)
+
+    # export.json: the two other entries by size and digest; blank or non-string
+    # metadata is dropped rather than shipped as an empty label.
+    export = release["export"]
+    assert export["format"] == "botlab-export"
+    assert export["version"] == 1
+    assert export["metadata"] == {"name": "Test Duck"}
+    archive = release["archive"]
+
+    def integrity(data: bytes) -> dict:
+        return {
+            "algorithm": "SHA-256",
+            "byteLength": len(data),
+            "digest": hashlib.sha256(data).hexdigest(),
+        }
+
+    assert export["project"] == {"path": PROJECT_ARCHIVE_ENTRY, "integrity": integrity(archive)}
+    assert export["compiled"] == {"path": COMPILED_ATTACHMENT_ENTRY, "integrity": integrity(compiled_bytes)}
+
+    # compiled.json: the plan, the manifest it was compiled from and the
+    # revision (= digest of the archive) the player pins it to.
+    compiled = release["compiled"]
+    assert compiled["revision"] == export["project"]["integrity"]["digest"]
+    assert compiled["manifest"] == project.manifest
+    controller = compiled["compiledController"]
+    assert controller["kind"] == "policy-controller-plan"
+    assert controller["runtime"]["abi"] == 1
+    assert controller["projectDigest"] == project.project_digest
+
+    # project.botlab.zip (botlab-project v2): text entries are exactly the
+    # project's text files; assets/ holds the declared resources at their
+    # project-relative paths, listed with source === path.
+    workspace = release["workspace"]
+    assert (workspace["format"], workspace["version"]) == ("botlab-project", 2)
+    assert (workspace["runtime"], workspace["entry"]) == ("botlab-python", "main.py")
+    entries = release["entries"]
+    assert set(entries) == {WORKSPACE_ARCHIVE_MANIFEST, *project.files, "assets/robot/scene.xml", "assets/models/policy.onnx"}
+    for path, text in project.files.items():
+        assert entries[path].decode("utf-8") == text
+    assert entries["assets/models/policy.onnx"] == IDENTITY_ONNX
+    assert {asset["path"] for asset in workspace["assets"]} == {"assets/robot/scene.xml", "assets/models/policy.onnx"}
+    model = next(asset for asset in workspace["assets"] if asset["role"] == "model")
+    assert model == {
+        "resourceId": "assets/models/policy.onnx",
+        "source": "assets/models/policy.onnx",
+        "path": "assets/models/policy.onnx",
+        "name": "policy.onnx",
+        "mimeType": "application/octet-stream",
+        "role": "model",
+    }
 
 
 def test_validate_compiled_plan_rejects_unknown_nodes():
@@ -216,8 +251,9 @@ def test_validate_compiled_plan_requires_single_action_hook():
         validate_compiled_plan(plan, manifest)
 
 
-def test_modify_hook_project_travels_as_sources(tmp_path: Path):
-    """modify=... projects ship without compiledController (Pyodide runtime)."""
+def test_modify_hook_project_has_no_release_package(tmp_path: Path):
+    """modify=... needs a live Python runtime (the editor runs it in Pyodide,
+    `botlab run --native` locally); the release embeds a plan only."""
     (tmp_path / "controller.py").write_text(
         CONTROLLER.replace(
             "action = actor(observation).action()",
@@ -239,17 +275,11 @@ def test_modify_hook_project_travels_as_sources(tmp_path: Path):
     project = load_project(tmp_path)
     assert project.plan_has_modifier is True
     assert project.compiled_plan is None
-    # manifest + sources still travel (the embed runtime runs main.py itself)
     assert project.manifest["project"]["name"] == "Test Duck"
     assert "controller.py" in project.files
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    config = json.loads(archive.read("release.json"))
-    assert "compiledController" not in config["project"]
-    assert "project/controller.py" in archive.namelist()
-    # digest still covers manifest + sources
-    assert config["project"]["projectDigest"] == project.project_digest
+    with pytest.raises(BotLabError, match=r"Signal\.action\(modify=\.\.\.\)"):
+        create_release_package(project)
 
 
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
@@ -384,11 +414,10 @@ def test_nested_config_project_reads_yaml_declarations(nested_config_project: Pa
     }
     assert "assets/robot/scene.xml" in project.asset_paths
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    names = archive.namelist()
-    assert "project/config/runtime.yaml" in names
-    assert "project/config/parameters.yaml" in names
+    # config/*.yaml travel as text entries under their own project path
+    release = read_release_package(create_release_package(project))
+    assert release["entries"]["config/runtime.yaml"] == RUNTIME_YAML.encode("utf-8")
+    assert release["entries"]["config/parameters.yaml"] == PARAMETERS_YAML.encode("utf-8")
 
 
 def test_nested_python_package_is_collected_and_evicted(tmp_path: Path):
@@ -493,6 +522,22 @@ def test_project_digest_pinned_with_browser_publisher():
     assert python_release_project_digest(manifest, files) == PINNED_DIGEST_HEX
 
 
+def test_project_digest_matches_the_shared_vectors():
+    """The vectors BotLab's build-embed.test.mjs and pythonRelease.test.ts
+    replay (mirrored by scripts/sync_sdk.py): all three digest copies must
+    answer alike."""
+    vectors = json.loads(
+        (Path(__file__).resolve().parent / "fixtures" / "project-digest-vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(vectors["cases"]) >= 2
+    for vector in vectors["cases"]:
+        digest = python_release_project_digest(vector["manifest"], vector["files"])
+        assert digest == vector["digest"], vector["name"]
+    assert vectors["cases"][0]["digest"] == PINNED_DIGEST_HEX
+
+
 @pytest.mark.parametrize("path", [
     "results/run.1/output.json", "results/botlab/01.2/2-result.json",
     "results/123/0.json", "results/output.json",
@@ -526,11 +571,9 @@ def test_runtime_results_do_not_change_release_sources_or_digest(project_dir):
         assert loaded.files == original.files
         assert loaded.project_digest == original.project_digest
         assert loaded.compiled_plan == original.compiled_plan
-        with zipfile.ZipFile(io.BytesIO(create_release_package(loaded))) as archive:
-            assert not any(name.startswith("project/results/") for name in archive.namelist())
-            config = json.loads(archive.read("release.json"))
-            assert config["project"]["projectDigest"] == original.project_digest
-            assert config["project"]["compiledController"]["projectDigest"] == original.project_digest
+        release = read_release_package(create_release_package(loaded))
+        assert not any(name.startswith("results/") for name in release["entries"])
+        assert release["compiled"]["compiledController"]["projectDigest"] == original.project_digest
 
 
 @pytest.mark.parametrize(("path", "content"), [
@@ -551,8 +594,8 @@ def test_ordinary_or_invalid_result_json_remains_release_input(project_dir, path
     target.write_text(content)
     loaded = load_project(project_dir)
     assert loaded.files[path] == content
-    with zipfile.ZipFile(io.BytesIO(create_release_package(loaded))) as archive:
-        assert archive.read(f"project/{path}").decode() == content
+    release = read_release_package(create_release_package(loaded))
+    assert release["entries"][path] == content.encode("utf-8")
     target.write_text(content + "\n")
     assert load_project(project_dir).project_digest != loaded.project_digest
 

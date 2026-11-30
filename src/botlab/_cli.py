@@ -9,9 +9,10 @@
   read-only ``?ws=`` viewer of the running simulation. ``--headless`` runs
   natively without a viewer or HTTP server.
 - ``botlab build [PROJECT_DIR]`` — export release.zip locally (no server, no
-  upload); the same package the platform's ``/d/<id>/`` demos are served from.
-  ``--site <dir>`` assembles a self-contained static site around it instead
-  (push the directory to GitHub Pages and the demo runs from any sub-path).
+  upload): a ``botlab-export`` package, the same one the BotLab editor writes
+  when you download a release package. ``--site <dir>`` assembles a
+  self-contained static site around it instead (push the directory to GitHub
+  Pages and the demo runs from any sub-path).
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   UI snapshot tools, and the bundled docs location.
 
@@ -54,7 +55,10 @@ def _print_project_summary(project) -> None:
             f"{len(project.compiled_plan['edges'])} edges (compiled, no Python at runtime)"
         )
     else:
-        print("[botlab] plan: runs via in-browser Pyodide (project uses Signal.action(modify=...))")
+        print(
+            "[botlab] plan: Signal.action(modify=...) keeps the project in Python — the editor "
+            "runs it in Pyodide, but it has no compiled plan and cannot be built into a release"
+        )
 
 
 def _set_verbose(args: argparse.Namespace) -> None:
@@ -180,13 +184,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # land on reload. `--browser` spells the default out explicitly.
     if args.report:
         raise BotLabError("--report only applies to native runs, not the editor debug loop.")
-    package = build_debug_release(project)
-    provider = DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
-    if os.environ.get("BOTLAB_VERBOSE"):
-        print(
-            f"[botlab] debug release: {len(package)} bytes in memory (no zip written) — "
-            "edit the project, reload the page, the release rebuilds"
-        )
+    # A modify= project has no compiled plan and therefore no release package
+    # (the embed only runs compiled plans); the editor still executes it in
+    # Pyodide, so the loop serves on without one.
+    provider = None
+    if project.compiled_plan is not None:
+        package = build_debug_release(project)
+        provider = DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
+        if os.environ.get("BOTLAB_VERBOSE"):
+            print(
+                f"[botlab] debug release: {len(package)} bytes in memory (no zip written) — "
+                "edit the project, reload the page, the release rebuilds"
+            )
     if args.no_server:
         return 0
     from .hil import HilHost
@@ -219,7 +228,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
-    """Export the project as a BotLab release.zip (local, no upload)."""
+    """Export the project as a BotLab release package (local, no upload)."""
     project_dir = Path(args.project_dir or ".").resolve()
     project = load_project(project_dir)
     package = create_release_package(
@@ -229,7 +238,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
     if args.site:
         from ._site import build_site_directory
 
-        stats = build_site_directory(project_dir, package, Path(args.site).resolve())
+        stats = build_site_directory(package, Path(args.site).resolve())
         print(
             f"[botlab] wrote {stats['out_dir']} ({stats['files']} files, "
             f"{stats['total_bytes']} bytes) for project {stats['project']!r}"
@@ -248,7 +257,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 def _cmd_validate(args: argparse.Namespace) -> int:
     project = load_project(Path(args.project_dir or ".").resolve())
     package = create_release_package(project, metadata={"name": project.manifest["project"]["name"]})
-    print(f"OK: {project.manifest['project']['name']} — release.zip would be {len(package)} bytes")
+    print(f"OK: {project.manifest['project']['name']} — release package would be {len(package)} bytes")
     return 0
 
 
@@ -551,10 +560,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     build = subparsers.add_parser(
         "build",
-        help="export the project as release.zip (default: <project>/release.zip)",
+        help="export the project as a BotLab release package (default: <project>/release.zip)",
     )
     build.add_argument("project_dir", nargs="?", default=".", help="project directory (default: cwd)")
-    build.add_argument("--out", help="output path for release.zip (default: <project>/release.zip)")
+    build.add_argument("--out", help="output path for the release package (default: <project>/release.zip)")
     build.add_argument(
         "--site",
         help="also assemble a self-contained static site directory at this path "

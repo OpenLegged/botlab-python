@@ -396,9 +396,10 @@ def _load_project(project_dir: Path) -> LoadedProject:
             "Simulation.run(PolicyController(...))."
         )
 
-    # A modify() hook needs a live Python runtime, which the embed runtime
-    # provides via Pyodide when the package carries no compiled controller:
-    # sources + manifest travel, the plan does not.
+    # A modify() hook needs a live Python runtime: the editor debug loop runs
+    # it in Pyodide and `botlab run --native` runs it locally. The release
+    # package embeds a compiled plan only, so such a project is not packaged
+    # (create_release_package refuses it).
     compiled_plan = None if has_modifier else plan
 
     digest = python_release_project_digest(manifest, source_files)

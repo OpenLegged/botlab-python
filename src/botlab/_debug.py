@@ -139,19 +139,12 @@ def _main(argv: list[str]) -> int:
         os.dup2(2, 1)
         project = load_project(project_dir)
         package = build_debug_release(project)
-        if os.environ.get("BOTLAB_VERBOSE"):
-            if project.compiled_plan is not None:
-                print(
-                    f"[botlab] plan: {len(project.compiled_plan['nodes'])} nodes, "
-                    f"{len(project.compiled_plan['edges'])} edges (compiled, no Python at runtime)",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    "[botlab] plan: runs via in-browser Pyodide "
-                    "(project uses Signal.action(modify=...))",
-                    file=sys.stderr,
-                )
+        if os.environ.get("BOTLAB_VERBOSE") and project.compiled_plan is not None:
+            print(
+                f"[botlab] plan: {len(project.compiled_plan['nodes'])} nodes, "
+                f"{len(project.compiled_plan['edges'])} edges (compiled, no Python at runtime)",
+                file=sys.stderr,
+            )
         _write_all(package_fd, package)
         return 0
     finally:

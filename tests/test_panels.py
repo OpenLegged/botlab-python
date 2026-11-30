@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import io
-import json
-import zipfile
 from dataclasses import replace
 
 import pytest
@@ -15,6 +12,7 @@ from botlab._debug import build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import create_release_package
+from tests.conftest import read_release_package
 
 DEFAULT_PANELS = {
     "watch": None,
@@ -76,21 +74,21 @@ def panels_project(project_dir):
     return project_dir
 
 
-def _package_config(package):
-    with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        return json.loads(archive.read("release.json"))
+def _published_manifest(package) -> dict:
+    """The manifest a package carries (compiled.json), read the way the player does."""
+    return read_release_package(package)["compiled"]["manifest"]
 
 
 def test_declared_panels_are_in_manifest_debug_and_release(panels_project):
     project = load_project(panels_project)
     assert project.manifest["panels"] == EXPECTED_PANELS
     for package in (build_debug_release(project), create_release_package(project)):
-        published = _package_config(package)["project"]
-        assert published["manifest"]["panels"] == EXPECTED_PANELS
-        assert published["projectDigest"] == python_release_project_digest(
-            project.manifest, project.files
+        release = read_release_package(package)
+        assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
+        assert release["compiled"]["compiledController"]["projectDigest"] == (
+            python_release_project_digest(project.manifest, project.files)
         )
-        assert "config/curves.yaml" in {entry["path"] for entry in published["files"]}
+        assert "config/curves.yaml" in release["entries"]
 
 
 def test_panels_do_not_change_control_plan(project_dir):
@@ -122,8 +120,8 @@ def test_cli_commands_accept_declared_panels(panels_project, command):
         args.append("--no-server")
     assert main(args) == 0
     if command == "build":
-        config = _package_config((panels_project / "release.zip").read_bytes())
-        assert config["project"]["manifest"]["panels"] == EXPECTED_PANELS
+        manifest = _published_manifest((panels_project / "release.zip").read_bytes())
+        assert manifest["panels"] == EXPECTED_PANELS
 
 
 def test_native_host_copies_panel_metadata():
