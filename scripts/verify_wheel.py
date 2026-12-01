@@ -27,7 +27,7 @@ sim.run(create_controller(sim))
 CONTROLLER = '''from botlab import PolicyController, Robot, constant, project
 
 project("Wheel Acceptance", control_hz=50, physics_hz=200)
-robot = Robot("robot.xml", config={
+robot = Robot("assets/robot.xml", config={
     "actionDimension": 1,
     "jointQposOffset": 7,
     "jointQvelOffset": 6,
@@ -177,8 +177,11 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("botlab ui status did not report both real entrypoints")
         project = out / "project"
         project.mkdir()
+        # The release archive classifies by prefix: binary resources (the robot
+        # MJCF included) must live under assets/, project text files outside it.
+        (project / "assets").mkdir()
         for name, content in (("main.py", MAIN), ("controller.py", CONTROLLER),
-                              ("robot.xml", MJCF)):
+                              ("assets/robot.xml", MJCF)):
             (project / name).write_text(content, encoding="utf-8")
         run("validate", [str(cli), "validate", str(project)])
         steps_env = {"BOTLAB_STEPS": "30"}
