@@ -249,15 +249,22 @@ class TestDescriptorEngine:
 
     def test_decode_and_observations(self):
         engine = self.engine()
+        ball = {"soccer_ball": {"position_world_m": [1, 2, 3], "linear_velocity_world_m": [0, 0, 0]}}
         snapshot = {"policy_state_code": 2, "policy_state_steps": 7, "position_world_m": [1, 2, 3],
                     "orientation_wxyz": [1, 0, 0, 0], "base_velocity": [0] * 6,
-                    "effective_parameters": {"forward_velocity": 0.1}}
+                    "effective_parameters": {"forward_velocity": 0.1}, "world_bodies": ball}
         state = engine.decode_state(snapshot)
         assert state["policy_state"] == "SIT"
+        # The browser publishes declared scene bodies to privileged observers
+        # only; the middleware passes the section through untouched (null when
+        # not published) instead of deriving anything from it.
+        assert state["world_bodies"] == ball
         observations = engine.observations(state)
         assert observations["base_pose"]["frame"] == "world"
         assert observations["policy"] == {"code": 2, "name": "SIT", "steps": 7}
+        assert observations["world_bodies"] == ball
         assert engine.decode_state({"policy_state_code": 99})["policy_state"] == "UNKNOWN"
+        assert engine.observations({"policy_state_code": 99})["world_bodies"] is None
         assert engine.state_available({"policy_state_code": 0}) is True
         assert engine.state_available({}) is False
 

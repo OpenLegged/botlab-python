@@ -169,6 +169,49 @@ def test_native_run_rejects_nonexistent_robot_source(tmp_path: Path):
     assert "was not found" in (result.stderr + result.stdout)
 
 
+def _declare_observation(project: Path, body: str) -> Path:
+    controller = project / "controller.py"
+    controller.write_text(
+        controller.read_text(encoding="utf-8")
+        .replace(
+            "from botlab import Controller, Robot, project\n",
+            "from botlab import Controller, Robot, declare_observation, observation_profile, project\n",
+        )
+        .replace(
+            'project("Pendulum Smoke", control_hz=50, physics_hz=200)\n',
+            'project("Pendulum Smoke", control_hz=50, physics_hz=200)\n'
+            f'declare_observation(observation_profile(bodies=["{body}"]))\n',
+        ),
+        encoding="utf-8",
+    )
+    return project
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_native_run_accepts_an_observation_body_that_is_in_the_model(tmp_path: Path):
+    result = _run_native(_declare_observation(_pendulum_project(tmp_path), "pole"), "BOTLAB_STEPS=3")
+    assert result.returncode == 0, result.stderr
+    assert "completed 3 control steps" in result.stderr
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_native_run_rejects_an_observation_body_missing_from_the_model(tmp_path: Path):
+    # The browser bridge fails registration with the same message; the native
+    # runner composes robots only, so a scene body (the soccer ball) cannot
+    # exist here and the startup error says so instead of running without it.
+    result = _run_native(_declare_observation(_pendulum_project(tmp_path), "soccer_ball"), "BOTLAB_STEPS=3")
+    assert result.returncode != 0
+    assert 'observation body "soccer_ball" was not found in the composed scene' in result.stderr
+    assert "composes robots only" in result.stderr
+    assert "completed" not in result.stderr
+
+
 def _ui_snapshot_present() -> bool:
     from botlab._server import ui_snapshot_dir
 

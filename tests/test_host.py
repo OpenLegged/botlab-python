@@ -119,6 +119,84 @@ def test_declaration_channel_closes_after_finish(session):
         session.declare_resource("model", "M", "assets/models/a.onnx", None, None, {})
 
 
+OBSERVATION = {"schema": "botlab.observation.profile.v1", "bodies": ["soccer_ball"]}
+
+
+def _declare_robot_and_project(session):
+    session.declare_resource(
+        "robot", "Robot", "assets/robot/scene.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    session.declare_project("P", None, None, {})
+
+
+def test_manifest_carries_observation_declaration(session):
+    """The declaration travels in the manifest (the browser checks the body
+    names against its composed scene); the native runtime reads the same
+    entry through its flat manifest."""
+    _declare_robot_and_project(session)
+    session.declare_observation({**OBSERVATION, "bodies": ["soccer_ball", "goal_net"]})
+    expected = {"schema": "botlab.observation.profile.v1", "worldBodies": ["soccer_ball", "goal_net"]}
+    assert session.project_manifest("Fallback")["observation"] == expected
+    session.finish_declaration()
+    assert _host.project_state().manifest()["observation"] == expected
+    _host.end_project_declaration()
+
+
+def test_manifest_without_observation_has_no_key(session):
+    _declare_robot_and_project(session)
+    assert "observation" not in session.project_manifest("Fallback")
+    assert "observation" not in _host.project_state().manifest()
+    _host.end_project_declaration()
+
+
+def test_declare_observation_requires_project_first(session):
+    with pytest.raises(BotLabError, match=r"requires project\(\) first"):
+        session.declare_observation(OBSERVATION)
+
+
+def test_declare_observation_only_once(session):
+    _declare_robot_and_project(session)
+    session.declare_observation(OBSERVATION)
+    with pytest.raises(BotLabError, match="can only be called once"):
+        session.declare_observation(OBSERVATION)
+
+
+def test_declare_observation_after_finish_rejected(session):
+    _declare_robot_and_project(session)
+    session.finish_declaration()
+    with pytest.raises(BotLabError, match="being applied"):
+        session.declare_observation(OBSERVATION)
+    _host.end_project_declaration()
+
+
+# Same cases as BotLab's observationDeclaration.test.ts: no aliases, no
+# silent fixes — the message is what the browser compile would print.
+@pytest.mark.parametrize(("observation", "message"), [
+    (None, "must be a mapping"),
+    (["soccer_ball"], "must be a mapping"),
+    ({"schema": "botlab.observation.profile.v2", "bodies": ["soccer_ball"]},
+     'schema must be "botlab.observation.profile.v1"'),
+    ({"schema": "botlab.observation.profile.v1", "bodies": ["soccer_ball"], "feedback": True},
+     'unknown field "feedback"'),
+    ({"schema": "botlab.observation.profile.v1", "world_bodies": ["soccer_ball"]},
+     'unknown field "world_bodies"'),
+    ({"schema": "botlab.observation.profile.v1", "bodies": []}, "non-empty array"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": "soccer_ball"}, "non-empty array"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": [f"body-{i}" for i in range(17)]},
+     "exceeds 16 entries"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": [""]}, r"bodies\[0\]"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": [" soccer_ball "]}, r"bodies\[0\]"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": [17]}, r"bodies\[0\]"),
+    ({"schema": "botlab.observation.profile.v1", "bodies": ["soccer_ball", "soccer_ball"]},
+     'repeats "soccer_ball"'),
+])
+def test_invalid_observation_declarations(session, observation, message):
+    _declare_robot_and_project(session)
+    with pytest.raises(BotLabError, match=message):
+        session.declare_observation(observation)
+
+
 def test_json_value_normalizes_integer_floats_and_rejects_nan():
     with pytest.raises(BotLabError, match="finite"):
         _host._json_value(float("nan"), "x")
@@ -235,6 +313,44 @@ def test_read_config_feeds_every_declaration_chain(project_dir):
         _host.read_project_file("config/missing.yaml")
     session.finish_declaration()
     _host.end_project_declaration()
+
+
+def test_read_config_feeds_observation_declaration(project_dir):
+    """declare_observation(observation_profile(**read_config(...))) through the
+    vendored SDK: the project manifest carries the profile, which is what the
+    browser checks against its composed scene when the release is applied."""
+    from botlab._project import load_project
+
+    config = project_dir / "config"
+    config.mkdir()
+    (config / "runtime.yaml").write_text("name: Ball Demo\n", encoding="utf-8")
+    (config / "observation.yaml").write_text("bodies: [soccer_ball]\n", encoding="utf-8")
+    (project_dir / "controller.py").write_text(
+        "from botlab import (Model, PolicyController, Robot, concat, declare_observation,\n"
+        "                    observation_profile, project, read_config)\n"
+        "\n"
+        'project(**read_config("config/runtime.yaml"))\n'
+        'robot = Robot("assets/robot/scene.xml", preset="robot.preset.yaml")\n'
+        'actor = Model("assets/models/policy.onnx")\n'
+        'declare_observation(observation_profile(**read_config("config/observation.yaml")))\n'
+        "\n"
+        "\n"
+        "def create_controller(sim):\n"
+        "    observation = concat([\n"
+        "        robot.projected_gravity(),\n"
+        "        robot.joint_position(default=robot.default_angles),\n"
+        "    ])\n"
+        "    action = actor(observation).action()\n"
+        "    control = robot.default_angles + robot.action_scale * action[robot.motor_order]\n"
+        "    return PolicyController(robot, control=control)\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_project(project_dir)
+    assert loaded.manifest["project"]["name"] == "Ball Demo"
+    assert loaded.manifest["observation"] == {
+        "schema": "botlab.observation.profile.v1", "worldBodies": ["soccer_ball"],
+    }
 
 
 def test_localized_parameter_labels():
