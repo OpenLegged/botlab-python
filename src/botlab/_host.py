@@ -295,6 +295,7 @@ class HostSession:
         self._observation: dict | None = None
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
+        self._has_custom_controller = False
         self._declaration_closed = False
 
     def finish_declaration(self) -> None:
@@ -391,6 +392,12 @@ class HostSession:
     def register_policy_controller(self, plan, modifier=None):
         self._policy_controller_plan = _json_value(plan, "policy controller plan")
         self._plan_has_modifier = modifier is not None
+
+    def register_custom_controller(self):
+        # A custom Controller runs in Python (editor Pyodide, native runner), so
+        # there is no plan to collect: only the fact is recorded, and the package
+        # is written without one.
+        self._has_custom_controller = True
 
     # -- SDK runtime queries --------------------------------------------------
 
@@ -559,6 +566,10 @@ class HostSession:
     @property
     def plan_has_modifier(self):
         return self._plan_has_modifier
+
+    @property
+    def has_custom_controller(self):
+        return self._has_custom_controller
 
     def project_manifest(self, fallback_name: str) -> dict:
         if not any(item["kind"] == "robot" for item in self._resources):
@@ -806,13 +817,13 @@ def log(level, source, message):  # noqa: N802
 def registerReset(proxy):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerReset(proxy)
-    raise BotLabError("Custom Controllers require the live Python runtime; declare a PolicyController instead.")
+    _active().register_custom_controller()
 
 
 def registerStep(proxy, robot_ids=None):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerStep(proxy, robot_ids)
-    raise BotLabError("Custom Controllers require the live Python runtime; declare a PolicyController instead.")
+    _active().register_custom_controller()
 
 
 def registerSubstepObserver(callback):  # noqa: N802

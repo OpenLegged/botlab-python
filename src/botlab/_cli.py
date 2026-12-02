@@ -67,8 +67,8 @@ def _print_planless_note(project) -> None:
     """Say what a package without a compiled plan can and cannot do; nothing to print otherwise."""
     if project.compiled_plan is None:
         print(
-            "[botlab] no compiled plan (Signal.action(modify=...)): this package imports into "
-            "the BotLab editor; the embed and `--site` cannot play it"
+            "[botlab] no compiled plan (Signal.action(modify=...) or a custom Controller.step()): "
+            "this package imports into the BotLab editor; the embed and `--site` cannot play it"
         )
 
 
@@ -160,8 +160,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if project.compiled_plan is None and not args.no_server:
             raise BotLabError(
                 "--out serves the frozen package through /embed.html, which cannot play a project "
-                "with no compiled plan (Signal.action(modify=...)). Add --no-server to write the "
-                "importable package alone, or run without --out for the editor debug loop."
+                "with no compiled plan (Signal.action(modify=...) or a custom Controller.step()). "
+                "Add --no-server to write the importable package alone, or run without --out for "
+                "the editor debug loop."
             )
         package = create_release_package(project, metadata=metadata)
         release_zip = Path(args.out).resolve()

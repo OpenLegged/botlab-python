@@ -148,6 +148,7 @@ class LoadedProject:
     compiled_plan: dict | None
     project_digest: str
     plan_has_modifier: bool
+    has_custom_controller: bool
     asset_paths: list[str] = field(default_factory=list)
 
 
@@ -389,18 +390,19 @@ def _load_project(project_dir: Path) -> LoadedProject:
 
     plan = session.policy_controller_plan
     has_modifier = session.plan_has_modifier
+    has_custom_controller = session.has_custom_controller
     _host.end_project_declaration()
-    if plan is None:
+    if plan is None and not has_custom_controller:
         raise BotLabError(
             "main.py did not register a controller; a release requires "
-            "Simulation.run(PolicyController(...))."
+            "Simulation.run(...) with a PolicyController or a Controller."
         )
 
-    # A modify() hook needs a live Python runtime: the editor debug loop runs
-    # it in Pyodide and `botlab run --native` runs it locally. The package is
-    # still written (import-only), but without a compiled plan: the embed and
-    # `--site` have no Python and refuse it by name.
-    compiled_plan = None if has_modifier else plan
+    # A modify() hook or a custom Controller needs a live Python runtime: the
+    # editor debug loop runs it in Pyodide and `botlab run --native` / `--headless`
+    # run it locally. The package is still written (import-only), but without a
+    # compiled plan: the embed and `--site` have no Python and refuse it by name.
+    compiled_plan = None if (has_modifier or has_custom_controller) else plan
 
     digest = python_release_project_digest(manifest, source_files)
     assets = _project_relative_assets(project_dir, source_files, manifest)
@@ -411,6 +413,7 @@ def _load_project(project_dir: Path) -> LoadedProject:
         compiled_plan=compiled_plan,
         project_digest=digest,
         plan_has_modifier=has_modifier,
+        has_custom_controller=has_custom_controller,
         asset_paths=assets,
     )
 

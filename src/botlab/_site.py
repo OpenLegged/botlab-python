@@ -424,7 +424,7 @@ def read_project_export(package: bytes) -> dict[str, Any]:
         ):
             raise BotLabError(
                 "Release package carries no compiled controller plan. The standalone runtime cannot "
-                "execute a live-Python (modify=…) controller."
+                "execute a live-Python (modify=… / custom Controller) controller."
             )
         project_digest = controller.get("projectDigest")
         if not (isinstance(project_digest, str) and _SHA256_HEX.match(project_digest)):

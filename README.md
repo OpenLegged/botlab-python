@@ -255,9 +255,9 @@ project text files and would enter the next package.
 The project must be self-contained: every resource lives under `assets/` in
 the project directory, and Python sources, presets and config stay outside
 it. A project whose controller needs a live Python runtime
-(`Signal.action(modify=...)`) has no compiled plan: `botlab build` still
-writes its release package (for workspace import), but `--site` refuses it
-with a hint before anything is written.
+(`Signal.action(modify=...)` or a custom `Controller.step()`) has no compiled
+plan: `botlab build` still writes its release package (for workspace import),
+but `--site` refuses it with a hint before anything is written.
 
 ## Native local runtime (`botlab run --native` / `--headless`)
 
@@ -415,14 +415,13 @@ plan on every control frame without crossing into Python.
 Current constraints:
 
 - `main.py` must use the standard four-line entry point.
-- `Signal.action(modify=...)` callbacks need a live Python runtime: the
-  browser debug loop (`botlab run`) runs them in Pyodide and `botlab run
-  --native` / `--headless` runs them locally. The project has no compiled plan,
-  so `botlab build` writes its package without one (`compiled: null`): it
-  imports into the editor, while `botlab build --site` and `run --out` without
-  `--no-server` refuse it with a hint. Custom `Controller.step()`
-  implementations are refused at load time (`botlab run --headless` is the
-  runtime for those).
+- `Signal.action(modify=...)` callbacks and custom `Controller.step()`
+  implementations need a live Python runtime: the browser debug loop
+  (`botlab run`) runs them in Pyodide and `botlab run --native` / `--headless`
+  runs them locally. The project has no compiled plan, so `botlab build`
+  writes its package without one (`compiled: null`): it imports into the
+  editor, while `botlab build --site` and `run --out` without `--no-server`
+  refuse it with a hint.
 - Legacy projects with a non-empty `botlab.yaml` are not supported by the CLI;
   Python declarations are the only CLI entry point.
 - Project assets must use project-relative paths, live under `assets/` and

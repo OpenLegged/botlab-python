@@ -277,6 +277,29 @@ def test_modify_hook_project_releases_without_a_compiled_plan(modify_project_dir
         read_project_export(package)
 
 
+def test_custom_controller_project_releases_without_a_compiled_plan(custom_controller_project_dir: Path):
+    """A custom Controller runs entirely in Python (editor Pyodide, `botlab run
+    --native` / `--headless` locally). Loading no longer refuses it: the package is
+    written for workspace import with `compiled: null` and no compiled.json, and the
+    site reader refuses it by name."""
+    project = load_project(custom_controller_project_dir)
+    assert project.has_custom_controller is True
+    assert project.plan_has_modifier is False
+    assert project.compiled_plan is None
+    assert project.manifest["project"]["name"] == "Test Duck"
+
+    package = create_release_package(project, metadata={"name": "Test Duck"})
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        assert set(outer.namelist()) == {EXPORT_MANIFEST_ENTRY, PROJECT_ARCHIVE_ENTRY}
+        manifest = json.loads(outer.read(EXPORT_MANIFEST_ENTRY))
+        with zipfile.ZipFile(io.BytesIO(outer.read(PROJECT_ARCHIVE_ENTRY))) as inner:
+            assert "class Hold(Controller)" in inner.read("controller.py").decode("utf-8")
+    assert manifest["compiled"] is None
+
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_export(package)
+
+
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
     controller = CONTROLLER.replace('Robot("assets/robot/scene.xml",', 'Robot("assets/robot/scene.xml", name="G1",')
     controller += '\nfrom botlab import Sensor\ncamera = Sensor(robot, name="Depth", config={"outputMode": "depth"})\n'
