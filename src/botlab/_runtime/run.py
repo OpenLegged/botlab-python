@@ -139,6 +139,26 @@ def _load_model_with_transform(source, transform, mujoco_module, entry_transform
         return mujoco_module.MjModel.from_xml_path(str(root / source.relative_to(common)))
 
 
+def _assert_observation_bodies(state, model, mujoco_module):
+    """declared observation bodies must exist in the composed model.
+
+    The browser bridge does this at registration with the same message; the
+    native runner composes robots only and never merges ``Scene`` MJCF into the
+    model, so a body that lives in a scene resource is missing here by design.
+    """
+    observation = state.manifest().get("observation")
+    if observation is None:
+        return
+    for body in observation["worldBodies"]:
+        if mujoco_module.mj_name2id(model, mujoco_module.mjtObj.mjOBJ_BODY, body) < 0:
+            raise RuntimeError(
+                f'[botlab.run] observation body "{body}" was not found in the composed '
+                "scene; the native runner composes robots only and does not merge "
+                "Scene resources — run the project in the browser runtime for "
+                "scene bodies"
+            )
+
+
 def _build_physics(state, directory, path_resolver):
     import mujoco
 
@@ -184,6 +204,7 @@ def _build_physics(state, directory, path_resolver):
         mujoco,
         entry_transform=entry_transform if extras else None,
     )
+    _assert_observation_bodies(state, model, mujoco)
     # 物理步长以 project(physics_hz=…) 为准（浏览器 worker 同此契约）；XML 里
     # 显式声明了不同 timestep 是配置冲突，明确报错而不是跑错速度。
     physics_hz = state.manifest()["physics_hz"]

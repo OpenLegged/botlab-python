@@ -94,6 +94,7 @@ my-robot-project/
 │   ├── watch.yaml          # Watch panel curves    ┐ fed via project(panels={...})
 │   ├── metrics.yaml        # Metrics panel readouts ┘
 │   ├── control.yaml        # optional control_profile for external control
+│   ├── observation.yaml    # optional scene-body observation profile (bodies: [...])
 │   └── robot.preset.yaml   # Joint order, PD gains, initial state, and calibration
 │                            # (one <device>.preset.yaml per calibrated resource)
 └── assets/                 # Project-relative MJCF (+ meshes), ONNX, and scene XML
@@ -175,6 +176,25 @@ The `watch` and `metrics` keys assign each file's role; filenames carry no
 special meaning. Panel data is validated at declaration time and preserved
 in the project manifest and release package. Native and headless runs retain
 that metadata without adding Python callbacks or changing the control plan.
+
+Declare the scene bodies whose world truth privileged external observers read
+right after `project()`:
+
+```python
+from botlab import declare_observation, observation_profile, read_config
+
+declare_observation(observation_profile(**read_config("config/observation.yaml")))
+```
+
+`config/observation.yaml` is `bodies: [soccer_ball]` (1–16 unique names; the
+final MuJoCo body names in the composed scene). The profile is validated at
+declaration time and carried in the manifest (`observation`): the browser
+runtime checks the names against its composed scene and publishes
+`world_bodies` to privileged observers only (`null` for everyone else), and
+`botlab control` passes that section through untouched. The native runner
+(`--native`) composes robots only and never merges `Scene` MJCF, so it checks
+the names against its model at startup and fails with the browser's message
+when a declared body is missing.
 `panels={}` explicitly selects the built-in panel defaults. Omit `panels` to
 leave older project manifests unchanged; the browser editor retains its legacy
 fixed-filename behavior for those projects. Explicit declarations never merge

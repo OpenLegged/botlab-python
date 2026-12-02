@@ -28,6 +28,12 @@ DEFAULT_PHYSICS_HZ = 200
 RESOURCE_KINDS = frozenset({"robot", "model", "scene", "sensor", "motion", "mesh"})
 MODEL_PROVIDERS = frozenset({"auto", "webgpu", "webnn", "wasm"})
 
+# The observation face (``declare_observation``): which scene bodies' world-frame
+# truth joins the privileged control state frame. Mirrors observationDeclaration.ts;
+# the cap keeps the per-body state frame bounded.
+OBSERVATION_DECLARATION_SCHEMA = "botlab.observation.profile.v1"
+OBSERVATION_WORLD_BODIES_MAX = 16
+
 PRESET_FILE_SUFFIX = ".preset.yaml"
 
 # Node types the release validator accepts (SimulationEngine ProcessorRegistry).
@@ -236,6 +242,40 @@ def _assert_robot_config(resource: dict) -> None:
             )
 
 
+def _parse_observation_declaration(observation: Any) -> dict:
+    """The declaration's own shape only (mirrors ``parseObservationDeclaration``).
+
+    Body names are checked against the composed MuJoCo model where one exists:
+    the browser bridge at registration, the native runner at startup.
+    """
+    if not isinstance(observation, dict):
+        raise BotLabError("[botlab] project observation declaration must be a mapping")
+    if observation.get("schema") != OBSERVATION_DECLARATION_SCHEMA:
+        raise BotLabError(
+            f'[botlab] project observation schema must be "{OBSERVATION_DECLARATION_SCHEMA}"'
+        )
+    for key in observation:
+        if key not in ("schema", "bodies"):
+            raise BotLabError(f'[botlab] project observation declaration has unknown field "{key}"')
+    bodies = observation.get("bodies")
+    if not isinstance(bodies, list) or not bodies:
+        raise BotLabError("[botlab] project observation bodies must be a non-empty array")
+    if len(bodies) > OBSERVATION_WORLD_BODIES_MAX:
+        raise BotLabError(
+            f"[botlab] project observation bodies exceeds {OBSERVATION_WORLD_BODIES_MAX} entries"
+        )
+    world_bodies: list[str] = []
+    for index, body in enumerate(bodies):
+        if not isinstance(body, str) or not body.strip() or body != body.strip():
+            raise BotLabError(
+                f"[botlab] project observation bodies[{index}] must be a non-empty body name"
+            )
+        if body in world_bodies:
+            raise BotLabError(f'[botlab] project observation bodies repeats "{body}"')
+        world_bodies.append(body)
+    return {"schema": OBSERVATION_DECLARATION_SCHEMA, "worldBodies": world_bodies}
+
+
 class HostSession:
     """One Apply: import controller.py, collect declarations, capture the plan."""
 
@@ -252,6 +292,7 @@ class HostSession:
         self._control_hz: int | None = None
         self._physics_hz: int | None = None
         self._panels: dict | None = None
+        self._observation: dict | None = None
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
         self._declaration_closed = False
@@ -335,6 +376,17 @@ class HostSession:
             self._parameters[pid] = _declared_parameter(pid, value)
         if panels is not None:
             self._panels = validate_project_panels(panels)
+
+    def declare_observation(self, observation):
+        if self._declaration_closed:
+            raise BotLabError(
+                "[botlab] declare_observation() can only be called while a project is being applied"
+            )
+        if self._project_name is None:
+            raise BotLabError("[botlab] declare_observation() requires project() first")
+        if self._observation is not None:
+            raise BotLabError("[botlab] declare_observation() can only be called once")
+        self._observation = _parse_observation_declaration(observation)
 
     def register_policy_controller(self, plan, modifier=None):
         self._policy_controller_plan = _json_value(plan, "policy controller plan")
@@ -528,6 +580,7 @@ class HostSession:
             },
             "resources": [dict(item, config=dict(item["config"])) for item in self._resources],
             "parameters": {pid: dict(value) for pid, value in self._parameters.items()},
+            **({"observation": deepcopy(self._observation)} if self._observation is not None else {}),
             "outputs": {"variables": [], "curves": []},
             **({"panels": deepcopy(self._panels)} if self._panels is not None else {}),
         }
@@ -605,6 +658,7 @@ class _ProjectStateView:
             "physics_hz": session._physics_hz if session._physics_hz is not None else DEFAULT_PHYSICS_HZ,
             "parameters": {pid: dict(value) for pid, value in session._parameters.items()},
             "resources": [dict(item, config=dict(item["config"])) for item in session._resources],
+            **({"observation": deepcopy(session._observation)} if session._observation is not None else {}),
             **({"panels": deepcopy(session._panels)} if session._panels is not None else {}),
         }
 
@@ -685,6 +739,14 @@ def declareProjectControl(control, location=None):  # noqa: N802
     # uploads it to the middleware at connect time. The native collector has
     # no page to pair with and drops it.
     del control
+
+
+def declareProjectObservation(observation, location=None):  # noqa: N802
+    del location
+    # Unlike the control declaration this one travels in the manifest: the
+    # browser composes the scene and publishes ``world_bodies`` to privileged
+    # observers; the native runner checks the body names against its model.
+    _active().declare_observation(observation)
 
 
 def requireResource(rid, kind):  # noqa: N802

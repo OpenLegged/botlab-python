@@ -18,6 +18,7 @@ my-robot-project/
 │   ├── watch.yaml             # Watch 面板曲线
 │   ├── metrics.yaml           # Metrics 面板读数
 │   ├── control.yaml           # 外部控制面 control_profile（接 botlab control 才需要）
+│   ├── observation.yaml       # 场景刚体观测名单 observation_profile（bodies: [...]）
 │   └── <设备名>.preset.yaml   # 按资源标定：robot、depth-camera、scene……
 ├── assets/
 │   ├── robot/<机器人名>/*.xml + meshes/   # MJCF 与网格
@@ -127,11 +128,22 @@ my-robot-project/
      - {name: sit, event_value: 1, allowed_states: [0], target_states: [2]}
    ```
 
-   完整字段见 BotLab 仓库 `docs/api/`（parameters / controller / outputs / control 各篇）。
+   ```yaml
+   # config/observation.yaml —— 要读世界真值的场景刚体名（组合场景里的最终 MuJoCo body 名）
+   bodies: [soccer_ball]
+   ```
+
+   完整字段见 BotLab 仓库 `docs/api/`（parameters / controller / outputs / control / observation 各篇）。
 
 7. **复杂算法拆模块**：同目录 `.py`（顶层段不得叫 `botlab`），显式 import；辅助模块与
    显式表达式必须生成同一份 plan。要外部控制再加
-   `declare_control(control_profile(**read_config("config/control.yaml")))`。
+   `declare_control(control_profile(**read_config("config/control.yaml")))`；要让特权外部
+   观察读到场景刚体（位置、线速度）再加
+   `declare_observation(observation_profile(**read_config("config/observation.yaml")))`，两者
+   都紧跟 `project()`。声明进 manifest（`observation`）：浏览器运行时按它把 `world_bodies`
+   发布给特权观察者（非特权恒为 `null`），`botlab control` 配对原样透传这一段；名字必须
+   是组合场景里的 body，找不到就硬失败——浏览器在注册期报，`botlab run --native` 在启动
+   时报（原生 runner 只组合机器人、不合并 `Scene` MJCF，场景里的刚体只在浏览器运行时有）。
 
 ## 接线总览
 
@@ -145,6 +157,7 @@ my-robot-project/
 | 复活键 | `keyboard.yaml` / `gamepad.yaml` 的 `respawn` 键 | 项目声明 | `project(respawn={"keyboard": ..., "gamepad": ...})` |
 | 面板 | 控制器 `metrics={...}` 命名 Signal | Watch / Metrics 面板 | `project(panels={...})`；yaml 用 `metric:<名字>` 引用 |
 | 控制面 | `control.yaml` | `botlab control` / AI 控制 | `declare_control(control_profile(**read_config(...)))` |
+| 观测面 | `observation.yaml` 的 `bodies` | 特权外部观测的 `world_bodies` | `declare_observation(observation_profile(**read_config(...)))` |
 
 三条红线：**字面量、无中间层**（preset 经构造器 `preset=` 字面量接线，不建装配
 yaml）；**设备文件是纯绑定表**（只说哪个键驱动哪一维，互不镜像，向量只在 `commands`

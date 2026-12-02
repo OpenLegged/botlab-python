@@ -23,6 +23,13 @@
 `panels={}` 使用面板默认配置，省略时保留旧工程行为；不把旧固定文件隐式合并进显式声明。
 原生无头运行保留展示元数据，指标数值仍由控制器或运行时产出。
 
+`declare_observation(observation_profile(bodies=[...]))` 紧跟 `project()`，声明特权外部
+观察要读世界真值（位置、线速度）的场景刚体：1–16 个不重复的非空 body 名，必须是组合场景
+里的最终 MuJoCo body 名；只能调一次，没有 `feedback` 开关。声明在编译时校验并写入
+manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特权观察者（其余恒为
+`null`），`botlab control` 配对原样透传。body 名找不到就硬失败：浏览器在注册期报，
+`botlab run --native` 在启动时报（原生只组合机器人，不合并 `Scene` MJCF）。
+
 ## 观测信号（从 robot/sensor 取，维度自动）
 
 | 调用 | 维度 | 备注 |
