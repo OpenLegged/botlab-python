@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ._browser_runtime import ensure_browser_runtime
-from ._host import BotLabError
+from ._errors import BotLabError
 from ._project import python_release_project_digest
 from ._release import (
     COMPILED_ATTACHMENT_ENTRY,
