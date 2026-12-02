@@ -13,20 +13,23 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-import os
 import re
 import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import rfc8785
-import yaml
 
-from . import _host
-from ._host import PRESET_FILE_SUFFIX, BotLabError
+from ._contract import PRESET_FILE_SUFFIX, SUPPORTED_NODE_TYPES
+from ._errors import BotLabError
+from ._json import json_value
+from ._preset_files import _preset_lookup
 from ._runtime._results import is_runtime_result_file, is_runtime_result_path
+
+if TYPE_CHECKING:
+    from ._host import HostSession
 
 STANDARD_PYTHON_MAIN = (
     "from botlab import Simulation\n"
@@ -38,6 +41,9 @@ STANDARD_PYTHON_MAIN = (
 
 RELEASE_VERSION = 3
 SIMULATION_ENGINE_ABI_VERSION = 1
+# Compiled plan contract version (policyControllerPlanEnvelope.ts); group envelope,
+# release envelope and single plans share it.
+POLICY_CONTROLLER_PLAN_VERSION = 1
 MAX_PYTHON_RELEASE_PACKAGE_BYTES = 200 * 1024 * 1024
 
 # Declaration compilation uses process-global host state and imported modules.
@@ -149,51 +155,6 @@ class LoadedProject:
     project_digest: str
     plan_has_modifier: bool
     asset_paths: list[str] = field(default_factory=list)
-
-
-def _parse_preset_file(preset_path: Path) -> tuple[str, dict]:
-    with preset_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
-    if not isinstance(data, dict):
-        raise BotLabError(f"A BotLab resource preset must be a mapping: {preset_path}")
-    kind = data.pop("kind", None)
-    if not isinstance(kind, str) or kind not in _host.RESOURCE_KINDS:
-        raise BotLabError(
-            f"Resource preset kind must be one of: {', '.join(sorted(_host.RESOURCE_KINDS))} "
-            f"in {preset_path}"
-        )
-    return kind, data
-
-
-def _preset_lookup(project_dir: Path):
-    cache: dict[str, tuple[str, dict, bool]] = {}
-
-    def lookup(preset_id: str):
-        if preset_id in cache:
-            return cache[preset_id]
-        if preset_id.endswith(PRESET_FILE_SUFFIX):
-            # Project-relative like the browser host's os.path.join(directory,
-            # name): config/*.preset.yaml works, escapes do not.
-            if os.path.isabs(preset_id) or ".." in preset_id.replace("\\", "/").split("/"):
-                raise BotLabError(
-                    f'BotLab resource preset "{preset_id}" must stay inside the project directory.'
-                )
-            preset_path = project_dir / preset_id
-            if not preset_path.is_file():
-                raise BotLabError(
-                    f'BotLab resource preset file "{preset_id}" is not part of this project.'
-                )
-            kind, config = _parse_preset_file(preset_path)
-            entry = (kind, _host._json_value(config, f"preset {preset_id}"), True)
-        else:
-            raise BotLabError(
-                f'resource preset "{preset_id}" must be a project-local '
-                f"{PRESET_FILE_SUFFIX} file"
-            )
-        cache[preset_id] = entry
-        return entry
-
-    return lookup
 
 
 def walk_project_files(project_dir: Path):
@@ -320,9 +281,7 @@ def canonical_json(value: Any) -> str:
 
 
 def python_release_project_digest(manifest: dict, files: dict[str, str]) -> str:
-    from ._host import _json_value
-
-    normalized = _json_value({"manifest": manifest, "files": dict(sorted(files.items()))}, "release")
+    normalized = json_value({"manifest": manifest, "files": dict(sorted(files.items()))}, "release")
     payload = canonical_json(normalized).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -351,8 +310,10 @@ def evict_project_modules(project_dir: Path) -> None:
             sys.modules.pop(".".join((*parts[:-1], entry.stem)), None)
 
 
-def _import_controller(project_dir: Path, source_files: dict[str, str]) -> _host.HostSession:
-    session = _host.begin_project_declaration(_preset_lookup(project_dir), project_dir)
+def _import_controller(project_dir: Path, source_files: dict[str, str]) -> HostSession:
+    from ._host import begin_project_declaration
+
+    session = begin_project_declaration(_preset_lookup(project_dir), project_dir)
     sys.path.insert(0, str(project_dir))
     try:
         evict_project_modules(project_dir)
@@ -369,6 +330,8 @@ def load_project(project_dir: Path) -> LoadedProject:
 
 
 def _load_project(project_dir: Path) -> LoadedProject:
+    from ._host import end_project_declaration, finish_declaration
+
     project_dir = project_dir.resolve()
     if not project_dir.is_dir():
         raise BotLabError(f"Project directory does not exist: {project_dir}")
@@ -382,14 +345,14 @@ def _load_project(project_dir: Path) -> LoadedProject:
 
     session = _import_controller(project_dir, source_files)
     manifest = session.project_manifest(project_dir.name)
-    _host.finish_declaration()
+    finish_declaration()
 
     # main.py execution: the standard four lines register the controller plan.
     importlib.import_module("main")
 
     plan = session.policy_controller_plan
     has_modifier = session.plan_has_modifier
-    _host.end_project_declaration()
+    end_project_declaration()
     if plan is None:
         raise BotLabError(
             "main.py did not register a controller; a release requires "
@@ -438,8 +401,10 @@ def _plan_entries(plan: dict) -> list[dict]:
         raise BotLabError(
             f"[botlab] PolicyController group plan has unknown fields {unknown}"
         )
-    if plan.get("version") != 1:
-        raise BotLabError("[botlab] PolicyController group plan.version must be 1")
+    if plan.get("version") != POLICY_CONTROLLER_PLAN_VERSION:
+        raise BotLabError(
+            f"[botlab] PolicyController group plan.version must be {POLICY_CONTROLLER_PLAN_VERSION}"
+        )
     controllers = plan["controllers"]
     if not isinstance(controllers, list) or not controllers:
         raise BotLabError(
@@ -492,7 +457,7 @@ def _validate_single_plan(plan: dict, manifest: dict) -> None:
             raise BotLabError(f"compiled controller plan contains an invalid node id at index {index}")
         if not isinstance(ntype, str) or not ntype or not isinstance(node.get("data"), dict):
             raise BotLabError(f"compiled controller plan contains an invalid node at index {index}")
-        if ntype not in _host.SUPPORTED_NODE_TYPES:
+        if ntype not in SUPPORTED_NODE_TYPES:
             raise BotLabError(f'compiled controller plan requires unsupported node type "{ntype}"')
         if nid in node_by_id:
             raise BotLabError(f'compiled controller plan contains duplicate node id "{nid}"')
@@ -538,7 +503,7 @@ def compiled_controller_envelope(plan: dict, manifest: dict, files: dict[str, st
     validate_compiled_plan(plan, manifest)
     return {
         "kind": "policy-controller-plan",
-        "version": 1,
+        "version": POLICY_CONTROLLER_PLAN_VERSION,
         "runtime": {
             "engine": "botlab-simulation-engine",
             "abi": SIMULATION_ENGINE_ABI_VERSION,
