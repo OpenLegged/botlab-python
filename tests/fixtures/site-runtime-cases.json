@@ -1,0 +1,555 @@
+{
+  "_comment": "Conformance vectors shared by BotLab scripts/build-embed-plan.mjs and botlab-python src/botlab/_site.py (mirrored by scripts/sync_sdk.py). `components` are the `when` tables of SITE_RUNTIME_COMPONENTS in vite-plugin-site-runtime.ts; each case maps release resources to the facts the runtime selects engine builds from and to the component ids a release needs. Edit here, then run sync_sdk.py in botlab-python.",
+  "components": {
+    "mujoco:single-threaded": {
+      "mujocoWasmVariant": [
+        "single-threaded"
+      ]
+    },
+    "mujoco:multi-threaded": {
+      "mujocoWasmVariant": []
+    },
+    "ort:official-1.24.1": {
+      "onnxRuntimeVariant": [
+        "official-1.24.1"
+      ],
+      "modelProviders": [
+        "wasm"
+      ]
+    },
+    "ort:wasm": {
+      "onnxRuntimeVariant": [
+        "default"
+      ],
+      "modelProviders": [
+        "auto",
+        "webgpu",
+        "wasm"
+      ]
+    },
+    "ort:webgpu": {
+      "onnxRuntimeVariant": [
+        "default"
+      ],
+      "modelProviders": [
+        "auto",
+        "webgpu",
+        "webnn"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "wasm models, no variant overrides (microduck)",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "A",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        },
+        {
+          "id": "B",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "wasm"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm"
+      ]
+    },
+    {
+      "name": "auto provider keeps wasm and webgpu",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "auto"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "auto"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "webgpu provider falls back to wasm",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "webgpu"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "webgpu"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "webnn loads only the webgpu bundle",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "webnn"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "webnn"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "a model without a provider runs as webgpu",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {}
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "webgpu"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "an unknown provider string runs as webgpu",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "cuda"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "webgpu"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "mixed providers union",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "A",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        },
+        {
+          "id": "B",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "webnn"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "wasm",
+          "webnn"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm",
+        "ort:webgpu"
+      ]
+    },
+    {
+      "name": "no model resources loads no ONNX Runtime",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": []
+      },
+      "needed": [
+        "mujoco:single-threaded"
+      ]
+    },
+    {
+      "name": "official ORT with the single-threaded MuJoCo (g1-php)",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.24.1"
+          }
+        },
+        {
+          "id": "A",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        },
+        {
+          "id": "B",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "official-1.24.1",
+        "modelProviders": [
+          "wasm"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:official-1.24.1"
+      ]
+    },
+    {
+      "name": "an explicit single-threaded variant",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "mujocoWasmVariant": "single-threaded"
+          }
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "wasm"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm"
+      ]
+    },
+    {
+      "name": "official ORT without models loads nothing",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.24.1"
+          }
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "official-1.24.1",
+        "modelProviders": []
+      },
+      "needed": [
+        "mujoco:single-threaded"
+      ]
+    },
+    {
+      "name": "only the first robot picks the MuJoCo build; any robot may set the ORT variant",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Robot2",
+          "kind": "robot",
+          "source": "assets/robot/other.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.24.1"
+          }
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "official-1.24.1",
+        "modelProviders": [
+          "wasm"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:official-1.24.1"
+      ]
+    },
+    {
+      "name": "sensors and scenes do not select engine builds",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {}
+        },
+        {
+          "id": "Cam",
+          "kind": "sensor",
+          "source": "Robot",
+          "config": {}
+        },
+        {
+          "id": "Terrain",
+          "kind": "scene",
+          "source": "procedural://stairs",
+          "config": {}
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "facts": {
+        "mujocoWasmVariant": "single-threaded",
+        "onnxRuntimeVariant": "default",
+        "modelProviders": [
+          "wasm"
+        ]
+      },
+      "needed": [
+        "mujoco:single-threaded",
+        "ort:wasm"
+      ]
+    },
+    {
+      "name": "no robot",
+      "resources": [
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "error": "no robot"
+    },
+    {
+      "name": "unknown MuJoCo variant",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "mujocoWasmVariant": "multi-threaded"
+          }
+        }
+      ],
+      "error": "mujocoWasmVariant must be"
+    },
+    {
+      "name": "null MuJoCo variant is not 'unset'",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "mujocoWasmVariant": null
+          }
+        }
+      ],
+      "error": "mujocoWasmVariant must be"
+    },
+    {
+      "name": "unknown ORT variant",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.25.0"
+          }
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "wasm"
+        }
+      ],
+      "error": "onnxRuntimeVariant must be"
+    },
+    {
+      "name": "official ORT rejects the auto provider",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.24.1"
+          }
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {},
+          "provider": "auto"
+        }
+      ],
+      "error": "only supports the wasm execution provider"
+    },
+    {
+      "name": "official ORT rejects a model without a provider",
+      "resources": [
+        {
+          "id": "Robot",
+          "kind": "robot",
+          "source": "assets/robot/scene.xml",
+          "config": {
+            "onnxRuntimeVariant": "official-1.24.1"
+          }
+        },
+        {
+          "id": "Policy",
+          "kind": "model",
+          "source": "assets/models/policy.onnx",
+          "config": {}
+        }
+      ],
+      "error": "only supports the wasm execution provider"
+    }
+  ]
+}

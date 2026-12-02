@@ -13,6 +13,7 @@ import socketserver
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import pytest
@@ -144,14 +145,23 @@ def test_startup_banner_omits_network_without_lan(capsys, monkeypatch):
     assert "Network" not in captured.out
 
 
-def test_serve_project_requires_exactly_one_release_source(project_dir: Path, tmp_path: Path):
-    with pytest.raises(ValueError):
-        serve_project(project_dir, None, "127.0.0.1", 0, ui_dir=tmp_path)
+def test_serve_project_rejects_two_release_sources(project_dir: Path, tmp_path: Path):
+    """A finished release.zip and a rebuild-on-demand provider cannot both answer /release.zip."""
     with pytest.raises(ValueError):
         serve_project(
             project_dir, tmp_path / "a.zip", "127.0.0.1", 0,
             ui_dir=tmp_path, release_provider=lambda: b"",
         )
+
+
+def test_release_endpoint_answers_404_without_a_release(project_dir: Path, tmp_path: Path):
+    """A modify= project has no package; the editor surface still works."""
+    with _running_server(project_dir, tmp_path) as base:
+        with pytest.raises(HTTPError) as error:
+            urlopen(f"{base}/release.zip")
+        assert error.value.code == 404
+        with urlopen(f"{base}/local-project.json") as response:
+            assert json.loads(response.read())["name"] == project_dir.name
 
 
 

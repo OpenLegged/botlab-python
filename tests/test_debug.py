@@ -17,7 +17,13 @@ from botlab._cli import main
 from botlab._debug import DebugReleaseProvider, _project_signature, build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project
-from botlab._release import create_release_package
+from botlab._release import (
+    COMPILED_ATTACHMENT_ENTRY,
+    EXPORT_MANIFEST_ENTRY,
+    PROJECT_ARCHIVE_ENTRY,
+    create_release_package,
+)
+from botlab._site import read_project_export
 
 
 def _zip_entries(package: bytes) -> dict[str, bytes]:
@@ -39,8 +45,8 @@ def _assert_clean_zip(package: bytes) -> None:
     assert eocd + 22 + comment_length == len(package), "trailing bytes after the zip"
 
 
-def _release_config(package: bytes) -> dict:
-    return json.loads(_zip_entries(package)["release.json"])
+def _release_manifest(package: bytes) -> dict:
+    return json.loads(_zip_entries(package)[COMPILED_ATTACHMENT_ENTRY])["manifest"]
 
 
 def _provider_for(project_dir) -> DebugReleaseProvider:
@@ -49,34 +55,40 @@ def _provider_for(project_dir) -> DebugReleaseProvider:
     return DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
 
 
-def test_stored_release_matches_deflate_payload(project_dir):
+def test_stored_release_reads_the_same_as_deflate(project_dir):
+    """The debug server stores (fast rebuilds), ``botlab build`` deflates
+    (small upload); the player must get the same project from either."""
     project = load_project(project_dir)
     stored = create_release_package(project, metadata={"name": "Test Duck"}, compression="stored")
     deflated = create_release_package(
         project, metadata={"name": "Test Duck"}, compression="deflate"
     )
 
-    stored_entries = _zip_entries(stored)
-    deflated_entries = _zip_entries(deflated)
-    assert set(stored_entries) == set(deflated_entries)
-    for name, content in deflated_entries.items():
-        if name == "release.json":
-            continue
-        assert stored_entries[name] == content
-
-    stored_config = _release_config(stored)
-    deflated_config = _release_config(deflated)
-    stored_config.pop("createdAt")
-    deflated_config.pop("createdAt")
-    assert stored_config == deflated_config
+    assert set(_zip_entries(stored)) == set(_zip_entries(deflated))
+    stored_release = read_project_export(stored)
+    deflated_release = read_project_export(deflated)
+    assert stored_release["metadata"] == deflated_release["metadata"]
+    assert stored_release["config"] == deflated_release["config"]
 
 
 def test_compression_methods_match_selection(project_dir):
     project = load_project(project_dir)
-    with zipfile.ZipFile(io.BytesIO(create_release_package(project, compression="stored"))) as a:
-        assert all(info.compress_type == zipfile.ZIP_STORED for info in a.infolist())
-    with zipfile.ZipFile(io.BytesIO(create_release_package(project, compression="deflate"))) as a:
-        assert all(info.compress_type == zipfile.ZIP_DEFLATED for info in a.infolist())
+
+    def methods(package: bytes) -> dict[str, int]:
+        with zipfile.ZipFile(io.BytesIO(package)) as outer:
+            return {info.filename: info.compress_type for info in outer.infolist()}
+
+    assert methods(create_release_package(project, compression="stored")) == {
+        EXPORT_MANIFEST_ENTRY: zipfile.ZIP_STORED,
+        PROJECT_ARCHIVE_ENTRY: zipfile.ZIP_STORED,
+        COMPILED_ATTACHMENT_ENTRY: zipfile.ZIP_STORED,
+    }
+    # The archive is already compressed; it stays stored in a deflated package.
+    assert methods(create_release_package(project, compression="deflate")) == {
+        EXPORT_MANIFEST_ENTRY: zipfile.ZIP_DEFLATED,
+        PROJECT_ARCHIVE_ENTRY: zipfile.ZIP_STORED,
+        COMPILED_ATTACHMENT_ENTRY: zipfile.ZIP_DEFLATED,
+    }
 
 
 def test_unknown_compression_is_rejected(project_dir):
@@ -100,13 +112,13 @@ def test_provider_serves_initial_bytes_without_rebuild(project_dir):
 def test_provider_rebuilds_after_source_edit(project_dir):
     provider = _provider_for(project_dir)
     original = provider()
-    assert _release_config(original)["project"]["manifest"]["project"]["name"] == "Test Duck"
+    assert _release_manifest(original)["project"]["name"] == "Test Duck"
 
     controller = project_dir / "controller.py"
     controller.write_text(controller.read_text().replace("Test Duck", "Test Duck Two"))
     rebuilt = provider()
 
-    rebuilt_name = _release_config(rebuilt)["project"]["manifest"]["project"]["name"]
+    rebuilt_name = _release_manifest(rebuilt)["project"]["name"]
     assert rebuilt_name == "Test Duck Two"
     assert provider() == rebuilt
 
@@ -136,7 +148,7 @@ def test_rebuild_stdout_carries_only_the_zip(project_dir):
 
     rebuilt = provider()
     _assert_clean_zip(rebuilt)
-    assert _release_config(rebuilt)["project"]["manifest"]["project"]["name"] == "Noisier Duck"
+    assert _release_manifest(rebuilt)["project"]["name"] == "Noisier Duck"
 
 
 def test_provider_raises_when_rebuild_fails(project_dir):

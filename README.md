@@ -45,8 +45,9 @@ stops the run. The startup banner prints the viewer and stream URLs; use
 or HTTP server. In the native flow, edits take effect by restarting the run.
 
 Use `--verbose` to show resources, plan size, and package size. Use
-`botlab build` when you need a compressed `release.zip` for distribution or
-upload.
+`botlab build` when you need a `release.zip` to publish: the same
+`botlab-export` package the BotLab editor writes when you download a release
+package.
 
 The CLI is project-agnostic: it works with any BotLab project that follows the
 two-file `main.py` + `controller.py` contract and contains no robot- or
@@ -184,7 +185,7 @@ with unused legacy files. Use a browser runtime that supports `project(panels=..
 | Command | Description |
 | --- | --- |
 | `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Display frontend and browser runtime](#display-frontend-and-browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime) with the browser as a read-only `?ws=` viewer. Neither writes a zip unless `--out` is provided. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
-| `botlab build [DIR]` | Export `release.zip` to the project directory or a path selected with `--out`. The output uses the same format as BotLab's hosted `/d/<id>/` demos. `--site <dir>` additionally assembles a self-contained static site (see below). |
+| `botlab build [DIR]` | Export `release.zip` to the project directory or a path selected with `--out`: a `botlab-export` package, the same envelope the BotLab editor writes when you download a release package, read by the embed player, a standalone site and the editor's workspace import. `--site <dir>` additionally assembles a self-contained static site (see below). |
 | `botlab validate [DIR]` | Collect declarations, compile the plan, and build the release in memory without starting a server. |
 | `botlab run [DIR] --headless` | Native headless run without the viewer server. Supports custom Python controllers and requires the `runtime` extra. |
 | `botlab ui sync --botlab <path>` | Synchronize the lightweight display frontend from `dist-viewer/` and cache the full browser runtime from `dist/` for local development. |
@@ -212,9 +213,8 @@ host — GitHub Pages included — next to the `release.zip`:
 ```text
 docs/demo/
 ├── index.html        ← the embed runtime entry, renamed
-├── assets/, wasm/    ← the runtime closure scanned from the bundled UI snapshot
-├── project/          ← declared source files and asset dependencies (MJCF, meshes, …)
-└── release.zip       ← fetched by the page itself
+├── assets/, wasm/    ← the runtime closure scanned from the installed browser runtime
+└── release.zip       ← fetched by the page itself; the project travels inside it
 ```
 
 Every runtime URL is page-relative, so the site works from a sub-path such as
@@ -222,16 +222,21 @@ Every runtime URL is page-relative, so the site works from a sub-path such as
 runtime is single-threaded). Visitors can drag the robot, drive it with the
 keyboard, and switch policies without installing anything.
 
-The site copies only the source files and asset paths recorded in the release,
-including the collected MJCF dependency closure. Unrelated files such as virtual
-environments, logs, downloads and previous site outputs are not scanned or copied.
-Missing declared files and symlinks escaping the project fail before site files
-are written. You can build directly from the project root, including when the
-output lives below it; no staging copy is needed.
+The site is assembled from the release package alone, verified the way the
+embed player verifies it on load (entry integrity, revision, sources); nothing
+is copied from the project directory. Optional engine builds the release never
+selects — the multi-threaded MuJoCo, ONNX Runtime variants for other providers
+— are dropped according to the browser runtime's `runtime-variants.json`, so
+the result matches BotLab's own `scripts/build-embed.mjs` byte for byte. The
+output directory must not exist yet. Keep it outside the project directory, or
+delete it before the next build: its `index.html` and `assets/*.js` count as
+project text files and would enter the next package.
 
-The project must be self-contained — every resource under the project
-directory. A package that still needs a live-Python (`modify=…`) controller is
-rejected with a hint, matching what the embed runtime itself would do.
+The project must be self-contained: every resource lives under `assets/` in
+the project directory, and Python sources, presets and config stay outside
+it. A project whose controller needs a live Python runtime
+(`Signal.action(modify=...)`) has no release package: `botlab build` rejects
+it with a hint before anything is written.
 
 ## Native local runtime (`botlab run --native` / `--headless`)
 
@@ -356,12 +361,31 @@ wheel. The exported runtime archive is the frontend distribution named
 `botlab-python` only consumes it (`ui sync`, `ui fetch --archive`, or a
 configured mirror URL). Runtime archives exclude built-in demo apps, templates,
 and shared models; project assets continue to be served from `/project/`.
+`botlab build --site` trims the site with the cached runtime's
+`runtime-variants.json`, so the snapshot must come from a BotLab build that
+writes `botlab-export` packages; run `ui sync` or `ui fetch` again after
+upgrading BotLab.
 
 ## Runtime model
 
-The browser embed runtime reads `./release.zip`, which contains `release.json`
-(the manifest, compiled controller plan, and SHA-256 integrity manifest), the
-project sources under `project/`, and binary assets under `assets/`.
+The browser embed runtime reads `./release.zip`: a `botlab-export` version 1
+package with three entries.
+
+```text
+release.zip
+├── export.json         ← format, version, optional metadata, and the SHA-256 size and digest of the entries below
+├── project.botlab.zip  ← the workspace archive (botlab-project v2), which the editor also imports
+└── compiled.json       ← revision (the archive digest), the project manifest and the compiled controller plan
+```
+
+The workspace archive holds the project's text files (`main.py`, `controller.py`,
+presets, `config/*.yaml`, helper packages) as plain entries and every binary
+resource under `assets/`: the declared resources plus the MJCF files they
+include, which travel unlisted. `compiled.json` pins the plan to these exact
+sources — `revision` must equal the archive digest and `projectDigest` covers
+the manifest plus every text file — so a package edited after compiling is
+rejected instead of run. The package is deterministic: the same project
+snapshot yields the same bytes.
 
 A release with a compiled controller does not need Pyodide in the browser. The
 TypeScript simulation engine—MuJoCo worker plus ONNX Runtime Web—executes the
@@ -370,16 +394,17 @@ plan on every control frame without crossing into Python.
 Current constraints:
 
 - `main.py` must use the standard four-line entry point.
-- `Signal.action(modify=...)` callbacks are supported by `botlab run` and
-  offline packages built with `botlab build`. These projects carry source plus
-  the manifest and use in-browser Pyodide instead of a compiled controller.
-  This adds Python startup cost and one small Python boundary crossing per
-  control step. Custom `Controller.step()` callbacks use the same path.
+- `Signal.action(modify=...)` callbacks and custom `Controller.step()`
+  implementations need a live Python runtime: the browser debug loop
+  (`botlab run`) runs them in Pyodide and `botlab run --native` / `--headless`
+  runs them locally. They have no compiled plan, so `botlab build` and
+  `botlab validate` refuse them with a hint.
 - Legacy projects with a non-empty `botlab.yaml` are not supported by the CLI;
   Python declarations are the only CLI entry point.
-- Project assets must use project-relative paths and must exist in the project
-  directory. (`botlab run --headless` additionally resolves the shared assets root, but
-  `botlab build`/`validate` still require self-contained projects.)
+- Project assets must use project-relative paths, live under `assets/` and
+  exist in the project directory. (`botlab run --headless` additionally
+  resolves the shared assets root, but `botlab build`/`validate` still require
+  self-contained projects.)
 
 ## Saved runtime results
 

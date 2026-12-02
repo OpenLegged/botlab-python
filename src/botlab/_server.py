@@ -17,7 +17,9 @@ The release endpoint stays for the embed surface: either a finished
 or a callable producing the package bytes on demand (``botlab run`` debug
 mode, passed as ``release_provider``); the debug provider rebuilds from
 source when project files changed, so a browser reload picks edits up
-without restarting the server.
+without restarting the server. A project without a compiled plan (``botlab
+run`` on a ``modify=`` project) has no release at all: the endpoint answers
+404 and only the editor surface is usable.
 """
 
 from __future__ import annotations
@@ -131,7 +133,10 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
         provider = getattr(server, "botlab_release_provider", None)
         request_path = _request_path(self.path)
-        if provider is not None and request_path == "release.zip":
+        if request_path == "release.zip" and getattr(server, "botlab_release_zip", None) is None:
+            if provider is None:
+                self.send_error(404, "This project has no release package (no compiled controller plan)")
+                return
             self._serve_release_bytes(provider)
             return
         if request_path == "local-project.json":
@@ -337,8 +342,8 @@ def start_project_server(
     hil=None,
 ):
     """Build (but do not serve) the UI server; returns (httpd, base_url)."""
-    if (release_zip is None) == (release_provider is None):
-        raise ValueError("start_project_server requires exactly one of release_zip or release_provider")
+    if release_zip is not None and release_provider is not None:
+        raise ValueError("start_project_server takes at most one of release_zip and release_provider")
     ui_dir = ui_dir or ui_snapshot_dir()
     if not (ui_dir / "index.html").is_file():
         raise FileNotFoundError(

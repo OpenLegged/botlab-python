@@ -16,10 +16,20 @@ SYNTHETIC_PACKAGE = {
     "src/domain/python/botlab/_config.py": "# config reader\n",
 }
 
+# 两仓共同回放的一致性向量：BotLab scripts/fixtures/ → 本仓 tests/fixtures/。
+SYNTHETIC_FIXTURES = {
+    "site-runtime-cases.json": '{"cases": [], "components": {}}\n',
+    "project-digest-vectors.json": '{"cases": []}\n',
+}
+
 @pytest.fixture()
 def upstream(tmp_path: Path) -> Path:
     for relative, text in SYNTHETIC_PACKAGE.items():
         path = tmp_path / "BotLab" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    for name, text in SYNTHETIC_FIXTURES.items():
+        path = tmp_path / "BotLab" / "scripts" / "fixtures" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return tmp_path / "BotLab"
@@ -64,6 +74,25 @@ def test_mirror_carries_only_flat_sdk_verbatim(upstream, dist_root):
         encoding="utf-8"
     ) == "# independent native runner\n"
     assert not (dist_root / "src" / "botlab" / "_presets.py").exists()
+
+
+def test_mirror_carries_the_shared_conformance_fixtures_verbatim(upstream, dist_root):
+    assert run_sync(upstream, dist_root) == 0
+
+    fixtures = dist_root / "tests" / "fixtures"
+    for name, text in SYNTHETIC_FIXTURES.items():
+        assert (fixtures / name).read_text(encoding="utf-8") == text
+
+
+def test_missing_shared_fixture_fails_before_touching_the_mirror(upstream, dist_root):
+    (upstream / "scripts" / "fixtures" / "project-digest-vectors.json").unlink()
+    old_sdk = dist_root / "src" / "botlab" / "sdk" / "_signal.py"
+    old_sdk.parent.mkdir(parents=True)
+    old_sdk.write_text("# previous sdk\n", encoding="utf-8")
+    assert run_sync(upstream, dist_root) == 1
+    # 输入不全时什么都不写：旧镜像原样保留。
+    assert old_sdk.read_text(encoding="utf-8") == "# previous sdk\n"
+    assert not (dist_root / "tests" / "fixtures").exists()
 
 
 def test_mirror_wipes_stale_modules(upstream, dist_root):

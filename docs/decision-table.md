@@ -53,14 +53,16 @@
 
 ## 逃生口与限制（CLI 语境）
 
-| 逃生口 | 能力 | `botlab run` | `botlab build` |
-|--------|------|--------------|----------------|
-| `Signal.action(modify=fn)` | 每帧一个任意 Python 回调（fn 可 async） | ✅ 浏览器内 Pyodide 运行 | ✅ 产「源码+manifest」包（任何 embed 运行时可跑） |
-| 自定义 `Controller.step()` | 整控制器走 Python | ✅ 同上（Pyodide 形态） | ✅ 同上 |
+| 逃生口 | 能力 | `botlab run` | `botlab run --native` | `botlab build` |
+|--------|------|--------------|----------------------|----------------|
+| `Signal.action(modify=fn)` | 每帧一个任意 Python 回调（fn 可 async） | ✅ 浏览器内 Pyodide 运行 | ✅ 本地 CPython 运行 | ❌ 没有编译计划，打包时拒绝并提示 |
+| 自定义 `Controller.step()` | 整控制器走 Python | ✅ 同上（Pyodide 形态） | ✅ | ❌ 同上 |
 
-两种逃生口的包都**没有 compiledController**：运行时要在浏览器里起 Pyodide 加载
-Python stdlib（首次多几秒、内存多几十 MB），每控制步一次回调边界。发布给大众的
-demo 优先降级成图节点；逃生口留给开发期和确实无法声明式表达的逻辑。
+两种逃生口都**没有 compiledController**，而 `botlab build` 只产带编译计划的
+`botlab-export` 发布包（embed 运行时、静态站点、编辑器「导入工作区」读的都是它），
+所以它们只能在调试环里跑：浏览器内 Pyodide 加载 Python stdlib（首次多几秒、内存多
+几十 MB），每控制步一次回调边界；或本地原生运行。发布给大众的 demo 优先降级成图
+节点；逃生口留给开发期和确实无法声明式表达的逻辑。
 
 优先级永远是：**能用图节点就不用逃生口**。
 

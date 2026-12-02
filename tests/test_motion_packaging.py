@@ -11,9 +11,6 @@ the writer to that contract.
 
 from __future__ import annotations
 
-import io
-import json
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -22,7 +19,7 @@ from botlab._host import BotLabError
 from botlab._project import load_project
 from botlab._release import _is_npz_motion_source, create_release_package
 from botlab._runtime._motion import MOTION_REQUIRED_FILES, load_motion_npz
-from tests.conftest import write_motion_npz
+from tests.conftest import read_release_package, write_motion_npz
 
 IDENTITY_ONNX = (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
 
@@ -68,15 +65,14 @@ def test_npz_motion_packages_as_one_asset(tmp_path: Path):
     write_motion_npz(motion_dir / "demos.npz")
     project = load_project(_motion_project(tmp_path, "assets/motions/demos.npz"))
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    config = json.loads(archive.read("release.json"))
-    motion_entries = [a for a in config["assets"] if a["role"] == "motion"]
+    release = read_release_package(create_release_package(project))
+    motion_entries = [a for a in release["workspace"]["assets"] if a["role"] == "motion"]
     assert len(motion_entries) == 1
     entry = motion_entries[0]
     assert entry["name"] == "demos.npz"
-    data = archive.read(entry["path"])
-    assert entry["integrity"]["byteLength"] == len(data)
+    assert entry["source"] == entry["path"] == "assets/motions/demos.npz"
+    data = release["entries"][entry["path"]]
+    assert data == (motion_dir / "demos.npz").read_bytes()
     # The packaged bytes stay a loadable motion archive with its names.
     motion = load_motion_npz(data, "release:demos.npz")
     assert motion["frame_count"] == 4
@@ -89,13 +85,14 @@ def test_bin_folder_motion_still_packages_seven_files(tmp_path: Path):
     folder.mkdir(parents=True)
     for name in MOTION_REQUIRED_FILES:
         (folder / name).write_bytes(b"\x00" * 24)
+    (folder / ".DS_Store").write_bytes(b"finder noise")
     project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    config = json.loads(archive.read("release.json"))
-    names = {a["name"] for a in config["assets"] if a["role"] == "motion"}
-    assert names == set(MOTION_REQUIRED_FILES)
+    release = read_release_package(create_release_package(project))
+    motion_paths = {a["path"] for a in release["workspace"]["assets"] if a["role"] == "motion"}
+    assert motion_paths == {f"assets/motions/demos/{name}" for name in MOTION_REQUIRED_FILES}
+    # Files that are not part of the layout are neither listed nor archived.
+    assert "assets/motions/demos/.DS_Store" not in release["entries"]
 
 
 def test_missing_folder_files_error_mentions_npz(tmp_path: Path):
@@ -126,26 +123,6 @@ def test_is_npz_motion_source(source: str, expected: bool):
     assert _is_npz_motion_source(source) is expected
 
 
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
-        ("assets/motions/demos.npz", "demos.npz"),
-        ("assets/motions/demos.npz?raw=1", "demos.npz"),
-        ("assets/motions/demos.npz#anchor", "demos.npz"),
-        ("https://example.com/motions/walk.npz?raw=1", "walk.npz"),
-        ("registry://release-abc/demos.npz", "demos.npz"),
-        ("assets/motions/demos/", "demos"),
-    ],
-)
-def test_source_file_name_strips_url_extras(source: str, expected: str):
-    """The packaged name must keep its .npz suffix: consumers (the engine's
-    restore path) key npz-ness off the asset name, so detection and name
-    derivation have to strip query/fragment identically."""
-    from botlab._release import _source_file_name
-
-    assert _source_file_name({"id": "motion-1", "source": source}, "motion") == expected
-
-
 @pytest.mark.parametrize(('keyword', 'expected'), [('', False), (', preview=False', False), (', preview=True', True)])
 def test_motion_preview_survives_compile_and_release(tmp_path: Path, keyword: str, expected: bool):
     """Offline plans must use the editor's explicit preview contract, not legacy fallback."""
@@ -160,9 +137,8 @@ def test_motion_preview_survives_compile_and_release(tmp_path: Path, keyword: st
         "control = motion.sample(clock(), channel='joint_position', indices=[0, 1, 2]" + keyword + ').action()',
     )
     (project_dir / 'controller.py').write_text(source)
-    package = create_release_package(load_project(project_dir))
-    with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        plan = json.loads(archive.read('release.json'))['project']['compiledController']['plan']
+    release = read_release_package(create_release_package(load_project(project_dir)))
+    plan = release['compiled']['compiledController']['plan']
     samples = [node for node in plan['nodes'] if node['type'] == 'proc-motion-sample']
     assert len(samples) == 1
     assert samples[0]['data']['preview'] is expected

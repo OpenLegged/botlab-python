@@ -51,9 +51,10 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | 报错关键词 | 原因 | 修复 |
 |-----------|------|------|
 | `Failed to fetch release.zip` | 服务没起/被代理拦 | 保留 CLI 起的服务；代理需放行 `/release.zip` |
-| `project digest does not match` | 包内容与 manifest 不一致 | 重新 `botlab build`（通常是包被改过） |
+| `Unsupported project export package` | 旧版包（带 `release.json` 的 `botlab-release`）或格式/版本不对 | 用新版 CLI 重新 `botlab build`；编辑器侧重新「下载发布包」 |
+| `Invalid Python release package` + `failed SHA-256 integrity` / `unexpected archive entry` | 包被改过或传输损坏 | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
+| `Invalid Python release package` + `revision does not match` / `does not match the project files` | `compiled.json` 不是从包里的源码编译的 | 重新 `botlab build`，不要手工拼包 |
 | `engine ABI` | UI 快照与 plan 编译期版本差代 | `botlab ui sync` 重新同步快照 |
-| `failed SHA-256 integrity` | 传输损坏 | 检查代理是否改写字节（gzip 透明解压等） |
 | 仿真黑屏 + 控制台 WebGL 报错 | 浏览器无硬件 WebGL | 换 Chrome/Edge，查 `chrome://gpu` |
 
 ## HIL 部署期（网关部署/装载/会话）
@@ -65,5 +66,5 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 ## 仍然报错时
 
 1. `botlab validate` 单独跑，拿到最早的失败点（错误按声明顺序抛出，修第一个）。
-2. 读 `release.json` 里的 `runtime.requiredNodeTypes`，与组件表对照定位节点。
+2. 读 `compiled.json` 里 manifest 的 `runtime.requiredNodeTypes`，与组件表对照定位节点。
 3. BotLab 平台编辑器里打开同构工程 Apply——平台报错带行号，能定位到 controller.py 具体位置。

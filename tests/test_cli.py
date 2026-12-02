@@ -3,12 +3,10 @@ covered by test_project.py)."""
 
 from __future__ import annotations
 
-import json
-import zipfile
-
 import pytest
 
 from botlab._cli import main
+from tests.conftest import read_release_package
 
 
 def test_version_reports_package_version(capsys):
@@ -26,11 +24,9 @@ def test_build_writes_default_release_zip(project_dir, capsys, monkeypatch):
     output = project_dir / "release.zip"
     assert output.is_file()
     assert "release.zip" in capsys.readouterr().out
-    archive = zipfile.ZipFile(output)
-    assert "release.json" in archive.namelist()
-    config = json.loads(archive.read("release.json"))
-    assert config["format"] == "botlab-release"
-    assert config["version"] == 3
+    release = read_release_package(output.read_bytes())
+    assert release["export"]["format"] == "botlab-export"
+    assert release["compiled"]["manifest"]["project"]["name"] == "Test Duck"
 
 
 def test_build_supports_explicit_out_path(project_dir, tmp_path):

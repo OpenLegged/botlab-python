@@ -3,11 +3,40 @@ layout writers for tests that exercise both supported asset formats."""
 
 from __future__ import annotations
 
+import io
+import json
 import struct
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+
+from botlab._release import (
+    COMPILED_ATTACHMENT_ENTRY,
+    EXPORT_MANIFEST_ENTRY,
+    PROJECT_ARCHIVE_ENTRY,
+    WORKSPACE_ARCHIVE_MANIFEST,
+)
+
+
+def read_release_package(package: bytes) -> dict:
+    """Unpack a botlab-export package for assertions: export.json,
+    compiled.json, the workspace archive bytes, its botlab.project.json and
+    its entries by name."""
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        export = json.loads(outer.read(EXPORT_MANIFEST_ENTRY))
+        compiled = json.loads(outer.read(COMPILED_ATTACHMENT_ENTRY))
+        archive = outer.read(PROJECT_ARCHIVE_ENTRY)
+    with zipfile.ZipFile(io.BytesIO(archive)) as inner:
+        entries = {name: inner.read(name) for name in inner.namelist()}
+    return {
+        "export": export,
+        "compiled": compiled,
+        "archive": archive,
+        "workspace": json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST]),
+        "entries": entries,
+    }
 
 CONTROLLER = '''
 from botlab import Model, PolicyController, Robot, concat, project

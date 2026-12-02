@@ -12,6 +12,11 @@ must never be copied from BotLab. Re-sync after BotLab-side changes:
 The SDK copy is byte-for-byte with no local edits: the top-level
 ``botlab_host`` module the mirror imports is aliased to ``botlab._host`` at
 import time in ``src/botlab/__init__.py``.
+
+The conformance fixtures BotLab's own tests run against are mirrored the same
+way: ``scripts/fixtures/<name>`` → ``tests/fixtures/<name>``. Both repositories
+replay them (project digest, site runtime selection) so the two
+implementations cannot drift apart.
 """
 
 from __future__ import annotations
@@ -24,6 +29,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_SUBDIR = Path("src/domain/python/botlab")
 TARGET_DIR = REPO_ROOT / "src" / "botlab" / "sdk"
+FIXTURES_SUBDIR = Path("scripts/fixtures")
+# BotLab scripts/fixtures/ file name → this repository's tests/fixtures/ path.
+SHARED_FIXTURES = {
+    "site-runtime-cases.json": Path("tests/fixtures/site-runtime-cases.json"),
+    "project-digest-vectors.json": Path("tests/fixtures/project-digest-vectors.json"),
+}
 
 
 def fail(message: str) -> int:
@@ -68,13 +79,25 @@ def main() -> int:
             "side first"
         )
 
+    fixtures = source_root / FIXTURES_SUBDIR
+    missing = [name for name in SHARED_FIXTURES if not (fixtures / name).is_file()]
+    if missing:
+        return fail(
+            f"{fixtures} is missing {', '.join(missing)}; a shared conformance fixture "
+            "moved on the BotLab side — update SHARED_FIXTURES in this script"
+        )
+
     if TARGET_DIR.exists():
         shutil.rmtree(TARGET_DIR)
     TARGET_DIR.mkdir(parents=True)
     for path in files:
         shutil.copy2(path, TARGET_DIR / path.name)
+    for name, target in SHARED_FIXTURES.items():
+        (REPO_ROOT / target).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fixtures / name, REPO_ROOT / target)
 
     print(f"synced {len(files)} SDK modules: {source} -> {TARGET_DIR}")
+    print(f"synced {len(SHARED_FIXTURES)} conformance fixtures: {fixtures} -> {REPO_ROOT / 'tests/fixtures'}")
     return 0
 
 
