@@ -471,6 +471,54 @@ class RotatedStateTest(unittest.TestCase):
         np.testing.assert_allclose(
             self.value("obs-base-ang-vel", {"imuSensors": True}), gyro, atol=1e-6
         )
+    def test_removed_alias_keys_are_ignored(self):
+        model, data = make_forward_model()
+        node_data = {"size": 1, "length": 1, "scales": 10, "defaultPos": [1] * 8,
+                     "joint2motorIdx": [2]}
+        output = obs.get_mujoco_observation("obs-qpos", context(model, data, node_data))
+        np.testing.assert_allclose(output, [0, 0, 1, 1, 0, 0, 0, 0], atol=1e-6)
+        with self.assertRaises(ValueError):
+            obs.constant_vector({"value": [1]})
+
+    def test_each_dropped_alias_key_reads_like_an_absent_key(self):
+        # BotLab#46 dropped the legacy alias keys from the plan contract; an
+        # alias-only node config now reads exactly like one with the key
+        # absent (no dim narrowing, no index gather, no default subtraction,
+        # no scale, no obs-actions node-data fallback) or fails with the same
+        # error.
+        model, data = make_forward_model()
+
+        def read(node_type, node_data):
+            try:
+                return obs.get_mujoco_observation(
+                    node_type, context(model, data, node_data)
+                ).tolist()
+            except ValueError as error:
+                return str(error)
+
+        cases = [
+            ("obs-qpos", {"size": 2}),
+            ("obs-qpos", {"length": 2}),
+            ("obs-qpos", {"scales": 10}),
+            ("obs-qpos", {"joint2motorIdx": [2]}),
+            ("obs-qpos", {"joint2motor_idx": [2]}),
+            ("obs-qpos", {"default_angles": [1] * 8}),
+            ("obs-qpos", {"defaultPos": [1] * 8}),
+            ("obs-qpos", {"default_pos": [1] * 8}),
+            ("obs-qpos", {"defaultDofPos": [1] * 8}),
+            ("obs-qpos", {"default_dof_pos": [1] * 8}),
+            ("obs-qpos", {"reference": [1] * 8}),
+            ("obs-qpos", {"offset": [1] * 8}),
+            ("obs-commands", {"size": 2}),
+            ("obs-commands", {"length": 2}),
+            ("obs-constant", {"value": [1]}),
+            ("obs-actions", {"values": [1, 2, 3]}),
+            ("obs-actions", {"action": [1, 2, 3]}),
+            ("obs-actions", {"actions": [1, 2, 3]}),
+        ]
+        for node_type, node_data in cases:
+            with self.subTest(node_type=node_type, node_data=node_data):
+                self.assertEqual(read(node_type, node_data), read(node_type, {}))
 
     def test_body_target_name_prefix_resolution(self):
         with_prefix = obs.get_mujoco_observation(
