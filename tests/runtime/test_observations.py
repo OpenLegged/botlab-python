@@ -953,12 +953,12 @@ class CameraFramesShapeTest(unittest.TestCase):
         return self.renderer
 
     def frames(self, spec):
-        original = obs._create_renderer
-        obs._create_renderer = self.fake_renderer
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = self.fake_renderer
         try:
             return obs.camera_frames(self.model, self.data, spec)
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
 
     def test_rgb_normalization_and_shape(self):
         frames = self.frames({"target": "torso", "width": 8, "height": 6, "outputMode": "rgb"})
@@ -1358,12 +1358,12 @@ class CameraCropTest(unittest.TestCase):
         return self.renderer
 
     def frames(self, spec):
-        original = obs._create_renderer
-        obs._create_renderer = self.fake_renderer
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = self.fake_renderer
         try:
             return obs.camera_frames(self.model, self.data, spec)
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
 
     def test_renderer_created_at_full_sensor_size(self):
         self.frames(
@@ -1391,8 +1391,8 @@ class CameraCropTest(unittest.TestCase):
             renderer.depth = np.arange(36 * 64, dtype=np.float32).reshape(36, 64) / 100.0
             return renderer
 
-        original = obs._create_renderer
-        obs._create_renderer = factory
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = factory
         try:
             frames = obs.camera_frames(
                 self.model,
@@ -1410,7 +1410,7 @@ class CameraCropTest(unittest.TestCase):
                 },
             )
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
         self.assertEqual(frames[0].shape, (18 * 32 * 3,))
         self.assertEqual(frames[1].shape, (18 * 32,))
         rgb = frames[0].reshape(18, 32, 3)
@@ -1525,8 +1525,8 @@ class DepthPostprocessTest(unittest.TestCase):
             renderer_box.depth[:, 1] = 15.0
             return renderer_box
 
-        original = obs._create_renderer
-        obs._create_renderer = factory
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = factory
         try:
             frames = obs.camera_frames(
                 model,
@@ -1542,7 +1542,7 @@ class DepthPostprocessTest(unittest.TestCase):
                 },
             )
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
         scaled = np.clip(np.array([[0.3, 1.0, 0.3]] * 3, dtype=np.float32), 0.0, 1.0)
         expected = _reference_gaussian(scaled, 3, 1.0)
         np.testing.assert_allclose(frames[0].reshape(3, 3), expected, atol=1e-6)
@@ -1642,8 +1642,8 @@ class DepthPostprocessTest(unittest.TestCase):
             "depthNoiseStd": 0.02,
             "nodeId": "cam",
         }
-        original = obs._create_renderer
-        obs._create_renderer = factory
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = factory
         try:
             obs.reset_camera_observation_state()
             first = obs.camera_frames(model, data, spec)[0]
@@ -1651,7 +1651,7 @@ class DepthPostprocessTest(unittest.TestCase):
             replay = obs.camera_frames(model, data, spec)[0]
             third = obs.camera_frames(model, data, spec)[0]
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
         self.assertEqual(first.shape, (12,))
         np.testing.assert_array_equal(first, replay)
         self.assertFalse(np.array_equal(first, third))
@@ -1674,15 +1674,15 @@ class DepthPostprocessTest(unittest.TestCase):
             "depthNoiseStd": 0.05,
         }
         processor.init(dict(spec, nodeType="obs-camera", nodeId="cam-reset"), [])
-        original = obs._create_renderer
-        obs._create_renderer = factory
+        original = obs._camera._create_renderer
+        obs._camera._create_renderer = factory
         try:
             obs.reset_camera_observation_state()
             first = obs.camera_frames(model, data, dict(spec, nodeId="cam-reset"))[0]
             processor.reset()
             replay = obs.camera_frames(model, data, dict(spec, nodeId="cam-reset"))[0]
         finally:
-            obs._create_renderer = original
+            obs._camera._create_renderer = original
         np.testing.assert_array_equal(first, replay)
 
 
