@@ -199,10 +199,10 @@ def test_invalid_observation_declarations(session, observation, message):
 
 def test_json_value_normalizes_integer_floats_and_rejects_nan():
     with pytest.raises(BotLabError, match="finite"):
-        _host._json_value(float("nan"), "x")
-    assert _host._json_value(1.0, "x") == 1
-    assert isinstance(_host._json_value(1.0, "x"), int)
-    assert _host._json_value({"b": 1, "a": [True, None]}, "x") == {"a": [True, None], "b": 1}
+        _host.json_value(float("nan"), "x")
+    assert _host.json_value(1.0, "x") == 1
+    assert isinstance(_host.json_value(1.0, "x"), int)
+    assert _host.json_value({"b": 1, "a": [True, None]}, "x") == {"a": [True, None], "b": 1}
 
 
 def test_option_parameter_membership(session):
