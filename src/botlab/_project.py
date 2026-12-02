@@ -397,9 +397,9 @@ def _load_project(project_dir: Path) -> LoadedProject:
         )
 
     # A modify() hook needs a live Python runtime: the editor debug loop runs
-    # it in Pyodide and `botlab run --native` runs it locally. The release
-    # package embeds a compiled plan only, so such a project is not packaged
-    # (create_release_package refuses it).
+    # it in Pyodide and `botlab run --native` runs it locally. The package is
+    # still written (import-only), but without a compiled plan: the embed and
+    # `--site` have no Python and refuse it by name.
     compiled_plan = None if has_modifier else plan
 
     digest = python_release_project_digest(manifest, source_files)
