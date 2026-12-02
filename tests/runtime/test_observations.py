@@ -430,10 +430,11 @@ class RotatedStateTest(unittest.TestCase):
         )
 
     def test_obs_imu_g1_reads_sensors(self):
-        # With a g1 profile the quaternion comes from the imu_quat sensor and
-        # the angular velocity from the imu_gyro sensor (body frame), which
-        # agrees with the root path when the site axes match the root body.
-        output = self.value("obs-imu", {"robot": "g1"})
+        # With imuSensors opted in (written at plan load; the legacy rule for a
+        # "g1" plan) the quaternion comes from the imu_quat sensor and the
+        # angular velocity from the imu_gyro sensor (body frame), which agrees
+        # with the root path when the site axes match the root body.
+        output = self.value("obs-imu", {"imuSensors": True})
         gyro = self.data.sensordata[4:7]
         np.testing.assert_allclose(output[:4], [HALF_SQRT2, 0, 0, HALF_SQRT2], atol=1e-6)
         np.testing.assert_allclose(output[4:], gyro, atol=1e-6)
@@ -441,16 +442,34 @@ class RotatedStateTest(unittest.TestCase):
 
     def test_obs_base_ang_vel_g1_sensor_and_fallback(self):
         np.testing.assert_allclose(
-            self.value("obs-base-ang-vel", {"robot": "g1"}),
+            self.value("obs-base-ang-vel", {"imuSensors": True}),
             self.data.sensordata[4:7],
             atol=1e-6,
         )
         # velocitySource 'sensor' with no matching linear-velocity sensor
         # falls through to the kinematic path (no silent zeros).
         np.testing.assert_allclose(
-            self.value("obs-base-lin-vel", {"robot": "g1", "velocitySource": "sensor"}),
+            self.value("obs-base-lin-vel", {"imuSensors": True, "velocitySource": "sensor"}),
             [0, -0.2, 0],
             atol=1e-6,
+        )
+
+    def test_imu_sensors_only_when_node_opts_in(self):
+        # Only the explicit imuSensors flag reads the model's IMU sensors; the
+        # former implicit "g1" profile keys no longer do (they are resolved
+        # once at plan load into imuSensors).
+        gyro = self.data.sensordata[4:7]
+        for node_data in (
+            {"imuSensors": False},
+            {},
+            {"robot": "g1"},
+            {"resolvedRobot": "g1"},
+            {"robotProfileApplied": "g1"},
+        ):
+            output = self.value("obs-base-ang-vel", node_data)
+            self.assertFalse(np.allclose(output, gyro), node_data)
+        np.testing.assert_allclose(
+            self.value("obs-base-ang-vel", {"imuSensors": True}), gyro, atol=1e-6
         )
 
     def test_body_target_name_prefix_resolution(self):
@@ -473,6 +492,60 @@ class RotatedStateTest(unittest.TestCase):
             "obs-qvel", context(self.model, self.data, {"dim": 2}, qvelOffset=5)
         )
         np.testing.assert_allclose(output, [0, 0], atol=1e-6)
+
+
+class ImuSensorsPlanLoadEndToEndTest(unittest.TestCase):
+    """Plan-load ``imuSensors`` resolution drives the real MuJoCo read path.
+
+    The user-visible promise of the explicit plan contract (BotLab#46): a
+    ``robot: "g1"`` plan without the field keeps reading the model's IMU
+    sensors exactly as before; the same plan with ``imuSensors: false`` reads
+    the kinematic root state instead. This goes through the real session
+    (``registerPolicyController``) and the real physics adapter
+    (``fill_observations``, the call the control loop makes every step) rather
+    than a hand-built observation context.
+    """
+
+    def _register_and_fill(self, node_data):
+        from botlab._runtime import _host_runtime
+        from botlab._runtime._physics import MujocoPhysics
+        from botlab._runtime._processors import build_registry
+
+        physics = MujocoPhysics.from_xml_string(MJCF, mujoco)
+        physics.data.qpos[3:7] = [HALF_SQRT2, 0, 0, HALF_SQRT2]
+        physics.data.qvel[:] = [0.2, 0, 0, 0.1, 0, 0, 0]
+        mujoco.mj_forward(physics.model, physics.data)
+        session = _host_runtime.LocalRuntimeSession(physics, registry=build_registry())
+        self.addCleanup(session.close)
+        plan = {
+            "robot": "g1",
+            "nodes": [
+                {"id": "imu", "type": "obs-imu", "data": dict(node_data, dim=7)},
+                {"id": "sink", "type": "out-scope", "data": {}},
+            ],
+            "edges": [{"id": "e", "source": "imu", "target": "sink"}],
+        }
+        session.registerPolicyController(plan)
+        physics.fill_observations(session._executor)
+        binding = session._executor.observation_bindings[0]
+        output = np.array(binding["processor"].output_buffers[0], dtype=np.float64)
+        gyro = np.array(physics.data.sensordata[4:7], dtype=np.float64)
+        return binding["data"].get("imuSensors"), output, gyro
+
+    def test_legacy_g1_plan_without_field_keeps_reading_imu_sensors(self):
+        flag, output, gyro = self._register_and_fill({})
+        self.assertIs(flag, True)
+        np.testing.assert_allclose(output[:4], [HALF_SQRT2, 0, 0, HALF_SQRT2], atol=1e-6)
+        np.testing.assert_allclose(output[4:], gyro, atol=1e-6)
+        self.assertFalse(np.allclose(output[4:], [0, -0.1, 0]))
+
+    def test_same_plan_with_imu_sensors_false_reads_root_state(self):
+        flag, output, _gyro = self._register_and_fill({"imuSensors": False})
+        self.assertIs(flag, False)
+        np.testing.assert_allclose(output[:4], [HALF_SQRT2, 0, 0, HALF_SQRT2], atol=1e-6)
+        # Kinematic root path: the legacy inverse-rotated root qvel
+        # (cf. test_unmarked_plan_preserves_legacy_angular_velocity).
+        np.testing.assert_allclose(output[4:], [0, -0.1, 0], atol=1e-6)
 
 
 class MujocoQueryTest(unittest.TestCase):
