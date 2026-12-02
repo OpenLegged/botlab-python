@@ -380,6 +380,30 @@ def test_read_project_export_verifies_every_part(project_dir: Path, tamper: str)
         read_project_export(package)
 
 
+@pytest.mark.parametrize("tamper", ["compiled-key-missing", "compiled-null-with-attachment"])
+def test_read_project_export_manifest_compiled_entry(project_dir: Path, tamper: str):
+    """`compiled: null` is the only way to say "no plan": a missing key is a
+    corrupt manifest, and a null with compiled.json still inside is a package
+    nobody would verify. The same vectors build-embed-plan.mjs runs."""
+    package = create_release_package(load_project(project_dir), metadata={"name": "T"})
+    with zipfile.ZipFile(BytesIO(package)) as outer:
+        entries = {name: outer.read(name) for name in outer.namelist()}
+    manifest = json.loads(entries[EXPORT_MANIFEST_ENTRY])
+    if tamper == "compiled-key-missing":
+        del manifest["compiled"]
+        expected = "entry paths are invalid"
+    else:
+        manifest["compiled"] = None
+        expected = 'has "compiled.json" but the manifest declares no compiled plan'
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as outer:
+        outer.writestr(EXPORT_MANIFEST_ENTRY, json.dumps(manifest, indent=2), compress_type=zipfile.ZIP_DEFLATED)
+        outer.writestr(PROJECT_ARCHIVE_ENTRY, entries[PROJECT_ARCHIVE_ENTRY], compress_type=zipfile.ZIP_STORED)
+        outer.writestr(COMPILED_ATTACHMENT_ENTRY, entries[COMPILED_ATTACHMENT_ENTRY], compress_type=zipfile.ZIP_DEFLATED)
+    with pytest.raises(BotLabError, match=expected):
+        read_project_export(buffer.getvalue())
+
+
 def test_site_runtime_conformance_cases():
     """The same vectors BotLab's scripts/site-runtime.test.mjs runs against
     build-embed-plan.mjs: facts per release, and the component ids a release

@@ -12,7 +12,9 @@
   upload): a ``botlab-export`` package, the same one the BotLab editor writes
   when you download a release package. ``--site <dir>`` assembles a
   self-contained static site around it instead (push the directory to GitHub
-  Pages and the demo runs from any sub-path).
+  Pages and the demo runs from any sub-path). Publishing does not depend on
+  compiling: a project with no compiled plan (``Signal.action(modify=...)``)
+  still exports a package for workspace import; ``--site`` refuses it.
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   UI snapshot tools, and the bundled docs location.
 
@@ -57,7 +59,16 @@ def _print_project_summary(project) -> None:
     else:
         print(
             "[botlab] plan: Signal.action(modify=...) keeps the project in Python — the editor "
-            "runs it in Pyodide, but it has no compiled plan and cannot be built into a release"
+            "runs it in Pyodide; the release package carries no compiled plan (import only, no site)"
+        )
+
+
+def _print_planless_note(project) -> None:
+    """Say what a package without a compiled plan can and cannot do; nothing to print otherwise."""
+    if project.compiled_plan is None:
+        print(
+            "[botlab] no compiled plan (Signal.action(modify=...)): this package imports into "
+            "the BotLab editor; the embed and `--site` cannot play it"
         )
 
 
@@ -144,10 +155,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.out:
         if args.report:
             raise BotLabError("--report only applies to native runs, not --out.")
+        # --out reviews the frozen artifact through /embed.html, which only plays a
+        # compiled plan: refuse before writing rather than serve a page that cannot run.
+        if project.compiled_plan is None and not args.no_server:
+            raise BotLabError(
+                "--out serves the frozen package through /embed.html, which cannot play a project "
+                "with no compiled plan (Signal.action(modify=...)). Add --no-server to write the "
+                "importable package alone, or run without --out for the editor debug loop."
+            )
         package = create_release_package(project, metadata=metadata)
         release_zip = Path(args.out).resolve()
         release_zip.write_bytes(package)
         print(f"[botlab] wrote {release_zip} ({len(package)} bytes)")
+        _print_planless_note(project)
         if args.no_server:
             return 0
         # --out serves the frozen artifact: the embed surface is what
@@ -184,9 +204,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # land on reload. `--browser` spells the default out explicitly.
     if args.report:
         raise BotLabError("--report only applies to native runs, not the editor debug loop.")
-    # A modify= project has no compiled plan and therefore no release package
-    # (the embed only runs compiled plans); the editor still executes it in
-    # Pyodide, so the loop serves on without one.
+    # A modify= project has no compiled plan, so there is no release for /embed.html
+    # to review (the embed only runs compiled plans); the editor still executes it
+    # in Pyodide, so the loop serves on without one.
     provider = None
     if project.compiled_plan is not None:
         package = build_debug_release(project)
@@ -251,6 +271,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         raise BotLabError(f"output directory does not exist: {output.parent}")
     output.write_bytes(package)
     print(f"[botlab] wrote {output} ({len(package)} bytes)")
+    _print_planless_note(project)
     return 0
 
 
@@ -258,6 +279,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     project = load_project(Path(args.project_dir or ".").resolve())
     package = create_release_package(project, metadata={"name": project.manifest["project"]["name"]})
     print(f"OK: {project.manifest['project']['name']} — release package would be {len(package)} bytes")
+    _print_planless_note(project)
     return 0
 
 

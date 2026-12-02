@@ -1,12 +1,16 @@
 """BotLab release package writer (``botlab-export`` v1).
 
-The browser embed runtime and the BotLab editor read one zip with three
+The browser embed runtime and the BotLab editor read one zip with two or three
 entries — the same bytes the editor's “下载发布包” writes (BotLab
 ``src/features/publishing/exportEnvelope.ts``):
 
-    export.json          摘要清单：另两项的路径、字节数与 SHA-256
+    export.json          摘要清单：各项的路径、字节数与 SHA-256；compiled 为 null 表示没有附件
     project.botlab.zip   工作区归档（botlab-project v2）：文本文件 + assets/ 二进制
-    compiled.json        { revision, manifest, compiledController }，由归档自己的文本编译得到
+    compiled.json        可选：{ revision, manifest, compiledController }，由归档自己的文本编译得到
+
+发布只要求工程能在编辑器里跑：导入工作区用的只是归档。编译计划是增量，控制器降解成纯 plan
+的工程才带；``Signal.action(modify=...)`` 这类逐帧 Python 编译不出计划，包照样发布，清单里显式写
+``compiled: null``——需要计划的读取端（独立站点、embed）明确拒绝，不静默降级。
 
 This module writes it from a loaded project. The workspace archive is the
 ``botlab-project`` v2 container the editor reserves for this CLI (the editor's
@@ -261,11 +265,13 @@ def create_release_package(
 ) -> bytes:
     """Build the ``botlab-export`` v1 package for a loaded project.
 
-    The package carries a compiled controller plan and the sources it was
-    compiled from; the embed runtime executes the plan without Python. A
-    project whose action hook needs a live runtime (``modify=...``) has no
-    plan and cannot be packaged — ``botlab run --native`` is the runtime for
-    those.
+    The package always carries the sources; a project whose controller
+    degrades to a plan also carries it as ``compiled.json``, which the embed
+    runtime executes without Python. A project whose action hook needs a live
+    runtime (``modify=...``) has no plan: the package is still written — the
+    editor's workspace import only needs the sources — with ``compiled: null``
+    in the manifest and no ``compiled.json``, and the readers that need the
+    plan (standalone site, embed) refuse it.
 
     ``compression`` picks the zip method: ``"deflate"`` for publishable
     packages (``botlab build``) and ``"stored"`` for the debug server, which
@@ -278,21 +284,17 @@ def create_release_package(
         from ._host import validate_project_panels
 
         validate_project_panels(project.manifest["panels"])
-    if project.compiled_plan is None:
-        raise BotLabError(
-            "Cannot create a release package: this project uses Signal.action(modify=...), "
-            "which needs a live Python runtime. The release embeds a compiled controller "
-            "plan and cannot run live Python. Run it natively with `botlab run --native`."
-        )
 
-    compiled = compiled_controller_envelope(
-        project.compiled_plan, project.manifest, project.files
-    )
-    if compiled["projectDigest"] != project.project_digest:
-        raise BotLabError(
-            "Cannot create release package: compiled controller does not match "
-            "the current manifest and source files."
+    compiled = None
+    if project.compiled_plan is not None:
+        compiled = compiled_controller_envelope(
+            project.compiled_plan, project.manifest, project.files
         )
+        if compiled["projectDigest"] != project.project_digest:
+            raise BotLabError(
+                "Cannot create release package: compiled controller does not match "
+                "the current manifest and source files."
+            )
 
     archive, listed = _workspace_archive(project, compression=compression)
     _validate_onnx_assets(listed, compiled)
@@ -303,21 +305,23 @@ def create_release_package(
         )
 
     revision = hashlib.sha256(archive).hexdigest()
-    compiled_bytes = json.dumps(
-        {
-            "revision": revision,
-            "manifest": project.manifest,
-            "compiledController": compiled,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    if len(compiled_bytes) > MAX_COMPILED_ATTACHMENT_BYTES:
-        raise BotLabError(
-            f"Cannot create release package: compiled.json is {len(compiled_bytes)} bytes, "
-            f"exceeding the {MAX_COMPILED_ATTACHMENT_BYTES}-byte limit."
-        )
+    compiled_bytes = None
+    if compiled is not None:
+        compiled_bytes = json.dumps(
+            {
+                "revision": revision,
+                "manifest": project.manifest,
+                "compiledController": compiled,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        if len(compiled_bytes) > MAX_COMPILED_ATTACHMENT_BYTES:
+            raise BotLabError(
+                f"Cannot create release package: compiled.json is {len(compiled_bytes)} bytes, "
+                f"exceeding the {MAX_COMPILED_ATTACHMENT_BYTES}-byte limit."
+            )
 
     normalized_metadata = {
         key: value.strip()
@@ -329,17 +333,26 @@ def create_release_package(
         "version": PROJECT_EXPORT_VERSION,
         **({"metadata": normalized_metadata} if normalized_metadata else {}),
         "project": {"path": PROJECT_ARCHIVE_ENTRY, "integrity": _sha256_integrity(archive)},
-        "compiled": {"path": COMPILED_ATTACHMENT_ENTRY, "integrity": _sha256_integrity(compiled_bytes)},
+        # No plan (modify=... keeps the project in Python): say so explicitly. A missing
+        # key reads as a corrupt manifest, not as "no attachment".
+        "compiled": None if compiled_bytes is None else {
+            "path": COMPILED_ATTACHMENT_ENTRY,
+            "integrity": _sha256_integrity(compiled_bytes),
+        },
     }
     stored = zipfile.ZIP_STORED
     deflated = zipfile.ZIP_DEFLATED
-    package = _write_zip([
+    entries = [
         (EXPORT_MANIFEST_ENTRY, json.dumps(manifest, indent=2).encode("utf-8"),
          stored if compression == "stored" else deflated),
         # The archive is already compressed; store it as-is.
         (PROJECT_ARCHIVE_ENTRY, archive, stored),
-        (COMPILED_ATTACHMENT_ENTRY, compiled_bytes, stored if compression == "stored" else deflated),
-    ])
+    ]
+    if compiled_bytes is not None:
+        entries.append(
+            (COMPILED_ATTACHMENT_ENTRY, compiled_bytes, stored if compression == "stored" else deflated)
+        )
+    package = _write_zip(entries)
     if len(package) > MAX_PYTHON_RELEASE_PACKAGE_BYTES:
         raise BotLabError(
             f"Cannot create release package: package is {len(package)} bytes, "

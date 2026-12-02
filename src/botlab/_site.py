@@ -351,7 +351,8 @@ def read_project_export(package: bytes) -> dict[str, Any]:
     archive bytes, and the compiled plan's projectDigest against the archive's
     own text files — the checks ``readProjectExport`` in BotLab's
     build-embed-plan.mjs runs, so a package the player cannot play fails here
-    instead of on the deployed page."""
+    instead of on the deployed page. A package published without a compiled
+    plan (``compiled: null``) is importable but not playable: refused here."""
     label = "Release package"
     if not 0 < len(package) <= MAX_RELEASE_ZIP_BYTES:
         raise BotLabError(f"Release package must be between 1 and {MAX_RELEASE_ZIP_BYTES} bytes.")
@@ -377,13 +378,25 @@ def read_project_export(package: bytes) -> dict[str, Any]:
                 f"version={shown.get('version', 'invalid')}. Build the package again with `botlab build`."
             )
         project, compiled = manifest.get("project"), manifest.get("compiled")
+        # 缺键不是「没有计划」：v1 从始就要求这一项，缺了按清单损坏处理；只有显式 null 表示没有附件。
         if not (
             _is_record(project)
             and project.get("path") == PROJECT_ARCHIVE_ENTRY
-            and _is_record(compiled)
-            and compiled.get("path") == COMPILED_ATTACHMENT_ENTRY
+            and "compiled" in manifest
+            and (compiled is None or (_is_record(compiled) and compiled.get("path") == COMPILED_ATTACHMENT_ENTRY))
         ):
             raise BotLabError(f"{label} export manifest entry paths are invalid.")
+        if compiled is None:
+            # 清单说没有附件，包里却塞了一份：没人会去核对它，不能当它不存在。
+            if COMPILED_ATTACHMENT_ENTRY in reader.entries:
+                raise BotLabError(
+                    f'{label} has "{COMPILED_ATTACHMENT_ENTRY}" but the manifest declares no compiled plan.'
+                )
+            raise BotLabError(
+                "Release package carries no compiled plan: this project runs live Python "
+                "(a custom Controller.step() or Signal.action(modify=...)), which the standalone "
+                "site cannot execute. Import the package into the BotLab editor to run it."
+            )
 
         # 附件（小）先于归档（大）验收：附件与归档对不上时不白解一次。
         project_integrity = _integrity_of(project.get("integrity"), label, "project archive", MAX_RELEASE_ZIP_BYTES)

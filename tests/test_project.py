@@ -26,6 +26,7 @@ from botlab._release import (
     WORKSPACE_ARCHIVE_MANIFEST,
     create_release_package,
 )
+from botlab._site import read_project_export
 from tests.conftest import read_release_package
 
 # Packaging validates model bytes when the optional `onnx` dependency is
@@ -251,35 +252,29 @@ def test_validate_compiled_plan_requires_single_action_hook():
         validate_compiled_plan(plan, manifest)
 
 
-def test_modify_hook_project_has_no_release_package(tmp_path: Path):
-    """modify=... needs a live Python runtime (the editor runs it in Pyodide,
-    `botlab run --native` locally); the release embeds a plan only."""
-    (tmp_path / "controller.py").write_text(
-        CONTROLLER.replace(
-            "action = actor(observation).action()",
-            "def soften(action, frame):\n"
-            "        return [value * 0.5 for value in action]\n"
-            "    action = actor(observation).action(modify=soften)",
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "main.py").write_text(MAIN, encoding="utf-8")
-    (tmp_path / "robot.preset.yaml").write_text(PRESET, encoding="utf-8")
-    robot_dir = tmp_path / "assets" / "robot"
-    robot_dir.mkdir(parents=True)
-    (robot_dir / "scene.xml").write_text("<mujoco/>", encoding="utf-8")
-    model_dir = tmp_path / "assets" / "models"
-    model_dir.mkdir(parents=True)
-    (model_dir / "policy.onnx").write_bytes(IDENTITY_ONNX)
-
-    project = load_project(tmp_path)
+def test_modify_hook_project_releases_without_a_compiled_plan(modify_project_dir: Path):
+    """modify=... keeps the project in Python (the editor runs it in Pyodide,
+    `botlab run --native` locally). Publishing must not depend on compiling:
+    the package is written for workspace import with `compiled: null` in the
+    manifest and no compiled.json, and the site reader refuses it by name."""
+    project = load_project(modify_project_dir)
     assert project.plan_has_modifier is True
     assert project.compiled_plan is None
     assert project.manifest["project"]["name"] == "Test Duck"
     assert "controller.py" in project.files
 
-    with pytest.raises(BotLabError, match=r"Signal\.action\(modify=\.\.\.\)"):
-        create_release_package(project)
+    package = create_release_package(project, metadata={"name": "Test Duck"})
+    assert package == create_release_package(project, metadata={"name": "Test Duck"})
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        assert set(outer.namelist()) == {EXPORT_MANIFEST_ENTRY, PROJECT_ARCHIVE_ENTRY}
+        manifest = json.loads(outer.read(EXPORT_MANIFEST_ENTRY))
+        with zipfile.ZipFile(io.BytesIO(outer.read(PROJECT_ARCHIVE_ENTRY))) as inner:
+            hook_source = inner.read("controller.py").decode("utf-8")
+    assert manifest["compiled"] is None
+    assert "modify=soften" in hook_source
+
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_export(package)
 
 
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):

@@ -55,14 +55,16 @@
 
 | 逃生口 | 能力 | `botlab run` | `botlab run --native` | `botlab build` |
 |--------|------|--------------|----------------------|----------------|
-| `Signal.action(modify=fn)` | 每帧一个任意 Python 回调（fn 可 async） | ✅ 浏览器内 Pyodide 运行 | ✅ 本地 CPython 运行 | ❌ 没有编译计划，打包时拒绝并提示 |
-| 自定义 `Controller.step()` | 整控制器走 Python | ✅ 同上（Pyodide 形态） | ✅ | ❌ 同上 |
+| `Signal.action(modify=fn)` | 每帧一个任意 Python 回调（fn 可 async） | ✅ 浏览器内 Pyodide 运行 | ✅ 本地 CPython 运行（`--native` / `--headless`） | ✅ 发布包不带编译计划（`compiled: null`）：只能导入编辑器，`--site` 拒绝并提示 |
+| 自定义 `Controller.step()` | 整控制器走 Python | ✅ 同上（Pyodide 形态） | ✅ 仅 `--headless`（装 live session 后再执行 `main.py`）；`--native` 走打包会话，加载时拒绝 | ❌ 打包会话加载时拒绝 |
 
-两种逃生口都**没有 compiledController**，而 `botlab build` 只产带编译计划的
-`botlab-export` 发布包（embed 运行时、静态站点、编辑器「导入工作区」读的都是它），
-所以它们只能在调试环里跑：浏览器内 Pyodide 加载 Python stdlib（首次多几秒、内存多
-几十 MB），每控制步一次回调边界；或本地原生运行。发布给大众的 demo 优先降级成图
-节点；逃生口留给开发期和确实无法声明式表达的逻辑。
+两种逃生口都**没有 compiledController**。发布不依赖编译：`modify=fn` 的工程照样产出
+`botlab-export` 发布包，只是清单里 `compiled: null`、不带 `compiled.json`——编辑器「导入
+工作区」只用归档，照样能导入；embed 运行时和静态站点需要编译计划，读取时明确拒绝。
+自定义 `Controller.step()` 目前连 CLI 的打包会话都进不去，所以还没有发布包。两者都只能
+在调试环里跑：浏览器内 Pyodide 加载 Python stdlib（首次多几秒、内存多几十 MB），每控制
+步一次回调边界；或本地原生运行。发布给大众的 demo 优先降级成图节点；逃生口留给开发期
+和确实无法声明式表达的逻辑。
 
 优先级永远是：**能用图节点就不用逃生口**。
 

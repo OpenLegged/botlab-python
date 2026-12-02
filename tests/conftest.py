@@ -93,6 +93,21 @@ def project_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
+MODIFY_CONTROLLER = CONTROLLER.replace(
+    "action = actor(observation).action()",
+    "def soften(action, frame):\n"
+    "        return [value * 0.5 for value in action]\n"
+    "    action = actor(observation).action(modify=soften)",
+)
+
+
+@pytest.fixture()
+def modify_project_dir(project_dir: Path) -> Path:
+    """The standard project with a modify= hook: no compiled plan, still publishable."""
+    (project_dir / "controller.py").write_text(MODIFY_CONTROLLER, encoding="utf-8")
+    return project_dir
+
+
 def _encode_bin(array, *, integer=False) -> bytes:
     """One .bin motion array: NPZ\\0 magic, ndims, shape, dtype, payload."""
     array = np.asarray(array)

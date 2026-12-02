@@ -3,6 +3,9 @@ covered by test_project.py)."""
 
 from __future__ import annotations
 
+import io
+import zipfile
+
 import pytest
 
 from botlab._cli import main
@@ -73,3 +76,54 @@ def test_docs_prints_bundled_docs_location(capsys):
     assert "component-reference.md" in out
     assert "decision-table.md" in out
     assert "error-guide.md" in out
+
+
+def test_build_and_validate_report_a_planless_package(modify_project_dir, tmp_path, capsys):
+    """Publishing does not depend on compiling: a modify= project still exports
+    (import-only), and build/validate say what the package cannot do."""
+    target = tmp_path / "exports" / "planless.zip"
+    target.parent.mkdir()
+    assert main(["build", str(modify_project_dir), "--out", str(target)]) == 0
+    assert "no compiled plan" in capsys.readouterr().out
+    with zipfile.ZipFile(io.BytesIO(target.read_bytes())) as outer:
+        assert set(outer.namelist()) == {"export.json", "project.botlab.zip"}
+    assert main(["validate", str(modify_project_dir)]) == 0
+    assert "no compiled plan" in capsys.readouterr().out
+
+
+def test_validate_prints_no_planless_note_for_a_compiled_project(project_dir, capsys):
+    assert main(["validate", str(project_dir)]) == 0
+    assert "no compiled plan" not in capsys.readouterr().out
+
+
+def test_build_site_refuses_a_planless_package(modify_project_dir, tmp_path, monkeypatch, capsys):
+    from botlab import _site
+
+    # The site builder only checks embed.html exists before reading the package.
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "embed.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: snapshot)
+    site = tmp_path / "site"
+    assert main(["build", str(modify_project_dir), "--site", str(site)]) == 2
+    assert "carries no compiled plan" in capsys.readouterr().err
+    assert not site.exists()
+
+
+def test_run_out_refuses_to_serve_a_planless_package(modify_project_dir, tmp_path):
+    """--out reviews the frozen package through /embed.html, which cannot play a
+    project with no plan: refused before anything is written. --no-server writes
+    the importable package alone."""
+    target = tmp_path / "planless.zip"
+    assert main(["run", str(modify_project_dir), "--out", str(target)]) == 2
+    assert not target.exists()
+    assert main(["run", str(modify_project_dir), "--no-server", "--out", str(target)]) == 0
+    assert target.is_file()
+
+
+def test_run_verbose_summarizes_a_planless_project(modify_project_dir, capsys, monkeypatch):
+    monkeypatch.setenv("BOTLAB_VERBOSE", "1")
+    assert main(["run", str(modify_project_dir), "--no-server"]) == 0
+    out = capsys.readouterr().out
+    assert "plan:" in out
+    assert "no compiled plan" in out
