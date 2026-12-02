@@ -5,7 +5,7 @@ import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ._host import BotLabError
+from ._errors import BotLabError
 
 
 def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,

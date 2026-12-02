@@ -348,7 +348,7 @@ def load_motion(source, project=None) -> dict:
         load_motion_npz,
     )
 
-    from ._host import BotLabError
+    from ._errors import BotLabError
 
     raw = Path(source)
     if raw.is_absolute():

@@ -37,7 +37,7 @@ from ._browser_runtime import (
     fetch_browser_runtime,
 )
 from ._debug import DebugReleaseProvider, _project_signature, build_debug_release
-from ._host import BotLabError
+from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
 from ._project import load_project
 from ._release import create_release_package

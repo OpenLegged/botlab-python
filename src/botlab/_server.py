@@ -32,7 +32,7 @@ import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 
-from ._host import BotLabError
+from ._errors import BotLabError
 from ._project import is_project_text_file, walk_project_files
 from .hil.protocol import error_details
 
