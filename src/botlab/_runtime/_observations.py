@@ -258,7 +258,7 @@ def _first_present(config, keys):
 
 
 def configured_dim(config, fallback):
-    raw = _first_present(config or {}, ("dim", "size", "length"))
+    raw = _first_present(config or {}, ("dim",))
     if raw is None or raw == "":
         if fallback > 0:
             return int(math.floor(fallback))
@@ -287,7 +287,7 @@ def vector_from(raw, dim, label, fallback=0.0):
 
 def constant_vector(config):
     config = config or {}
-    values = parse_number_list(_first_present(config, ("values", "value")), "obs-constant values")
+    values = parse_number_list(_first_present(config, ("values",)), "obs-constant values")
     if not values:
         raise _error("mujocoObservations", "obs-constant requires a finite values array")
     dim = configured_dim(config, len(values))
@@ -302,7 +302,7 @@ def constant_vector(config):
 def _index_map(config):
     config = config or {}
     values = parse_number_list(
-        _first_present(config, ("indices", "joint2motorIdx", "joint2motor_idx")), "indices"
+        _first_present(config, ("indices",)), "indices"
     )
     if not values:
         return None
@@ -315,16 +315,7 @@ def _index_map(config):
 def _default_value_source(config):
     return _first_present(
         config,
-        (
-            "defaultAngles",
-            "default_angles",
-            "defaultPos",
-            "default_pos",
-            "defaultDofPos",
-            "default_dof_pos",
-            "reference",
-            "offset",
-        ),
+        ("defaultAngles",),
     )
 
 
@@ -348,7 +339,7 @@ def transform_vector(values, config):
     values = np.asarray(values, dtype=np.float32)
     defaults = parse_number_list(_default_value_source(config), "default position")
     indices = _index_map(config)
-    parsed_scale = parse_number_list(_first_present(config, ("scale", "scales")), "scale")
+    parsed_scale = parse_number_list(_first_present(config, ("scale",)), "scale")
     scalar_scale = parsed_scale[0] if parsed_scale and len(parsed_scale) == 1 else math.nan
     scale_values = parsed_scale if parsed_scale and len(parsed_scale) > 1 else None
 
@@ -1070,7 +1061,7 @@ def _base_height(model, data):
 
 def _dim_bounded_end(node_data, start, source, label):
     """Narrow an offset-based slice to the observation's declared dim."""
-    raw = _first_present(node_data or {}, ("dim", "size", "length"))
+    raw = _first_present(node_data or {}, ("dim",))
     if raw is None or raw == "":
         return None
     dim = _number(raw)
@@ -1120,8 +1111,6 @@ def _actions_vector(context):
     model = context["model"]
     data = context["data"]
     raw = context.get("lastAction")
-    if raw is None:
-        raw = _first_present(node_data, ("values", "action", "actions"))
     raw_length = 0
     if raw is not None:
         try:
