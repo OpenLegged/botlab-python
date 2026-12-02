@@ -921,13 +921,9 @@ def _sensor_slice_by_name(model, data, names, length, label):
     return None
 
 
-def _is_g1_config(config):
-    config = config or {}
-    return (
-        config.get("robot") == "g1"
-        or config.get("resolvedRobot") == "g1"
-        or config.get("robotProfileApplied") == "g1"
-    )
+def _uses_imu_sensors(config):
+    """Node data ``imuSensors: true`` (written at plan load) opts into the model's IMU sensors."""
+    return (config or {}).get("imuSensors") is True
 
 
 def _root_kinematic_quaternion(model, data):
@@ -939,7 +935,7 @@ def _root_kinematic_quaternion(model, data):
 
 
 def _root_quaternion(model, data, config):
-    if _is_g1_config(config):
+    if _uses_imu_sensors(config):
         sensor_quat = _sensor_slice_by_name(
             model, data, ["imu_quat", "secondary_imu_quat"], 4, "data.sensordata imu_quat"
         )
@@ -1008,11 +1004,11 @@ def _velocity_source(config):
 
 def _should_read_g1_velocity_sensor(config):
     source = _velocity_source(config)
-    return source not in ("root", "qvel", "freejoint") and _is_g1_config(config)
+    return source not in ("root", "qvel", "freejoint") and _uses_imu_sensors(config)
 
 
 def _base_linear_velocity(model, data, config):
-    if _velocity_source(config) == "sensor" and _is_g1_config(config):
+    if _velocity_source(config) == "sensor" and _uses_imu_sensors(config):
         sensor_velocity = _sensor_slice_by_name(
             model,
             data,
