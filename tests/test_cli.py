@@ -122,17 +122,19 @@ def test_main_reports_oserror_subclasses_without_traceback(project_dir, capsys, 
     assert capsys.readouterr().err == "botlab: error: denied\n"
 
 
-def test_build_and_validate_report_a_planless_archive(modify_project_dir, tmp_path, capsys):
-    """Publishing does not depend on compiling: a modify= project still archives
-    (import-only), and build/validate say what the archive cannot do."""
+@pytest.mark.parametrize("project_fixture", ["modify_project_dir", "custom_controller_project_dir"])
+def test_build_and_validate_report_a_planless_archive(request, project_fixture, tmp_path, capsys):
+    """Publishing does not depend on compiling: a modify= or custom-Controller project
+    still archives (import-only), and build/validate say what the archive cannot do."""
+    project_dir = request.getfixturevalue(project_fixture)
     target = tmp_path / "exports" / "planless.zip"
     target.parent.mkdir()
-    assert main(["build", str(modify_project_dir), "--out", str(target)]) == 0
+    assert main(["build", str(project_dir), "--out", str(target)]) == 0
     assert "no compiled plan" in capsys.readouterr().out
     with zipfile.ZipFile(io.BytesIO(target.read_bytes())) as archive:
         assert "botlab.project.json" in archive.namelist()
         assert "compiled.json" not in archive.namelist()
-    assert main(["validate", str(modify_project_dir)]) == 0
+    assert main(["validate", str(project_dir)]) == 0
     assert "no compiled plan" in capsys.readouterr().out
 
 

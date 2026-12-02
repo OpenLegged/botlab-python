@@ -277,6 +277,26 @@ def test_root_compiled_json_is_not_a_source_file(project_dir: Path):
     assert create_project_archive(after) == create_project_archive(before)
 
 
+def test_custom_controller_project_archives_without_a_compiled_plan(custom_controller_project_dir: Path):
+    """A custom Controller runs entirely in Python (editor Pyodide, `botlab run
+    --native` / `--headless` locally). Loading does not refuse it: like modify=...,
+    the archive is written for workspace import without compiled.json, and the
+    standalone site reader refuses it by name."""
+    project = load_project(custom_controller_project_dir)
+    assert project.has_custom_controller is True
+    assert project.plan_has_modifier is False
+    assert project.compiled_plan is None
+    assert project.manifest["project"]["name"] == "Test Duck"
+
+    package = create_project_archive(project)
+    release = unpack_project_archive(package)
+    assert release["compiled"] is None
+    assert COMPILED_PLAN_ENTRY not in release["entries"]
+    assert "class Hold(Controller)" in release["entries"]["controller.py"].decode("utf-8")
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
+
+
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
     controller = CONTROLLER.replace('Robot("assets/robot/scene.xml",', 'Robot("assets/robot/scene.xml", name="G1",')
     controller += '\nfrom botlab import Sensor\ncamera = Sensor(robot, name="Depth", config={"outputMode": "depth"})\n'

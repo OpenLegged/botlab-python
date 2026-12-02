@@ -58,8 +58,6 @@ def test_runtime_calls_raise_without_session(clean_state):
         _host.observe("Robot")
     with pytest.raises(BotLabError, match="offline packager never infers"):
         _host.predictModel("Actor", [0.0])
-    with pytest.raises(BotLabError, match="Custom Controllers require"):
-        _host.registerStep(lambda: None)
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.updateMetrics({"x": 1.0})
     with pytest.raises(BotLabError, match="live simulation runtime"):
@@ -74,6 +72,17 @@ def test_runtime_calls_raise_without_session(clean_state):
         _host.readMujoco("Robot", "qpos")
     with pytest.raises(BotLabError, match="live simulation runtime"):
         _host.requestReset("why")
+
+
+def test_offline_registration_records_a_custom_controller(clean_state):
+    """Without a runtime session the packager cannot step a custom Controller, so
+    registration only records the fact: the package is then written without a plan
+    (the editor and the native runner execute main.py live)."""
+    _host.begin_project_declaration({})
+    _host.registerReset(lambda: None)
+    _host.registerStep(lambda: None, ["Robot"])
+    assert _host.ACTIVE.has_custom_controller is True
+    assert _host.ACTIVE.policy_controller_plan is None
 
 
 def test_interactive_input_reads_neutral_without_devices(clean_state):

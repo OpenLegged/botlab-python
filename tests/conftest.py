@@ -96,6 +96,33 @@ def modify_project_dir(project_dir: Path) -> Path:
     return project_dir
 
 
+CUSTOM_CONTROLLER = '''
+from botlab import Controller, Robot, project
+
+project("Test Duck", control_hz=50, physics_hz=200)
+robot = Robot("assets/robot/scene.xml", preset="robot.preset.yaml")
+
+
+class Hold(Controller):
+    def reset(self):
+        pass
+
+    def step(self, observation, frame):
+        return [0.0, 0.0, 0.0]
+
+
+def create_controller(sim):
+    return Hold(robot)
+'''
+
+
+@pytest.fixture()
+def custom_controller_project_dir(project_dir: Path) -> Path:
+    """The standard project driven by a custom Controller: no compiled plan, still publishable."""
+    (project_dir / "controller.py").write_text(CUSTOM_CONTROLLER, encoding="utf-8")
+    return project_dir
+
+
 def _encode_bin(array, *, integer=False) -> bytes:
     """One .bin motion array: NPZ\\0 magic, ndims, shape, dtype, payload."""
     array = np.asarray(array)

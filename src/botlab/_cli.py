@@ -60,8 +60,9 @@ def _print_project_summary(project) -> None:
         )
     else:
         print(
-            "[botlab] plan: Signal.action(modify=...) keeps the project in Python — the editor "
-            "runs it in Pyodide; the archive carries no compiled.json (import only, no site)"
+            "[botlab] plan: Signal.action(modify=...) or a custom Controller.step() keeps the "
+            "project in Python — the editor runs it in Pyodide; the archive carries no "
+            "compiled.json (import only, no site)"
         )
 
 
@@ -69,8 +70,8 @@ def _print_planless_note(project) -> None:
     """Say what an archive without a compiled plan can and cannot do; nothing to print otherwise."""
     if project.compiled_plan is None:
         print(
-            "[botlab] no compiled plan (Signal.action(modify=...)): this archive imports into "
-            "the BotLab editor; the embed and `--site` cannot play it"
+            "[botlab] no compiled plan (Signal.action(modify=...) or a custom Controller.step()): "
+            "this archive imports into the BotLab editor; the embed and `--site` cannot play it"
         )
 
 
@@ -184,8 +185,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if project.compiled_plan is None and not args.no_server:
             raise BotLabError(
                 "--out serves the frozen archive through /embed.html, which cannot play a project "
-                "with no compiled plan (Signal.action(modify=...)). Add --no-server to write the "
-                "importable archive alone, or run without --out for the editor debug loop."
+                "with no compiled plan (Signal.action(modify=...) or a custom Controller.step()). "
+                "Add --no-server to write the importable archive alone, or run without --out for "
+                "the editor debug loop."
             )
         package = create_project_archive(project)
         project_archive = Path(args.out).resolve()

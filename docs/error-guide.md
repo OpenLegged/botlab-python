@@ -25,11 +25,11 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `not a valid ONNX model` | model 资产字节解析失败（装了 `onnx` 包才检查） | 重新导出模型；见 `docs/onnx-export.md` |
 | `stores weights in external file(s)` | torch 2.x dynamo 导出把权重放进了旁边的 `.data` 文件 | 用 `convert_model_from_external_data` 内联回单文件；见 `docs/onnx-export.md` |
 | `call declares input_name/output_name … but the model … are […]` | 声明的图输入/输出名与 ONNX 图不符 | 导出时 `input_names=["obs"], output_names=["action"]`，或改声明与图一致 |
-| `main.py did not register a controller` | create_controller 没返回 PolicyController | 检查返回值与四行 main |
+| `main.py did not register a controller` | create_controller 没返回 PolicyController，也没返回自定义 Controller | 检查返回值与四行 main |
 | `control plan needs exactly one Signal.action()` | 0 个或 ≥2 个 action 标记 | 全计划恰好一个 `.action()` |
 | `requires unsupported node type` | plan 里有引擎白名单外节点 | SDK 版本与 BotLab 构造版本不匹配，重同步 UI/SDK |
 | `compiled controller does not match the current manifest` | 改了源码但 digest 过期 | 重新 build（正常流程不会触发） |
-| `carries no compiled plan (no compiled.json)` | 工程含 `Signal.action(modify=...)`，归档不带编译计划；`botlab build --site` 和不带 `--no-server` 的 `run --out` 需要计划 | `botlab build`（不带 `--site`）产出的归档可导入编辑器运行；要网页 embed 得把控制器改写成纯 Signal 表达式 |
+| `carries no compiled plan (no compiled.json)` | 工程含 `Signal.action(modify=...)` 或自定义 `Controller.step()`，归档不带编译计划；`botlab build --site` 和不带 `--no-server` 的 `run --out` 需要计划 | `botlab build`（不带 `--site`）产出的归档可导入编辑器运行；要网页 embed 得把控制器改写成纯 Signal 表达式 |
 | `Unsupported project archive: a legacy botlab-export release envelope` / `a legacy release.zip` | 把旧格式发布包（`export.json` 信封或带 `release.json` 的包）交给了 `--site` | 用新版 CLI 重新 `botlab build`；站点只收 `project.botlab.zip` 本身 |
 | `compiled plan was captured from different project sources` | `--site` 读到的归档里源码与 `compiled.json` 对不上（编译后改过包） | 重新 `botlab build --site`，不要手工改包 |
 | `UI snapshot is missing embed.html` | 包内无 UI 快照 | `botlab ui sync --botlab <BotLab 路径>` |

@@ -311,7 +311,8 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
         if COMPILED_PLAN_ENTRY not in reader.entries:
             raise BotLabError(
                 f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): this project runs "
-                "live Python (Signal.action(modify=...)), which the standalone site cannot execute. "
+                "live Python (Signal.action(modify=...) or a custom Controller.step()), which the "
+                "standalone site cannot execute. "
                 "Import the archive into the BotLab editor to run it."
             )
         attachment = _parse_json(
@@ -327,7 +328,7 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
         ):
             raise BotLabError(
                 f"{label} carries no compiled controller plan. The standalone runtime cannot "
-                "execute a live-Python (modify=…) controller."
+                "execute a live-Python (modify=… / custom Controller) controller."
             )
         project_digest = controller.get("projectDigest")
         if not (isinstance(project_digest, str) and _SHA256_HEX.match(project_digest)):
