@@ -372,6 +372,106 @@ def test_declare_control_axis_must_be_a_project_parameter(session):
         ))
 
 
+@pytest.mark.parametrize(("key", "normalized"), [
+    ("KeyR", "KeyR"),
+    ("r", "KeyR"),
+    (" ArrowUp ", "ArrowUp"),
+    ("1", "Digit1"),
+    ("F12", "F12"),
+    ("return", "Enter"),
+    ("Return", "Enter"),
+])
+def test_respawn_keyboard_key_normalizes_like_the_browser(key, normalized):
+    """The key code is written the way normalizeCommandKeyCode writes it, so both
+    ends put the same ``respawn.keyboard.key`` in the manifest."""
+    assert _host._parse_respawn_binding({"keyboard": {"key": key}}) == {"keyboard": {"key": normalized}}
+
+
+def test_parse_respawn_binding_keeps_the_gamepad_button_and_omits_an_undeclared_device():
+    assert _host._parse_respawn_binding({"keyboard": {"key": "KeyR"}, "gamepad": {"button": "X"}}) == {
+        "keyboard": {"key": "KeyR"},
+        "gamepad": {"button": "X"},
+    }
+    assert _host._parse_respawn_binding({"gamepad": {"button": "DPadUp"}}) == {"gamepad": {"button": "DPadUp"}}
+    assert _host._parse_respawn_binding(None) is None
+
+
+@pytest.mark.parametrize(("respawn", "message"), [
+    ("KeyR", "project respawn must be a mapping"),
+    ({"gamecube": {}}, 'unknown key "gamecube"'),
+    ({"keyboard": "KeyR"}, "project respawn.keyboard must be a mapping"),
+    ({"keyboard": {"key": "KeyR", "code": "KeyR"}}, r'must be \{key: "<code>"\}'),
+    ({"keyboard": {"button": "X"}}, r'must be \{key: "<code>"\}'),
+    ({"keyboard": {"key": 82}}, r'must be \{key: "<code>"\}'),
+    ({"keyboard": {"key": "  "}}, "respawn.keyboard.key is required"),
+    ({"keyboard": {"key": "KeyReturn"}}, "must be a KeyboardEvent.code value"),
+    ({"keyboard": {"key": "Backspace"}}, "cannot be Backspace"),
+    ({"keyboard": {"key": "backspace"}}, "cannot be Backspace"),
+    ({"gamepad": "X"}, "project respawn.gamepad must be a mapping"),
+    ({"gamepad": {"button": "A", "extra": 1}}, r'must be \{button: "<name>"\}'),
+    ({"gamepad": {"button": "Z"}}, 'button "Z" is not a gamepad button'),
+    ({}, "needs a keyboard key or a gamepad button"),
+])
+def test_invalid_respawn_bindings(respawn, message):
+    with pytest.raises(BotLabError, match=message):
+        _host._parse_respawn_binding(respawn)
+
+
+def test_manifest_carries_respawn_binding(session):
+    """The binding travels in the manifest (the site's page binds the key from
+    it); the native runner's flat manifest has no use for a page key."""
+    session.declare_resource(
+        "robot", "Robot", "assets/robot/scene.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    session.declare_project("P", None, None, {}, {"keyboard": {"key": "KeyR"}, "gamepad": {"button": "X"}})
+    assert session.project_manifest("Fallback")["respawn"] == {"keyboard": {"key": "KeyR"}, "gamepad": {"button": "X"}}
+    session.finish_declaration()
+    assert "respawn" not in _host.project_state().manifest()
+    _host.end_project_declaration()
+
+
+def test_manifest_without_respawn_binding_has_no_key(session):
+    _declare_robot_and_project(session)
+    assert "respawn" not in session.project_manifest("Fallback")
+    _host.end_project_declaration()
+
+
+def test_declare_project_rejects_an_invalid_respawn_binding(session):
+    session.declare_resource(
+        "robot", "Robot", "assets/robot/scene.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    with pytest.raises(BotLabError, match="cannot be Backspace"):
+        session.declare_project("P", None, None, {}, {"keyboard": {"key": "Backspace"}})
+
+
+def _command_node(**data):
+    return {"id": "commands", "type": "obs-commands", "data": data}
+
+
+def test_policy_controller_plan_cannot_claim_the_respawn_input(session):
+    """Mirror of the browser bridge: a plan whose command inputs use the respawn key
+    or button is refused when the controller is registered, single or grouped."""
+    session.declare_resource(
+        "robot", "Robot", "assets/robot/scene.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    session.declare_project("P", None, None, {}, {"keyboard": {"key": "KeyR"}, "gamepad": {"button": "X"}})
+    session.register_policy_controller({"nodes": [
+        _command_node(commandMappings=[{"keys": ["KeyW", "ArrowUp"], "button": "A"}]),
+    ]})
+    with pytest.raises(BotLabError, match='respawn key "KeyR" is already bound to a command input'):
+        session.register_policy_controller({"nodes": [
+            _command_node(commandBindings={"velocity": {"increase": "KeyR", "decrease": "KeyF"}}),
+        ]})
+    with pytest.raises(BotLabError, match='respawn button "X" is already bound to a command input'):
+        session.register_policy_controller({"version": 1, "controllers": [
+            {"nodes": []},
+            {"nodes": [_command_node(commandMappings=[{"key": "KeyW", "button": "X"}])]},
+        ]})
+
+
 def test_json_value_normalizes_integer_floats_and_rejects_nan():
     with pytest.raises(BotLabError, match="finite"):
         _host.json_value(float("nan"), "x")

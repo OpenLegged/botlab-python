@@ -412,6 +412,147 @@ def _parse_control_declaration(control: Any) -> dict:
     }
 
 
+# The respawn binding (``project(respawn=...)``): the page key / gamepad button a
+# site's page listens for. Mirrors respawnBinding (pythonDeclaredProject.ts) and
+# normalizeCommandKeyCode (commandKeys.ts): the key code is normalized here exactly
+# as the browser bridge normalizes it, so both ends write the same manifest.
+GAMEPAD_BUTTONS = (
+    "A", "B", "X", "Y",
+    "LB", "RB", "LT", "RT",
+    "Back", "Start", "LStick", "RStick",
+    "DPadUp", "DPadDown", "DPadLeft", "DPadRight",
+)
+_KEY_CODE = re.compile(r"^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|Arrow(Up|Down|Left|Right)|F([1-9]|1[0-2]))$")
+_EXACT_KEY_CODES = frozenset({
+    "Enter", "Backspace", "Tab", "Space", "Escape",
+    "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+    "Comma", "Period", "Slash", "Semicolon", "Quote", "BracketLeft", "BracketRight", "Backslash", "Minus", "Equal",
+    "Backquote",
+})
+_NAMED_KEY_CODES = {
+    "space": "Space",
+    "enter": "Enter",
+    "return": "Enter",
+    "backspace": "Backspace",
+    "tab": "Tab",
+    "esc": "Escape",
+    "escape": "Escape",
+    "shift": "ShiftLeft",
+    "shiftleft": "ShiftLeft",
+    "shiftright": "ShiftRight",
+    "ctrl": "ControlLeft",
+    "control": "ControlLeft",
+    "controlleft": "ControlLeft",
+    "controlright": "ControlRight",
+    "alt": "AltLeft",
+    "altleft": "AltLeft",
+    "altright": "AltRight",
+    "meta": "MetaLeft",
+    "metaleft": "MetaLeft",
+    "metaright": "MetaRight",
+}
+
+
+def _normalized_key_code(value: Any, field: str) -> str:
+    raw = ("" if value is None else str(value)).strip()
+    if not raw:
+        raise BotLabError(f"[botlab] {field} is required")
+    if _KEY_CODE.fullmatch(raw) or raw in _EXACT_KEY_CODES:
+        return raw
+    if len(raw) == 1 and raw.isascii() and raw.isalpha():
+        return f"Key{raw.upper()}"
+    if len(raw) == 1 and raw.isascii() and raw.isdigit():
+        return f"Digit{raw}"
+    named = _NAMED_KEY_CODES.get(raw.lower())
+    if named is None:
+        raise BotLabError(f"[botlab] {field} must be a KeyboardEvent.code value, a letter, a digit, or an arrow key")
+    return named
+
+
+def _respawn_section(value: Any, label: str) -> dict:
+    if not isinstance(value, dict):
+        raise BotLabError(f"[botlab] {label} must be a mapping")
+    return value
+
+
+def _parse_respawn_binding(value: Any) -> dict | None:
+    if value is None:
+        return None
+    raw = _respawn_section(value, "project respawn")
+    unknown = next((key for key in raw if key not in ("keyboard", "gamepad")), None)
+    if unknown is not None:
+        raise BotLabError(f'[botlab] project respawn has unknown key "{unknown}" (only keyboard/gamepad)')
+    binding: dict = {}
+    if raw.get("keyboard") is not None:
+        section = _respawn_section(raw["keyboard"], "project respawn.keyboard")
+        key = section.get("key")
+        if list(section) != ["key"] or not isinstance(key, str):
+            raise BotLabError('[botlab] project respawn.keyboard must be {key: "<code>"}')
+        normalized = _normalized_key_code(key, "respawn.keyboard.key")
+        # Backspace is the viewer's own reset key: one press would reset twice.
+        if normalized == "Backspace":
+            raise BotLabError("[botlab] project respawn.keyboard.key cannot be Backspace (the viewer reset key)")
+        binding["keyboard"] = {"key": normalized}
+    if raw.get("gamepad") is not None:
+        section = _respawn_section(raw["gamepad"], "project respawn.gamepad")
+        button = section.get("button")
+        if list(section) != ["button"] or not isinstance(button, str):
+            raise BotLabError('[botlab] project respawn.gamepad must be {button: "<name>"}')
+        if button not in GAMEPAD_BUTTONS:
+            raise BotLabError(
+                f'[botlab] project respawn.gamepad button "{button}" is not a gamepad button '
+                f"({', '.join(GAMEPAD_BUTTONS)})"
+            )
+        binding["gamepad"] = {"button": button}
+    if not binding:
+        raise BotLabError("[botlab] project respawn needs a keyboard key or a gamepad button")
+    return binding
+
+
+def _respawn_binding_conflicts(node_lists: list[list[Any]], respawn: dict) -> list[str]:
+    """Mirror of respawnBindingConflicts (respawnConflicts.ts): a key or button an
+    ``obs-commands`` node already claims cannot be the respawn input too, or one
+    press would drive the policy and reset the simulation at the same time."""
+    keys: set[str] = set()
+    buttons: set[str] = set()
+    for nodes in node_lists:
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("type") != "obs-commands":
+                continue
+            data = node.get("data")
+            if not isinstance(data, dict):
+                continue
+            bindings = data.get("commandBindings")
+            if isinstance(bindings, dict):
+                for raw_rule in bindings.values():
+                    if isinstance(raw_rule, dict):
+                        for code in (raw_rule.get("increase"), raw_rule.get("decrease")):
+                            if isinstance(code, str) and code.strip():
+                                keys.add(code)
+            mappings = data.get("commandMappings")
+            if not isinstance(mappings, list):
+                continue
+            for mapping in mappings:
+                if not isinstance(mapping, dict):
+                    continue
+                # The plan writes a list of keys (``keys``) or a single one (``key``).
+                raw_keys = mapping.get("keys") if mapping.get("keys") is not None else mapping.get("key")
+                for key in raw_keys if isinstance(raw_keys, list) else [raw_keys]:
+                    if isinstance(key, str) and key.strip():
+                        keys.add(key)
+                button = mapping.get("button")
+                if isinstance(button, str) and button.strip():
+                    buttons.add(button)
+    conflicts: list[str] = []
+    key = (respawn.get("keyboard") or {}).get("key")
+    if key and key in keys:
+        conflicts.append(f'[botlab] respawn key "{key}" is already bound to a command input')
+    button = (respawn.get("gamepad") or {}).get("button")
+    if button and button in buttons:
+        conflicts.append(f'[botlab] respawn button "{button}" is already bound to a command input')
+    return conflicts
+
+
 class HostSession:
     """One Apply: import controller.py, collect declarations, capture the plan."""
 
@@ -430,6 +571,7 @@ class HostSession:
         self._panels: dict | None = None
         self._observation: dict | None = None
         self._control: dict | None = None
+        self._respawn: dict | None = None
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
         self._has_custom_controller = False
@@ -491,7 +633,7 @@ class HostSession:
         self._resources.append(resolved)
         self._resource_ids.add(rid)
 
-    def declare_project(self, name, control_hz, physics_hz, parameters, panels=None):
+    def declare_project(self, name, control_hz, physics_hz, parameters, respawn=None, panels=None):
         if self._declaration_closed:
             raise BotLabError("[botlab] project() can only be called while a project is being applied")
         if self._project_name is not None:
@@ -512,6 +654,7 @@ class HostSession:
             raise BotLabError("[botlab] project parameters must be a mapping")
         for pid, value in parameters.items():
             self._parameters[pid] = _declared_parameter(pid, value)
+        self._respawn = _parse_respawn_binding(respawn)
         if panels is not None:
             self._panels = validate_project_panels(panels)
 
@@ -545,6 +688,24 @@ class HostSession:
     def register_policy_controller(self, plan, modifier=None):
         self._policy_controller_plan = json_value(plan, "policy controller plan")
         self._plan_has_modifier = modifier is not None
+        self._assert_no_respawn_conflicts(self._policy_controller_plan)
+
+    def _assert_no_respawn_conflicts(self, plan: dict) -> None:
+        # The browser bridge refuses such a plan when the controller is registered
+        # (a site built from it would fail the same check on load); refuse it here.
+        if self._respawn is None:
+            return
+        controllers = plan.get("controllers")
+        if isinstance(controllers, list):
+            node_lists = [
+                item["nodes"] for item in controllers
+                if isinstance(item, dict) and isinstance(item.get("nodes"), list)
+            ]
+        else:
+            node_lists = [plan["nodes"]] if isinstance(plan.get("nodes"), list) else []
+        conflicts = _respawn_binding_conflicts(node_lists, self._respawn)
+        if conflicts:
+            raise BotLabError(conflicts[0])
 
     def register_custom_controller(self):
         # A custom Controller runs in Python (editor Pyodide, native runner), so
@@ -746,6 +907,7 @@ class HostSession:
             "parameters": {pid: dict(value) for pid, value in self._parameters.items()},
             **({"control": deepcopy(self._control)} if self._control is not None else {}),
             **({"observation": deepcopy(self._observation)} if self._observation is not None else {}),
+            **({"respawn": deepcopy(self._respawn)} if self._respawn is not None else {}),
             "outputs": {"variables": [], "curves": []},
             **({"panels": deepcopy(self._panels)} if self._panels is not None else {}),
         }
@@ -888,10 +1050,10 @@ def declareResource(kind, rid, source, preset, provider, config, location=None):
 
 def declareProject(name, control_hz, physics_hz, parameters, respawn=None, location=None, panels=None):  # noqa: N802
     del location
-    # The respawn binding is a browser-interactive input (page key / gamepad
-    # button); the offline collector drops it like the control declaration.
-    del respawn
-    _active().declare_project(name, control_hz, physics_hz, parameters, panels)
+    # The respawn binding travels in the manifest like the control face: the site's
+    # page binds the key from the manifest next to the compiled plan, and the release
+    # digest covers it.
+    _active().declare_project(name, control_hz, physics_hz, parameters, respawn, panels)
     if panels is not None:
         return "botlab.panels.v1"
 
@@ -906,9 +1068,9 @@ def declareProjectControl(control, location=None):  # noqa: N802
 
 def declareProjectObservation(observation, location=None):  # noqa: N802
     del location
-    # Unlike the control declaration this one travels in the manifest: the
-    # browser composes the scene and publishes ``world_bodies`` to privileged
-    # observers; the native runner checks the body names against its model.
+    # Travels in the manifest: the browser composes the scene and publishes
+    # ``world_bodies`` to privileged observers; the native runner checks the
+    # body names against its model.
     _active().declare_observation(observation)
 
 
