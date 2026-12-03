@@ -22,7 +22,6 @@ from botlab._server import (
     BotlabUIRequestHandler,
     local_project_payload,
     print_startup_banner,
-    serve_project,
 )
 
 
@@ -31,7 +30,7 @@ class _QuietServer(socketserver.ThreadingTCPServer):
 
 
 @contextmanager
-def _running_server(project_dir: Path, tmp_path: Path):
+def _running_server(project_dir: Path, tmp_path: Path, release_provider=None):
     ui_dir = tmp_path / "ui"
     ui_dir.mkdir()
     (ui_dir / "index.html").write_text("<html>editor</html>", encoding="utf-8")
@@ -40,8 +39,7 @@ def _running_server(project_dir: Path, tmp_path: Path):
     handler.directory = str(ui_dir)
     server = _QuietServer(("127.0.0.1", 0), handler)
     server.botlab_ui_dir = ui_dir
-    server.botlab_project_archive = None
-    server.botlab_release_provider = None
+    server.botlab_release_provider = release_provider
     server.botlab_project_dir = project_dir
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -147,24 +145,36 @@ def test_startup_banner_omits_network_without_lan(capsys, monkeypatch):
     assert "Network" not in captured.out
 
 
-def test_serve_project_rejects_two_release_sources(project_dir: Path, tmp_path: Path):
-    """A finished archive and a rebuild-on-demand provider cannot both answer /release.zip."""
-    with pytest.raises(ValueError):
-        serve_project(
-            project_dir, tmp_path / "a.zip", "127.0.0.1", 0,
-            ui_dir=tmp_path, release_provider=lambda: b"",
-        )
+def test_release_endpoint_answers_the_provider(project_dir: Path, tmp_path: Path):
+    """/release.zip is whatever the provider answers — the only release source:
+    the debug loop's rebuild-on-demand release or the one `run --out` composed."""
+    calls = []
+
+    def provider() -> bytes:
+        calls.append(1)
+        return b"PK\x03\x04release bytes"
+
+    with _running_server(project_dir, tmp_path, release_provider=provider) as base:
+        with urlopen(f"{base}/release.zip") as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "application/zip"
+            assert response.read() == b"PK\x03\x04release bytes"
+        # Served fresh on every fetch, never from a file next to the project.
+        (project_dir / "release.zip").write_bytes(b"stale file")
+        with urlopen(f"{base}/release.zip") as response:
+            assert response.read() == b"PK\x03\x04release bytes"
+    assert len(calls) == 2
 
 
 def test_release_endpoint_answers_404_without_a_release(project_dir: Path, tmp_path: Path):
-    """A modify= project has no archive for /embed.html; the editor surface still works."""
+    """A modify= project has no release.zip for /embed.html; the editor surface still works."""
     with _running_server(project_dir, tmp_path) as base:
         with pytest.raises(HTTPError) as error:
             urlopen(f"{base}/release.zip")
         assert error.value.code == 404
+        assert b"no compiled controller plan" in error.value.read()
         with urlopen(f"{base}/local-project.json") as response:
             assert json.loads(response.read())["name"] == project_dir.name
-
 
 
 def test_local_project_endpoint_keeps_results_as_text(project_dir, tmp_path):

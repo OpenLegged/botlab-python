@@ -23,6 +23,7 @@ from botlab._release import (
     COMPILED_PLAN_ENTRY,
     WORKSPACE_ARCHIVE_MANIFEST,
     create_project_archive,
+    create_release_zip,
 )
 from botlab._site import read_project_archive
 from tests.conftest import unpack_project_archive
@@ -202,6 +203,36 @@ def test_create_project_archive_roundtrip(project_dir: Path):
         read_project_archive(package)
 
 
+def test_create_release_zip_roundtrip(project_dir: Path):
+    """release.zip = the project archive + its compiled.json: the plan and the
+    manifest it was compiled from, pinned to those sources by projectDigest. No
+    revision: an archive cannot carry its own digest."""
+    project = load_project(project_dir)
+    release = create_release_zip(load_project(project_dir))
+    with zipfile.ZipFile(io.BytesIO(release)) as archive:
+        # compiled.json sits right after the container manifest, before the sorted sources.
+        assert archive.namelist()[:2] == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY]
+        assert archive.testzip() is None
+    shipped = unpack_project_archive(release)
+    package = unpack_project_archive(create_project_archive(project))
+    assert {name: data for name, data in shipped["entries"].items() if name != COMPILED_PLAN_ENTRY} == (
+        package["entries"]
+    )
+
+    compiled = shipped["compiled"]
+    assert set(compiled) == {"manifest", "compiledController"}
+    assert compiled["manifest"] == project.manifest
+    controller = compiled["compiledController"]
+    assert set(controller) == {"kind", "version", "runtime", "projectDigest", "plan"}
+    assert controller["kind"] == "policy-controller-plan"
+    assert controller["version"] == 1
+    assert controller["runtime"]["abi"] == 1
+    assert controller["projectDigest"] == project.project_digest
+    assert controller["plan"] == project.compiled_plan
+    # The same bytes pass the standalone site's reader.
+    assert read_project_archive(release)["config"]["project"]["compiledController"] == controller
+
+
 def test_validate_compiled_plan_rejects_unknown_nodes():
     manifest = {"resources": [{"id": "R", "kind": "robot", "source": "s.xml", "config": {}}]}
     plan = {
@@ -260,11 +291,13 @@ def test_root_compiled_json_is_not_a_source_file(project_dir: Path):
     before = load_project(project_dir)
     (project_dir / "compiled.json").write_text('{"manifest": {}, "compiledController": {}}', encoding="utf-8")
     (project_dir / "project.botlab.zip").write_bytes(b"stale archive")
+    (project_dir / "release.zip").write_bytes(b"stale site")
     after = load_project(project_dir)
     assert "compiled.json" not in after.files
     assert after.files == before.files
     assert after.project_digest == before.project_digest
     assert create_project_archive(after) == create_project_archive(before)
+    assert create_release_zip(after) == create_release_zip(before)
 
 
 def test_custom_controller_project_archives_without_a_compiled_plan(custom_controller_project_dir: Path):
@@ -659,8 +692,9 @@ def test_runtime_results_do_not_change_release_sources_or_digest(project_dir):
         assert loaded.files == original.files
         assert loaded.project_digest == original.project_digest
         assert loaded.compiled_plan == original.compiled_plan
-        release = unpack_project_archive(create_project_archive(loaded))
+        release = unpack_project_archive(create_release_zip(loaded))
         assert not any(name.startswith("results/") for name in release["entries"])
+        assert release["compiled"]["compiledController"]["projectDigest"] == original.project_digest
 
 
 @pytest.mark.parametrize(("path", "content"), [

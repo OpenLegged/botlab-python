@@ -56,10 +56,15 @@ def run_native(
     report_path: str | None = None,
 ) -> int:
     """Serve the viewer surface and drive the native runner until it exits."""
-    package = build_debug_release(project)
-    provider = DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
+    # The viewer fetches /release.zip for the scene; a project without a plan
+    # has no release.zip to answer with (same as the editor debug loop).
+    provider = None
+    if project.compiled_plan is not None:
+        provider = DebugReleaseProvider(
+            project_dir, build_debug_release(project), _project_signature(project_dir)
+        )
     httpd, base_url = start_project_server(
-        project_dir, None, host, port, release_provider=provider, ui_dir=ui_snapshot_dir()
+        project_dir, host, port, release_provider=provider, ui_dir=ui_snapshot_dir()
     )
     server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     server_thread.start()

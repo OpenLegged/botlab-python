@@ -1,13 +1,13 @@
-"""The ``botlab run`` debug loop: a project archive built straight from source.
+"""The ``botlab run`` debug loop: the ``release.zip`` built straight from source.
 
 The browser runtime always fetches ``./release.zip``, so "run from source"
-means the debug server answers that request with the project archive
-(``project.botlab.zip`` with its ``compiled.json``) built in memory: zip
-entries STORED (no deflate pass), no file ever written to the project, and a
-rebuild in a fresh subprocess whenever any project file changed since the
-last fetch — reload the browser page after an edit and the new code runs,
-without restarting the CLI. Publishable archives stay the domain of
-``botlab build`` (DEFLATED, written to disk).
+means the debug server answers that request with the release — the project
+archive (``project.botlab.zip``) plus its ``compiled.json``, the only place
+the plan is written — built in memory: zip entries STORED (no deflate pass),
+no file ever written to the project, and a rebuild in a fresh subprocess
+whenever any project file changed since the last fetch — reload the browser
+page after an edit and the new code runs, without restarting the CLI.
+Archives written to disk stay the domain of ``botlab build`` (DEFLATED).
 """
 
 from __future__ import annotations
@@ -21,20 +21,29 @@ from pathlib import Path
 
 from ._errors import BotLabError
 from ._project import LoadedProject, load_project
-from ._release import create_project_archive
+from ._release import create_project_archive, create_release_zip
 
 # Directories that never describe project source state (caches, VCS, UI
 # snapshot data of other tools).
 _IGNORED_DIRECTORIES = {"__pycache__", "node_modules", "tmp"}
-# Build outputs: writing one must not trigger a debug rebuild.
-_IGNORED_FILES = {"release.zip", "project.botlab.zip", ".botlab.zip"}
+# Build outputs (an unpacked release.zip leaves compiled.json behind): writing
+# one must not trigger a debug rebuild.
+_IGNORED_FILES = {"release.zip", "project.botlab.zip", ".botlab.zip", "compiled.json"}
 
 Signature = tuple[tuple[str, int, int], ...]
 
 
 def build_debug_release(project: LoadedProject) -> bytes:
-    """Package a loaded project for the debug server (STORED, in memory)."""
-    return create_project_archive(project, compression="stored")
+    """Package a loaded project for the debug server (STORED, in memory): the
+    ``release.zip`` the embed plays. A project without a plan has nothing the
+    embed can play (the editor runs it in Pyodide, ``--native`` locally): it
+    gets the plain project archive, which the embed page refuses by name. The
+    debug loop of such a project wires no provider at all, so this only
+    matters when an edit drops the plan of a running loop: the rebuild must
+    not fail, the page must be told."""
+    if project.compiled_plan is None:
+        return create_project_archive(project, compression="stored")
+    return create_release_zip(project, compression="stored")
 
 
 def _project_signature(project_dir: Path) -> Signature:

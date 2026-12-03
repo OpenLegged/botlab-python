@@ -17,7 +17,7 @@ import pytest
 
 from botlab._host import BotLabError
 from botlab._project import load_project
-from botlab._release import _is_npz_motion_source, create_project_archive
+from botlab._release import _is_npz_motion_source, create_project_archive, create_release_zip
 from botlab._runtime._motion import MOTION_REQUIRED_FILES, load_motion_npz
 from tests.conftest import unpack_project_archive, write_motion_npz
 
@@ -89,8 +89,12 @@ def test_bin_folder_motion_still_packages_seven_files(tmp_path: Path):
     project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
 
     release = unpack_project_archive(create_project_archive(project))
-    motion_paths = {a["path"] for a in release["workspace"]["assets"] if a["role"] == "motion"}
-    assert motion_paths == {f"assets/motions/demos/{name}" for name in MOTION_REQUIRED_FILES}
+    motion_entries = [a for a in release["workspace"]["assets"] if a["role"] == "motion"]
+    assert {a["path"] for a in motion_entries} == {f"assets/motions/demos/{name}" for name in MOTION_REQUIRED_FILES}
+    # One declared entry per file of the layout, each under the motion resource.
+    assert {(a["resourceId"], a["source"], a["role"]) for a in motion_entries} == {
+        ("assets/motions/demos", "assets/motions/demos", "motion")
+    }
     # Files that are not part of the layout are neither listed nor archived.
     assert "assets/motions/demos/.DS_Store" not in release["entries"]
 
@@ -137,7 +141,7 @@ def test_motion_preview_survives_compile_and_release(tmp_path: Path, keyword: st
         "control = motion.sample(clock(), channel='joint_position', indices=[0, 1, 2]" + keyword + ').action()',
     )
     (project_dir / 'controller.py').write_text(source)
-    release = unpack_project_archive(create_project_archive(load_project(project_dir)))
+    release = unpack_project_archive(create_release_zip(load_project(project_dir)))
     plan = release['compiled']['compiledController']['plan']
     samples = [node for node in plan['nodes'] if node['type'] == 'proc-motion-sample']
     assert len(samples) == 1

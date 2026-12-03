@@ -212,10 +212,9 @@ def walk_project_files(project_dir: Path):
     project identity written between builds, an unpacked archive and editor
     scratch never reach classification. Dot-leading *files* (.gitignore, .env)
     are project text and go through is_project_text_file like any other name.
-    ``compiled.json`` is the archive format's reserved root entry (the derived
-    plan, not source): a user who unpacks a published ``project.botlab.zip``
-    and builds again must get the same ``files`` and the same
-    ``project_digest``.
+    ``compiled.json`` is the release.zip's root entry (the derived plan, not
+    source): a user who unpacks a site's ``release.zip`` and builds again must
+    get the same ``files`` and the same ``project_digest``.
     The source collector and the local payload server share this walk. The
     release source collector additionally excludes marked runtime results from
     the digest.
@@ -230,7 +229,7 @@ def walk_project_files(project_dir: Path):
         if is_project_junk_file(relative.as_posix()):
             continue
         # Root-level outputs the CLI / editor write into the folder (botlab build's
-        # release.zip, a saved *.botlab.zip, a published archive's compiled.json) are
+        # project.botlab.zip, a site's release.zip, an unpacked one's compiled.json) are
         # not project inputs either.
         if (
             parts[0] in ("release.zip", "compiled.json", "tmp")

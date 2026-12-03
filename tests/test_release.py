@@ -1,7 +1,8 @@
 """Project archive (project.botlab.zip) rules beyond the round-trip in
 test_project.py: determinism, the botlab-project v1 manifest the editor
-writes, the assets/ contract of the archive, and the limits the editor
-enforces on the archives it imports."""
+writes, the assets/ contract of the archive, the site's release.zip (the
+archive plus its compiled.json), and the limits the editor enforces on the
+archives it imports."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from botlab._release import (
     MAX_PROJECT_ARCHIVE_ENTRIES,
     WORKSPACE_ARCHIVE_MANIFEST,
     create_project_archive,
+    create_release_zip,
 )
 from botlab._site import read_project_archive
 from tests.conftest import unpack_project_archive
@@ -33,6 +35,7 @@ def _names(package: bytes) -> list[str]:
 def test_archive_is_deterministic(project_dir: Path):
     project = load_project(project_dir)
     assert create_project_archive(project) == create_project_archive(project)
+    assert create_release_zip(project) == create_release_zip(project)
     # No creation time anywhere: fixed entry timestamps.
     with zipfile.ZipFile(io.BytesIO(create_project_archive(project))) as archive:
         assert {info.date_time for info in archive.infolist()} == {(2000, 1, 1, 0, 0, 0)}
@@ -87,6 +90,37 @@ def test_project_archive_carries_no_compiled_plan(project_dir: Path):
         read_project_archive(package)
 
 
+@pytest.mark.parametrize("compression", ["deflate", "stored"])
+def test_release_zip_is_the_package_plus_compiled_json(project_dir: Path, compression: str):
+    """release.zip = the project archive byte for byte, plus its compiled.json
+    right after the container manifest, compressed like every other entry."""
+    project = load_project(project_dir)
+    package = create_project_archive(project, compression=compression)
+    release = create_release_zip(project, compression=compression)
+    assert _names(release) == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY, *_names(package)[1:]]
+    with zipfile.ZipFile(io.BytesIO(release)) as archive:
+        assert set(info.compress_type for info in archive.infolist()) == {
+            zipfile.ZIP_STORED if compression == "stored" else zipfile.ZIP_DEFLATED
+        }
+    packed = unpack_project_archive(package)
+    shipped = unpack_project_archive(release)
+    assert {name: data for name, data in shipped["entries"].items() if name != COMPILED_PLAN_ENTRY} == (
+        packed["entries"]
+    )
+    assert set(shipped["compiled"]) == {"manifest", "compiledController"}
+    assert shipped["compiled"]["manifest"] == project.manifest
+    assert shipped["compiled"]["compiledController"]["projectDigest"] == project.project_digest
+
+
+def test_release_zip_refuses_a_project_without_a_plan(modify_project_dir: Path):
+    """The embed has no Python, so a modify= / custom-Controller project has no
+    release.zip; its project archive is written all the same."""
+    project = load_project(modify_project_dir)
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        create_release_zip(project)
+    assert COMPILED_PLAN_ENTRY not in _names(create_project_archive(project))
+
+
 def test_archive_rejects_an_unknown_compression(project_dir: Path):
     with pytest.raises(BotLabError, match="archive compression must be 'deflate' or 'stored'"):
         create_project_archive(load_project(project_dir), compression="lzma")
@@ -126,17 +160,16 @@ def test_shared_resource_file_is_listed_once(project_dir: Path):
         ),
         encoding="utf-8",
     )
-    project = load_project(project_dir)
-    workspace = unpack_project_archive(create_project_archive(project))["workspace"]
-    models = [a for a in workspace["assets"] if a["role"] == "model"]
+    package = create_project_archive(load_project(project_dir))
+    models = [a for a in unpack_project_archive(package)["workspace"]["assets"] if a["role"] == "model"]
     assert [a["path"] for a in models] == ["assets/models/policy.onnx"]
     assert models[0]["resourceId"] == "assets/models/policy.onnx"
-    # Both declarers stay in the project manifest; the archive lists the file once.
-    assert [r["id"] for r in project.manifest["resources"] if r["kind"] == "model"] == [
+    release = read_project_archive(create_release_zip(load_project(project_dir)))
+    assert [r["id"] for r in release["config"]["project"]["manifest"]["resources"] if r["kind"] == "model"] == [
         "assets/models/policy.onnx",
         "critic",
     ]
-    assert [a["path"] for a in workspace["assets"] if a["path"].endswith(".onnx")] == [
+    assert [a["path"] for a in release["config"]["assets"] if a["path"].endswith(".onnx")] == [
         "assets/models/policy.onnx"
     ]
 
@@ -171,14 +204,14 @@ def test_mjcf_closure_travels_as_inventory_entries(project_dir: Path):
         "mimeType": "application/octet-stream",
         "role": "mesh",
     }
-    workspace = release["workspace"]
-    assert workspace["assetPaths"] == [
+    config = read_project_archive(create_release_zip(project))["config"]
+    assert config["project"]["assetPaths"] == [
         "assets/models/policy.onnx",
         "assets/robot/scene.xml",
         "assets/shared/body.xml",
         "assets/shared/mesh.obj",
     ]
-    assert next(a for a in workspace["assets"] if a["path"] == "assets/shared/mesh.obj") == {
+    assert next(a for a in config["assets"] if a["path"] == "assets/shared/mesh.obj") == {
         "resourceId": "workspace-asset-assets-shared-mesh.obj",
         "source": "assets/shared/mesh.obj",
         "path": "assets/shared/mesh.obj",
@@ -231,6 +264,7 @@ def test_inventory_ids_mirror_the_editor_synthetic_ids(project_dir: Path):
         *[a["resourceId"] for a in inventory],
     ]
     assert "workspace-asset-assets-a-b-c.obj" not in [a["resourceId"] for a in manifest["assets"]]
+    read_project_archive(create_release_zip(project))
 
 
 def test_declared_file_removed_after_load_is_an_error(project_dir: Path):
@@ -249,3 +283,18 @@ def test_archive_entry_limit(project_dir: Path):
     )
     with pytest.raises(BotLabError, match=f"entries; the editor accepts at most {MAX_PROJECT_ARCHIVE_ENTRIES}"):
         create_project_archive(inflated)
+
+
+def test_release_zip_counts_compiled_json_toward_the_entry_limit(project_dir: Path):
+    """The editor's entry limit applies to the whole zip, compiled.json included."""
+    project = load_project(project_dir)
+    headroom = MAX_PROJECT_ARCHIVE_ENTRIES - (1 + len(project.files) + len(project.asset_paths))
+    filler = {f"helpers/m{index:04d}.py": "" for index in range(headroom)}
+    files = {**project.files, **filler}
+    inflated = replace(
+        project, files=files, project_digest=python_release_project_digest(project.manifest, files)
+    )
+    # The package sits exactly at the limit; its plan pushes the release over.
+    assert len(_names(create_project_archive(inflated))) == MAX_PROJECT_ARCHIVE_ENTRIES
+    with pytest.raises(BotLabError, match=f"entries; the editor accepts at most {MAX_PROJECT_ARCHIVE_ENTRIES}"):
+        create_release_zip(inflated)

@@ -9,14 +9,14 @@
   read-only ``?ws=`` viewer of the running simulation. ``--headless`` runs
   natively without a viewer or HTTP server.
 - ``botlab build [PROJECT_DIR]`` — write ``project.botlab.zip`` locally (no
-  server, no upload): the project archive, the same ``botlab-project`` v2
-  container the BotLab editor saves and uploads, with the compiled plan as a
-  ``compiled.json`` root entry when the controller has one. ``--site <dir>``
-  assembles a self-contained static site around it instead (push the
-  directory to GitHub Pages and the demo runs from any sub-path). Publishing
-  does not depend on compiling: a project with no compiled plan
-  (``Signal.action(modify=...)``) still gets its archive for workspace
-  import; ``--site`` refuses it.
+  server, no upload): the project archive, the same ``botlab-project`` v1
+  container the BotLab editor saves and uploads — sources and assets, no
+  compiled plan. ``--site <dir>`` assembles a self-contained static site
+  instead (push the directory to GitHub Pages and the demo runs from any
+  sub-path) around the ``release.zip`` only the embed needs: the project
+  archive plus its ``compiled.json``. Publishing does not depend on compiling:
+  a project with no compiled plan (``Signal.action(modify=...)``) still gets
+  its archive; ``--site`` refuses it.
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   UI snapshot tools, and the bundled docs location.
 
@@ -44,7 +44,7 @@ from ._debug import DebugReleaseProvider, _project_signature, build_debug_releas
 from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
 from ._project import load_project
-from ._release import PROJECT_ARCHIVE_ENTRY, create_project_archive
+from ._release import PROJECT_ARCHIVE_ENTRY, create_project_archive, create_release_zip
 from ._server import serve_project, ui_snapshot_dir
 
 
@@ -61,17 +61,8 @@ def _print_project_summary(project) -> None:
     else:
         print(
             "[botlab] plan: Signal.action(modify=...) or a custom Controller.step() keeps the "
-            "project in Python — the editor runs it in Pyodide; the archive carries no "
-            "compiled.json (import only, no site)"
-        )
-
-
-def _print_planless_note(project) -> None:
-    """Say what an archive without a compiled plan can and cannot do; nothing to print otherwise."""
-    if project.compiled_plan is None:
-        print(
-            "[botlab] no compiled plan (Signal.action(modify=...) or a custom Controller.step()): "
-            "this archive imports into the BotLab editor; the embed and `--site` cannot play it"
+            "project in Python — the editor runs it in Pyodide, `--native` locally; the project "
+            "archive is written all the same, only a site / embed preview is out"
         )
 
 
@@ -180,30 +171,34 @@ def _cmd_run(args: argparse.Namespace) -> int:
         _print_project_summary(project)
 
     if args.out:
-        # --out reviews the frozen artifact through /embed.html, which only plays a
-        # compiled plan: refuse before writing rather than serve a page that cannot run.
+        # --out writes the project archive — the same package `botlab build`
+        # writes — and, unless --no-server, reviews the frozen artifact through
+        # /embed.html, which only plays a compiled plan: refuse before writing
+        # rather than serve a page that cannot run.
         if project.compiled_plan is None and not args.no_server:
             raise BotLabError(
-                "--out serves the frozen archive through /embed.html, which cannot play a project "
-                "with no compiled plan (Signal.action(modify=...) or a custom Controller.step()). "
-                "Add --no-server to write the importable archive alone, or run without --out for "
-                "the editor debug loop."
+                "--out previews the frozen archive through /embed.html, which cannot play a "
+                "project with no compiled plan (Signal.action(modify=...) or a custom "
+                "Controller.step()). Add --no-server to write the project archive alone, or "
+                "run without --out for the editor debug loop."
             )
         package = create_project_archive(project)
         project_archive = Path(args.out).resolve()
         project_archive.write_bytes(package)
-        print(f"[botlab] wrote {project_archive} ({len(package)} bytes)")
-        _print_planless_note(project)
+        print(f"[botlab] wrote {project_archive} ({len(package)} bytes) — the project archive")
         if args.no_server:
             return 0
-        # --out serves the frozen artifact: the embed surface is what
-        # reviews it, since the editor debug loop always reads live sources.
+        # The embed only plays a release.zip (the archive plus its compiled
+        # plan): compose it in memory from the same project — the package is
+        # deterministic, so its archive half is exactly the file just written
+        # — and serve that frozen release, rebuild-on-change off.
+        release = create_release_zip(project)
         serve_project(
             project_dir,
-            project_archive,
             args.host,
             args.port,
             open_browser=not args.no_browser,
+            release_provider=lambda: release,
             entry="/embed.html",
             ui_dir=ensure_browser_runtime(),
         )
@@ -228,17 +223,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # itself executes the project (MuJoCo WASM + ONNX Runtime Web); this
     # server only feeds it sources and assets, rebuilding on change so edits
     # land on reload. `--browser` spells the default out explicitly.
-    # A modify= project has no compiled plan, so there is no archive for /embed.html
-    # to review (the embed only runs compiled plans); the editor still executes it
-    # in Pyodide, so the loop serves on without one.
+    # A modify= project has no compiled plan, so there is no release.zip for
+    # /embed.html to play (the embed only runs compiled plans); the editor
+    # still executes it in Pyodide, so the loop serves on without one.
     provider = None
     if project.compiled_plan is not None:
         package = build_debug_release(project)
         provider = DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
         if os.environ.get("BOTLAB_VERBOSE"):
             print(
-                f"[botlab] debug archive: {len(package)} bytes in memory (no zip written) — "
-                "edit the project, reload the page, the archive rebuilds"
+                f"[botlab] debug release.zip: {len(package)} bytes in memory (no zip written) — "
+                "edit the project, reload the page, the release rebuilds"
             )
     if args.no_server:
         return 0
@@ -260,7 +255,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise BotLabError(str(error)) from error
     serve_project(
         project_dir,
-        None,
         args.host,
         args.port,
         open_browser=not args.no_browser,
@@ -272,14 +266,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
-    """Write the project archive (``project.botlab.zip``) locally, no upload."""
+    """Write the project archive (``project.botlab.zip``) locally, no upload.
+
+    ``--site`` additionally assembles the static site around the site's own
+    ``release.zip`` — the project archive plus its ``compiled.json``, the only
+    artifact that carries the plan.
+    """
     project_dir = Path(args.project_dir or ".").resolve()
     project = load_project(project_dir)
     package = create_project_archive(project)
     if args.site:
         from ._site import build_site_directory
 
-        stats = build_site_directory(package, Path(args.site).resolve())
+        stats = build_site_directory(create_release_zip(project), Path(args.site).resolve())
         print(
             f"[botlab] wrote {stats['out_dir']} ({stats['files']} files, "
             f"{stats['total_bytes']} bytes) for project {stats['project']!r}"
@@ -292,7 +291,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
         raise BotLabError(f"output directory does not exist: {output.parent}")
     output.write_bytes(package)
     print(f"[botlab] wrote {output} ({len(package)} bytes)")
-    _print_planless_note(project)
     return 0
 
 
@@ -300,7 +298,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     project = load_project(Path(args.project_dir or ".").resolve())
     package = create_project_archive(project)
     print(f"OK: {project.manifest['project']['name']} — project archive would be {len(package)} bytes")
-    _print_planless_note(project)
     return 0
 
 
@@ -588,8 +585,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--port", type=int, default=0, help="bind port (default: random free port)")
     run.add_argument(
         "--out",
-        help="serve the project archive written to this path through /embed.html instead of "
-        "the in-memory debug archive (disables rebuild-on-change)",
+        help="write the project archive to this path (the package `botlab build` writes, no "
+        "compiled plan) and serve /embed.html on it instead of the editor debug loop "
+        "(disables rebuild-on-change; add --no-server to write it alone)",
     )
     run.add_argument(
         "--no-server",
@@ -622,9 +620,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build.add_argument(
         "--site",
-        help="also assemble a self-contained static site directory at this path "
-        "(serve it as-is, e.g. on GitHub Pages); without --out no separate "
-        "project.botlab.zip is written",
+        help="also assemble a self-contained static site directory at this path around "
+        "the site's release.zip (the project archive plus compiled.json; serve it "
+        "as-is, e.g. on GitHub Pages); without --out no separate project.botlab.zip "
+        "is written",
     )
     build.set_defaults(func=_cmd_build)
 

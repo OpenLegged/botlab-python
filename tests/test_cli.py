@@ -4,11 +4,13 @@ covered by test_project.py)."""
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import pytest
 
 from botlab._cli import main
+from botlab._host import BotLabError
 from botlab._site import read_project_archive
 from tests.conftest import unpack_project_archive
 
@@ -23,6 +25,8 @@ def test_version_reports_package_version(capsys):
 
 
 def test_build_writes_default_project_archive(project_dir, capsys, monkeypatch):
+    """`botlab build` writes the editor's botlab-project v1 package — sources and
+    assets, no compiled.json — whatever the project could compile."""
     monkeypatch.chdir(project_dir)
     assert main(["build"]) == 0
     output = project_dir / "project.botlab.zip"
@@ -31,10 +35,13 @@ def test_build_writes_default_project_archive(project_dir, capsys, monkeypatch):
     assert "project.botlab.zip" in out
     assert "no compiled plan" not in out
     with zipfile.ZipFile(io.BytesIO(output.read_bytes())) as archive:
-        assert {"botlab.project.json", "compiled.json", "main.py", "controller.py"} <= set(archive.namelist())
+        assert {"botlab.project.json", "main.py", "controller.py"} <= set(archive.namelist())
+        assert "compiled.json" not in archive.namelist()
     release = unpack_project_archive(output.read_bytes())
-    assert release["compiled"]["manifest"]["project"]["name"] == "Test Duck"
-    assert read_project_archive(output.read_bytes())["config"]["project"]["compiledController"]
+    assert release["compiled"] is None
+    assert (release["workspace"]["format"], release["workspace"]["version"]) == ("botlab-project", 1)
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(output.read_bytes())
 
 
 def test_build_supports_explicit_out_path(project_dir, tmp_path):
@@ -57,11 +64,43 @@ def test_validate_reports_archive_size(project_dir, capsys):
 
 
 def test_run_no_server_writes_out(project_dir, tmp_path):
+    """--out is the project archive `botlab build` writes, plan or no plan."""
     target = tmp_path / "exported.zip"
     assert main(["run", str(project_dir), "--no-server", "--out", str(target)]) == 0
     assert target.is_file()
-    config = read_project_archive(target.read_bytes())["config"]
-    assert config["project"]["manifest"]["project"]["name"] == "Test Duck"
+    release = unpack_project_archive(target.read_bytes())
+    assert release["compiled"] is None
+    assert (release["workspace"]["format"], release["workspace"]["version"]) == ("botlab-project", 1)
+    assert release["entries"]["controller.py"] == (project_dir / "controller.py").read_bytes()
+    built = tmp_path / "built.zip"
+    assert main(["build", str(project_dir), "--out", str(built)]) == 0
+    assert target.read_bytes() == built.read_bytes()
+
+
+def test_run_out_serves_a_release_composed_from_the_package(project_dir, tmp_path, monkeypatch):
+    """--out writes the pure package; the /embed.html preview plays a
+    release.zip — that package plus its compiled.json — composed in memory."""
+    from botlab import _cli
+
+    seen = {}
+
+    def fake_serve(project_dir, host, port, **kwargs):
+        seen.update(kwargs)
+        return "http://127.0.0.1:1/embed.html"
+
+    monkeypatch.setattr(_cli, "serve_project", fake_serve)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
+    target = tmp_path / "frozen.zip"
+    assert main(["run", str(project_dir), "--out", str(target)]) == 0
+    package = unpack_project_archive(target.read_bytes())
+    assert package["compiled"] is None
+    assert seen["entry"] == "/embed.html"
+    served = unpack_project_archive(seen["release_provider"]())
+    assert set(served["compiled"]) == {"manifest", "compiledController"}
+    assert served["compiled"]["manifest"]["project"]["name"] == "Test Duck"
+    assert {name: data for name, data in served["entries"].items() if name != "compiled.json"} == (
+        package["entries"]
+    )
 
 
 @pytest.mark.parametrize("execution", ["--browser", "--native"])
@@ -123,44 +162,52 @@ def test_main_reports_oserror_subclasses_without_traceback(project_dir, capsys, 
 
 
 @pytest.mark.parametrize("project_fixture", ["modify_project_dir", "custom_controller_project_dir"])
-def test_build_and_validate_report_a_planless_archive(request, project_fixture, tmp_path, capsys):
+def test_build_and_validate_write_a_planless_project_archive(request, project_fixture, tmp_path, capsys):
     """Publishing does not depend on compiling: a modify= or custom-Controller project
-    still archives (import-only), and build/validate say what the archive cannot do."""
+    gets the same package as any other — and build/validate need not apologize for
+    it, since the package is the deliverable and only a site / preview is out."""
     project_dir = request.getfixturevalue(project_fixture)
     target = tmp_path / "exports" / "planless.zip"
     target.parent.mkdir()
     assert main(["build", str(project_dir), "--out", str(target)]) == 0
-    assert "no compiled plan" in capsys.readouterr().out
+    assert "no compiled plan" not in capsys.readouterr().out
     with zipfile.ZipFile(io.BytesIO(target.read_bytes())) as archive:
-        assert "botlab.project.json" in archive.namelist()
-        assert "compiled.json" not in archive.namelist()
+        names = archive.namelist()
+        assert names[0] == "botlab.project.json"
+        assert "compiled.json" not in names
+        assert json.loads(archive.read("botlab.project.json"))["version"] == 1
     assert main(["validate", str(project_dir)]) == 0
-    assert "no compiled plan" in capsys.readouterr().out
+    assert "project archive would be" in capsys.readouterr().out
 
 
-def test_build_site_refuses_a_planless_archive(modify_project_dir, tmp_path, monkeypatch, capsys):
+def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, monkeypatch, capsys):
+    """A site is assembled around a release.zip, which a project without a plan
+    cannot have: refused before anything is written, package included."""
     from botlab import _site
 
-    # The site builder only checks embed.html exists before reading the archive.
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     (snapshot / "embed.html").write_text("<html></html>", encoding="utf-8")
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: snapshot)
     site = tmp_path / "site"
-    assert main(["build", str(modify_project_dir), "--site", str(site)]) == 2
+    target = tmp_path / "planless.zip"
+    assert main(["build", str(modify_project_dir), "--site", str(site), "--out", str(target)]) == 2
     assert "carries no compiled plan" in capsys.readouterr().err
     assert not site.exists()
+    assert not target.exists()
 
 
-def test_run_out_refuses_to_serve_a_planless_archive(modify_project_dir, tmp_path):
-    """--out reviews the frozen archive through /embed.html, which cannot play a
-    project with no plan: refused before anything is written. --no-server writes
-    the importable archive alone."""
+def test_run_out_refuses_to_preview_a_planless_project(modify_project_dir, tmp_path, capsys):
+    """--out reviews the frozen package through /embed.html, which cannot play a
+    project with no plan: the preview is refused before anything is written.
+    --no-server writes the project archive alone."""
     target = tmp_path / "planless.zip"
     assert main(["run", str(modify_project_dir), "--out", str(target)]) == 2
+    assert "/embed.html" in capsys.readouterr().err
     assert not target.exists()
     assert main(["run", str(modify_project_dir), "--no-server", "--out", str(target)]) == 0
     assert target.is_file()
+    assert "compiled.json" not in unpack_project_archive(target.read_bytes())["entries"]
 
 
 def test_run_verbose_summarizes_a_planless_project(modify_project_dir, capsys, monkeypatch):
@@ -168,7 +215,7 @@ def test_run_verbose_summarizes_a_planless_project(modify_project_dir, capsys, m
     assert main(["run", str(modify_project_dir), "--no-server"]) == 0
     out = capsys.readouterr().out
     assert "plan:" in out
-    assert "no compiled.json" in out
+    assert "project archive is written all the same" in out
 
 
 @pytest.mark.parametrize("action", ["sync", "export"])

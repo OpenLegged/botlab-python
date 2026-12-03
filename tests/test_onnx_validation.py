@@ -18,7 +18,7 @@ import pytest
 
 from botlab._host import BotLabError
 from botlab._project import load_project
-from botlab._release import _validate_onnx_model, create_project_archive
+from botlab._release import _validate_onnx_model, create_project_archive, create_release_zip
 
 TESTS_DIR = Path(__file__).resolve().parent
 IDENTITY_ONNX = (TESTS_DIR / "assets" / "identity.onnx").read_bytes()
@@ -99,6 +99,20 @@ def test_declared_output_name_must_exist_in_the_graph(tmp_path: Path, onnx_modul
     )
     with pytest.raises(BotLabError, match=r'output_name "wrong".*outputs are \[.action.\]'):
         create_project_archive(project)
+
+
+@pytest.mark.parametrize("build", [create_project_archive, create_release_zip])
+def test_declared_names_are_validated_whether_or_not_the_plan_is_written(
+    tmp_path: Path, onnx_module, build
+):
+    """The project archive carries no compiled.json, but the plan still
+    declares the model-call names: `botlab build` must catch them, not only
+    the release.zip builders (`--site`, `run --out`, the debug loop)."""
+    project = load_project(
+        _project(tmp_path, IDENTITY_ONNX, call_args='input_name="wrong"')
+    )
+    with pytest.raises(BotLabError, match=r'input_name "wrong".*inputs are \[.obs.\]'):
+        build(project)
 
 
 def test_matching_names_pass(tmp_path: Path, onnx_module):
