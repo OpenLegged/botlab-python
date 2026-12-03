@@ -161,6 +161,40 @@ def test_cli_headless_runs_custom_controller_without_viewer(tmp_path: Path):
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
 )
+def test_cli_native_runs_custom_controller_through_the_viewer_path(tmp_path, monkeypatch, capsys):
+    """`--native` loads the project through the offline packager before spawning the
+    runner. A custom Controller must pass that load (no plan, still loadable) and the
+    runner must then execute it live, exactly like `--headless`."""
+    from botlab import _native
+    from botlab._cli import main
+
+    scratch = tmp_path / "scratch"
+    ui_dir = scratch / "ui"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_native, "ui_snapshot_dir", lambda: ui_dir)
+    monkeypatch.setenv("BOTLAB_STEPS", "3")
+    monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(scratch / "browser-cache"))
+    project = tmp_path / "project"
+    (project / "assets").mkdir(parents=True)
+    (project / "assets" / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
+    (project / "controller.py").write_text(
+        PENDULUM_CONTROLLER.replace('"robot.xml"', '"assets/robot.xml"'), encoding="utf-8"
+    )
+    (project / "main.py").write_text(STANDARD_MAIN, encoding="utf-8")
+
+    assert main(["run", str(project), "--native", "--no-browser",
+                 "--host", "127.0.0.1", "--port", "0"]) == 0
+    captured = capsys.readouterr()
+    assert "running natively" in captured.out
+    assert "completed 3 control steps" in captured.err
+    assert not (scratch / "browser-cache").exists()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
 def test_native_run_rejects_nonexistent_robot_source(tmp_path: Path):
     project = _pendulum_project(tmp_path)
     (project / "robot.xml").unlink()

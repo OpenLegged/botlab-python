@@ -82,6 +82,16 @@ _TEXT_FILE_EXTENSIONS = frozenset({
     "md", "markdown", "txt", "json", "jsonc", "yaml", "yml", "toml", "ini",
     "cfg", "csv", "xml", "html", "css", "js", "jsx", "ts", "tsx", "sh",
 })
+_JUNK_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+
+
+def is_project_junk_file(relative: str) -> bool:
+    """Editor isProjectJunkPath, mirrored: OS junk by explicit name (.DS_Store,
+    Thumbs.db, desktop.ini) or the macOS AppleDouble ``._`` prefix. Never a
+    dot-prefix guess — .gitignore and .env are project text. is_project_text_file
+    rejects these names too, so an editor-saved archive never contains one."""
+    name = relative.rsplit("/", 1)[-1]
+    return name in _JUNK_FILE_NAMES or name.startswith("._")
 
 
 def _is_word_character(character: str) -> bool:
@@ -115,9 +125,15 @@ def _is_text_directory_segment(segment: str) -> bool:
 
 
 def _is_text_file_name(name: str) -> bool:
+    # 前导点是装饰（.gitignore、.env 是带点的无扩展名），与 TS TEXT_FILE_NAME 的 \.? 同款。
+    name = name[1:] if name.startswith(".") else name
     stem, dot, extension = name.rpartition(".")
     if not dot or extension not in _TEXT_FILE_EXTENSIONS:
-        return False
+        # 无扩展名的惯用文本（LICENSE、NOTICE、Makefile）：名字不含点即放行，
+        # 内容是否为文本由 read_project_text 判定。带点但扩展名不在名单的仍拒绝。
+        if dot or not name or not (_is_word_character(name[0]) or name[0] == "_"):
+            return False
+        return all(_is_word_character(c) or c in ("_", " ", "-") for c in name[1:])
     if not (_is_word_character(name[0]) or name[0] == "_"):
         return False
     return all(_is_word_character(c) or c in ("_", " ", ".", "-") for c in stem)
@@ -127,7 +143,10 @@ def is_project_text_file(relative: str) -> bool:
     """Editor isProjectTextFilePath, mirrored: .py/.preset.yaml follow the
     Python module path rules, other text files a looser unicode name rule;
     safe results/ JSON paths use the runtime result path contract.
-    assets/ and top-level botlab/ stay out of the text set."""
+    assets/ and top-level botlab/ stay out of the text set; OS junk names
+    (is_project_junk_file) are never text."""
+    if is_project_junk_file(relative):
+        return False
     if relative.endswith(".py") or relative.endswith(_PRESET_SUFFIX):
         return _is_python_source_path(relative)
     if is_runtime_result_path(relative):
@@ -146,6 +165,31 @@ def is_project_text_file(relative: str) -> bool:
     return not parts or parts[0] not in ("assets", "botlab")
 
 
+def is_extensionless_text_file(relative: str) -> bool:
+    """Editor isExtensionlessTextPath, mirrored: a project text file whose name
+    has no dot once the decorative leading dot (.gitignore) is dropped. Its
+    bytes must be NUL-free UTF-8 (see read_project_text)."""
+    base = relative.rsplit("/", 1)[-1]
+    return is_project_text_file(relative) and "." not in (base[1:] if base.startswith(".") else base)
+
+
+def read_project_text(relative: str, path: Path) -> str:
+    """Read one project text file the way the editor does. Extensionless names
+    (LICENSE, NOTICE) must additionally be free of NUL: UTF-16 text decodes
+    byte-by-byte as UTF-8, so only the NUL gives it away. Names with an
+    extension keep their existing behavior (UTF-8 only)."""
+    try:
+        content = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise BotLabError(f'Project file "{relative}" is not UTF-8 text: {error}') from error
+    if "\0" in content and is_extensionless_text_file(relative):
+        raise BotLabError(
+            f'Project file "{relative}" has no file extension and is not UTF-8 text; '
+            "keep binary files under the assets/ directory."
+        )
+    return content
+
+
 @dataclass(frozen=True)
 class LoadedProject:
     project_dir: Path
@@ -154,28 +198,43 @@ class LoadedProject:
     compiled_plan: dict | None
     project_digest: str
     plan_has_modifier: bool
+    has_custom_controller: bool
     asset_paths: list[str] = field(default_factory=list)
 
 
 def walk_project_files(project_dir: Path):
     """Yield ``(relative_posix, path)`` for every real file under the project.
 
-    Skips symlinks and local noise — dot entries at any depth, a root
-    ``release.zip``/``tmp``, ``__pycache__``/``node_modules`` anywhere — so
-    VCS metadata, the ``.botlab/`` project identity written between builds,
-    and editor scratch never reach classification. The source collector and
-    the local payload server share this walk. The release source collector
-    additionally excludes marked runtime results from the digest.
+    Skips symlinks and local noise — dot *directories* at any depth, root
+    build outputs (``release.zip``, ``*.botlab.zip``, ``compiled.json``,
+    ``tmp``), ``__MACOSX``/``__pycache__``/``node_modules`` anywhere, OS junk
+    files by name (is_project_junk_file) — so VCS metadata, the ``.botlab/``
+    project identity written between builds, an unpacked archive and editor
+    scratch never reach classification. Dot-leading *files* (.gitignore, .env)
+    are project text and go through is_project_text_file like any other name.
+    ``compiled.json`` is the release.zip's root entry (the derived plan, not
+    source): a user who unpacks a site's ``release.zip`` and builds again must
+    get the same ``files`` and the same ``project_digest``.
+    The source collector and the local payload server share this walk. The
+    release source collector additionally excludes marked runtime results from
+    the digest.
     """
     for entry in sorted(project_dir.rglob("*")):
         if entry.is_symlink() or not entry.is_file():
             continue
         relative = entry.relative_to(project_dir)
         parts = relative.parts
-        if any(part.startswith(".") for part in parts):
+        if any(part.startswith(".") for part in parts[:-1]):
             continue
-        if parts[0] in ("release.zip", "tmp") or any(
-            part in ("__pycache__", "node_modules") for part in parts
+        if is_project_junk_file(relative.as_posix()):
+            continue
+        # Root-level outputs the CLI / editor write into the folder (botlab build's
+        # project.botlab.zip, a site's release.zip, an unpacked one's compiled.json) are
+        # not project inputs either.
+        if (
+            parts[0] in ("release.zip", "compiled.json", "tmp")
+            or parts[0].endswith(".botlab.zip")
+            or any(part in ("__MACOSX", "__pycache__", "node_modules") for part in parts)
         ):
             continue
         yield relative.as_posix(), entry
@@ -199,7 +258,7 @@ def _project_source_files(project_dir: Path) -> dict[str, str]:
                 )
             continue
         if is_project_text_file(posix):
-            content = entry.read_text(encoding="utf-8")
+            content = read_project_text(posix, entry)
             if not is_runtime_result_file(posix, content):
                 files[posix] = content
     if "main.py" not in files:
@@ -247,7 +306,9 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
                 if item.is_file():
                     if not item.resolve().is_relative_to(project_dir.resolve()):
                         raise BotLabError(f'Resource path "{item}" escapes the project.')
-                    assets.add(item.relative_to(project_dir).as_posix())
+                    posix = item.relative_to(project_dir).as_posix()
+                    if not is_project_junk_file(posix):
+                        assets.add(posix)
         else:
             raise BotLabError(f'Resource path "{source}" is neither a file nor a directory.')
     return sorted(assets)
@@ -352,18 +413,20 @@ def _load_project(project_dir: Path) -> LoadedProject:
 
     plan = session.policy_controller_plan
     has_modifier = session.plan_has_modifier
+    has_custom_controller = session.has_custom_controller
     end_project_declaration()
-    if plan is None:
+    if plan is None and not has_custom_controller:
         raise BotLabError(
             "main.py did not register a controller; a release requires "
-            "Simulation.run(PolicyController(...))."
+            "Simulation.run(...) with a PolicyController or a Controller."
         )
 
-    # A modify() hook needs a live Python runtime: the editor debug loop runs
-    # it in Pyodide and `botlab run --native` runs it locally. The release
-    # package embeds a compiled plan only, so such a project is not packaged
-    # (create_release_package refuses it).
-    compiled_plan = None if has_modifier else plan
+    # A modify() hook or a custom Controller needs a live Python runtime: the
+    # editor debug loop runs it in Pyodide and `botlab run --native` / `--headless`
+    # run it locally. The project archive is still written (import-only), but
+    # without a compiled plan: the embed and `--site` have no Python and refuse
+    # it by name.
+    compiled_plan = None if (has_modifier or has_custom_controller) else plan
 
     digest = python_release_project_digest(manifest, source_files)
     assets = _project_relative_assets(project_dir, source_files, manifest)
@@ -374,6 +437,7 @@ def _load_project(project_dir: Path) -> LoadedProject:
         compiled_plan=compiled_plan,
         project_digest=digest,
         plan_has_modifier=has_modifier,
+        has_custom_controller=has_custom_controller,
         asset_paths=assets,
     )
 

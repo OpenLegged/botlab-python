@@ -183,7 +183,8 @@ botlab validate            # 收集声明、编译 plan、内存打包，不起�
 botlab run                 # 浏览器调试环：本地目录实时装载，刷新生效
 botlab run --native        # 原生 CPython 执行（mujoco + onnxruntime），浏览器只读显示
 botlab run --headless      # 无头跑（CI/冒烟），BOTLAB_STEPS=<n> 限定步数
-botlab build               # 导出 release.zip（botlab-export 发布包，与编辑器「下载发布包」同格式；--site <dir> 另出静态站点）
+botlab build               # 导出 project.botlab.zip（项目包，与编辑器「保存项目」「发布」同形：源码 + assets/，不带编译计划）
+botlab build --site <dir>  # 另出静态站点：站点自己的 release.zip = 项目包 + 根级 compiled.json（embed 唯一需要计划的地方）
 ```
 
 编译失败会点名缺失文件与字段；修完再验。动作导入类资产（NPZ/CSV）先在浏览器编辑器

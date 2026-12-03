@@ -12,14 +12,15 @@ packaged releases for previewing the published form.
 Cross-origin isolation headers (COOP/COEP/CORP) are mandatory: the MuJoCo
 and ONNX runtimes need ``SharedArrayBuffer``.
 
-The release endpoint stays for the embed surface: either a finished
-``release.zip`` on disk (``botlab build`` output, passed as ``release_zip``)
-or a callable producing the package bytes on demand (``botlab run`` debug
-mode, passed as ``release_provider``); the debug provider rebuilds from
-source when project files changed, so a browser reload picks edits up
-without restarting the server. A project without a compiled plan (``botlab
-run`` on a ``modify=`` project) has no release at all: the endpoint answers
-404 and only the editor surface is usable.
+The release endpoint stays for the embed surface: ``/release.zip`` is the
+URL the embed fetches, and what it answers is a ``release.zip`` — the project
+archive plus its ``compiled.json`` — produced on demand by the callable
+passed as ``release_provider`` (``botlab run`` debug mode rebuilds from source
+when project files changed, so a browser reload picks edits up without
+restarting the server; ``run --out`` answers with the release composed from
+the frozen archive it wrote). The editor debug loop of a project without a
+compiled plan (``modify=``) passes no provider: the endpoint answers 404 and
+only the editor surface is usable.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ._errors import BotLabError
-from ._project import is_project_text_file, walk_project_files
+from ._project import is_project_text_file, read_project_text, walk_project_files
 from .hil.protocol import error_details
 
 CROSS_ORIGIN_ISOLATION_HEADERS = {
@@ -60,18 +61,14 @@ def local_project_payload(project_dir: Path) -> dict:
     text file, including saved runtime results that the release collector
     excludes from compilation. Every other file (MJCF, ONNX, meshes) is an asset the
     tree shows at its real relative path. Local build noise (dot files,
-    ``release.zip``, caches, symlinks) stays out of the payload entirely.
+    ``release.zip``, ``project.botlab.zip``, ``compiled.json``, caches,
+    symlinks) stays out of the payload entirely.
     """
     files = {}
     assets = []
     for posix, entry in walk_project_files(project_dir):
         if posix != "botlab.yaml" and is_project_text_file(posix):
-            try:
-                files[posix] = entry.read_text(encoding="utf-8")
-            except UnicodeDecodeError as error:
-                raise BotLabError(
-                    f'Project file "{posix}" is not UTF-8 text: {error}'
-                ) from error
+            files[posix] = read_project_text(posix, entry)
         else:
             assets.append(posix)
     return {
@@ -109,9 +106,9 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
         provider = getattr(server, "botlab_release_provider", None)
         request_path = _request_path(self.path)
-        if request_path == "release.zip" and getattr(server, "botlab_release_zip", None) is None:
+        if request_path == "release.zip":
             if provider is None:
-                self.send_error(404, "This project has no release package (no compiled controller plan)")
+                self.send_error(404, "This project has no playable archive (no compiled controller plan)")
                 return
             self._serve_release_bytes(provider)
             return
@@ -214,14 +211,13 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
     def translate_path(self, path: str) -> str:
         # The UI snapshot is the site root; the project directory is grafted
         # onto it at project/ so manifest sources resolve like a workspace
-        # project, and release.zip is injected as an extra root file.
+        # project. release.zip never reaches here: do_GET answers it from the
+        # provider.
         from urllib.parse import unquote, urlparse
 
         url_path = unquote(urlparse(path).path)
         while url_path.startswith("/"):
             url_path = url_path[1:]
-        if url_path == "release.zip":
-            return str(self.server.botlab_release_zip)  # type: ignore[attr-defined]
         if url_path.startswith("project/"):
             relative = url_path[len("project/"):]
             root = Path(self.server.botlab_project_dir)  # type: ignore[attr-defined]
@@ -309,7 +305,6 @@ def print_startup_banner(project_name: str, base_url: str, entry: str, host: str
 
 def start_project_server(
     project_dir: Path,
-    release_zip: Path | None,
     host: str,
     port: int,
     *,
@@ -317,9 +312,12 @@ def start_project_server(
     release_provider: Callable[[], bytes] | None = None,
     hil=None,
 ):
-    """Build (but do not serve) the UI server; returns (httpd, base_url)."""
-    if release_zip is not None and release_provider is not None:
-        raise ValueError("start_project_server takes at most one of release_zip and release_provider")
+    """Build (but do not serve) the UI server; returns (httpd, base_url).
+
+    ``release_provider`` answers ``/release.zip`` (a ``release.zip``: the
+    project archive plus its ``compiled.json``); without one the embed surface
+    is unavailable and the editor still loads the directory.
+    """
     ui_dir = ui_dir or ui_snapshot_dir()
     if not (ui_dir / "index.html").is_file():
         raise FileNotFoundError(
@@ -333,7 +331,6 @@ def start_project_server(
     handler.directory = str(ui_dir)
     httpd = _run_server(host, port, handler)
     httpd.botlab_ui_dir = ui_dir  # type: ignore[attr-defined]
-    httpd.botlab_release_zip = release_zip  # type: ignore[attr-defined]
     httpd.botlab_release_provider = release_provider  # type: ignore[attr-defined]
     httpd.botlab_project_dir = project_dir.resolve()  # type: ignore[attr-defined]
     bound_host, bound_port = httpd.socket.getsockname()
@@ -348,7 +345,6 @@ def start_project_server(
 
 def serve_project(
     project_dir: Path,
-    release_zip: Path | None,
     host: str,
     port: int,
     *,
@@ -360,7 +356,6 @@ def serve_project(
 ) -> str:
     httpd, base_url = start_project_server(
         project_dir,
-        release_zip,
         host,
         port,
         ui_dir=ui_dir,

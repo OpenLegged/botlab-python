@@ -186,8 +186,8 @@ botlab run --hil my-board
 ```
 
 `botlab deploy` builds and installs the current model-service artifact. The
-existing `botlab build` command still creates the ordinary browser release ZIP;
-it is not a separate HIL compile command. Use **Build** in the HIL run menu to
+existing `botlab build` command still writes the ordinary browser project
+archive (`project.botlab.zip`); it is not a separate HIL compile command. Use **Build** in the HIL run menu to
 build without deploying.
 
 `botlab run --hil my-board` preselects the target. It does not immediately execute
