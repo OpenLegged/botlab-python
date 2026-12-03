@@ -399,13 +399,18 @@ URL.
 project.botlab.zip
 ├── botlab.project.json  ← format, version, runtime, entry and the declared assets (resourceId, source, path, mimeType, role)
 ├── compiled.json        ← optional: { manifest, compiledController } — the project manifest and the compiled controller plan
-├── <text files>         ← main.py, controller.py, presets, config/*.yaml, helper packages
+├── <text files>         ← main.py, controller.py, presets, config/*.yaml, helper packages, README/LICENSE, .gitignore
 └── assets/**            ← every binary resource at its project-relative path
 ```
 
 The archive holds the project's text files as plain entries and every binary
 resource under `assets/`: the declared resources plus the MJCF files they
-include, which travel unlisted. `compiled.json` pins the plan to these exact
+include, which travel unlisted. Project text is whatever the editor treats as
+text: files with a text extension, plus extensionless and dot-leading names
+(`LICENSE`, `NOTICE`, `.gitignore`, `.env`) whose bytes must be NUL-free UTF-8 —
+a binary with such a name is rejected with a hint to keep it under `assets/`.
+OS junk (`.DS_Store`, `._*` AppleDouble, `Thumbs.db`, `desktop.ini`) is skipped
+by name, as are dot directories such as `.git/`. `compiled.json` pins the plan to these exact
 sources — `compiledController.projectDigest` covers the manifest plus every
 text file — so an archive edited after compiling is rejected instead of run.
 `compiled.json` is a derived root entry of the format, never a source file:

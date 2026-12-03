@@ -482,6 +482,24 @@ def test_walk_skips_dot_entries_written_between_builds(nested_config_project: Pa
     assert second.project_digest == first.project_digest
 
 
+def test_walk_keeps_dot_leading_project_text_and_skips_os_junk_by_name(nested_config_project: Path):
+    # .gitignore / .env are project text and travel in files; OS junk is skipped by
+    # explicit name, not by a dot-prefix guess; dot *directories* (.github/, .botlab/)
+    # stay out of a release entirely.
+    (nested_config_project / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (nested_config_project / ".env").write_text("API_KEY=\n", encoding="utf-8")
+    (nested_config_project / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
+    (nested_config_project / "desktop.ini").write_text("[.ShellClassInfo]\n", encoding="utf-8")
+    (nested_config_project / "._main.py").write_bytes(b"\x00\x05\x16\x07")
+    workflows = nested_config_project / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+    loaded = load_project(nested_config_project)
+    assert loaded.files[".gitignore"] == "node_modules/\n"
+    assert loaded.files[".env"] == "API_KEY=\n"
+    assert not {"Thumbs.db", "desktop.ini", "._main.py", ".github/workflows/ci.yml"} & set(loaded.files)
+
+
 def test_is_project_text_file_mirrors_editor_paths():
     from botlab._project import is_project_text_file
 
@@ -497,6 +515,17 @@ def test_is_project_text_file_mirrors_editor_paths():
         "notes/说明.md",
         # 根级 scene.xml 在编辑器侧也是文本文件（xml 在扩展名白名单里）
         "scene.xml",
+        # 无扩展名的惯用文本：名字放行，内容在读取处判定（read_project_text）。
+        "LICENSE",
+        "NOTICE",
+        "docs/AUTHORS",
+        "Makefile",
+        # 前导点是装饰：.gitignore、.env 是带点的无扩展名，与编辑器 TEXT_FILE_NAME 的 \.? 同款。
+        ".gitignore",
+        ".env",
+        "docs/.editorconfig",
+        ".pre-commit-config.yaml",
+        "config/.runtime.yaml",
     ):
         assert is_project_text_file(relative), relative
     for relative in (
@@ -504,16 +533,70 @@ def test_is_project_text_file_mirrors_editor_paths():
         "assets/notes.md",
         "botlab/config.yaml",
         "pkg/botlab/helpers.py",
-        ".DS_Store",
-        "config/.hidden.yaml",
         "scene notes/x.md",
         "config/x.MD",
         "botlab.project.json",
         "/etc/passwd",
         "a/../b.yaml",
         "policy.onnx",
+        "README.v2",
+        "LICENSE.",
+        "..gitignore",
+        ".env.local",
+        # 系统垃圾按名字拒，不看扩展名（.ini 本来在名单里）。
+        ".DS_Store",
+        "config/.DS_Store",
+        "._main.py",
+        "Thumbs.db",
+        "desktop.ini",
     ):
         assert not is_project_text_file(relative), relative
+
+
+def test_is_project_junk_file_mirrors_editor_names():
+    from botlab._project import is_extensionless_text_file, is_project_junk_file
+
+    for relative in (
+        ".DS_Store",
+        "assets/.DS_Store",
+        "assets/._robot.stl",
+        "__MACOSX/._main.py",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert is_project_junk_file(relative), relative
+    # Dot-leading project text and dot-leading assets are not junk.
+    for relative in (".gitignore", ".env", "LICENSE", ".agents/commands/test.md", "assets/.hidden.png", "_notes.md"):
+        assert not is_project_junk_file(relative), relative
+    # Editor isExtensionlessTextPath, mirrored: the leading dot is decoration.
+    assert is_extensionless_text_file(".gitignore")
+    assert is_extensionless_text_file(".env")
+    assert not is_extensionless_text_file(".env.local")
+    assert not is_extensionless_text_file(".pre-commit-config.yaml")
+
+
+def test_read_project_text_decides_extensionless_files_by_content(tmp_path):
+    # Editor decodeExtensionlessProjectText, mirrored: NUL-free UTF-8 passes,
+    # UTF-16 (every byte valid UTF-8, NUL gives it away) and binary fail, empty is fine.
+    from botlab._project import read_project_text
+
+    def write(name: str, data: bytes) -> Path:
+        path = tmp_path / name
+        path.write_bytes(data)
+        return path
+
+    assert read_project_text("LICENSE", write("LICENSE", b"MIT License\n")) == "MIT License\n"
+    assert read_project_text("NOTICE", write("NOTICE", b"")) == ""
+    with pytest.raises(BotLabError, match="NOTICE.*no file extension"):
+        read_project_text("NOTICE", write("NOTICE", "MIT\n".encode("utf-16-le")))
+    with pytest.raises(BotLabError, match="LICENSE.*not UTF-8 text"):
+        read_project_text("LICENSE", write("LICENSE", b"\x89PNG\r\n\x1a\n"))
+    # Dot-leading names are extensionless with decoration: same content rule.
+    assert read_project_text(".gitignore", write(".gitignore", b"node_modules/\n")) == "node_modules/\n"
+    with pytest.raises(BotLabError, match="\\.env.*no file extension"):
+        read_project_text(".env", write(".env", "KEY=\n".encode("utf-16-le")))
+    # Names with an extension keep their existing behavior: UTF-8 is enforced, NUL is not re-checked.
+    assert read_project_text("README.md", write("README.md", b"a\0b")) == "a\0b"
 
 
 def test_project_digest_pinned_with_browser_publisher():

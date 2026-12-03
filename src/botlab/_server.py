@@ -35,7 +35,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ._errors import BotLabError
-from ._project import is_project_text_file, walk_project_files
+from ._project import is_project_text_file, read_project_text, walk_project_files
 from .hil.protocol import error_details
 
 CROSS_ORIGIN_ISOLATION_HEADERS = {
@@ -69,12 +69,7 @@ def local_project_payload(project_dir: Path) -> dict:
     assets = []
     for posix, entry in walk_project_files(project_dir):
         if posix != "botlab.yaml" and is_project_text_file(posix):
-            try:
-                files[posix] = entry.read_text(encoding="utf-8")
-            except UnicodeDecodeError as error:
-                raise BotLabError(
-                    f'Project file "{posix}" is not UTF-8 text: {error}'
-                ) from error
+            files[posix] = read_project_text(posix, entry)
         else:
             assets.append(posix)
     return {
