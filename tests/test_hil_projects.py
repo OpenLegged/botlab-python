@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from botlab._project import STANDARD_PYTHON_MAIN
+from botlab._project import PROJECT_IDENTITY_FILE, STANDARD_PYTHON_MAIN
 from botlab.hil.agent import AgentState
 from botlab.hil.artifacts import ProjectStore, build_digest, build_project, validate_artifact
 from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
@@ -268,9 +268,11 @@ def test_build_skips_declared_only_sources(tmp_path):
 
 
 def test_build_accepts_matching_browser_sources_and_crlf(project_dir):
-    sources = {name: (project_dir / name).read_text()
-               for name in ("main.py", "controller.py", "robot.preset.yaml")}
+    # `botlab run` mints the identity before it serves the sources; the browser
+    # sends back exactly what it was served, identity file included.
     expected = build_project(project_dir)
+    sources = {name: (project_dir / name).read_text()
+               for name in ("main.py", "controller.py", "robot.preset.yaml", PROJECT_IDENTITY_FILE)}
     assert build_project(project_dir, expected_sources=sources) == expected
     windows = {name: source.replace("\n", "\r\n") for name, source in sources.items()}
     assert build_project(project_dir, expected_sources=windows) == expected
@@ -348,8 +350,8 @@ def test_hil_build_and_release_compile_share_import_lock(project_dir, monkeypatc
     assert (sys.pycache_prefix, sys.dont_write_bytecode) == previous
 
 
-@pytest.mark.parametrize("change", ["controller", "preset", "extra", "missing"])
-def test_build_rejects_browser_source_mismatch_before_identity_creation(project_dir, change):
+@pytest.mark.parametrize("change", ["controller", "preset", "extra", "missing", "identity", "no_identity"])
+def test_build_rejects_browser_source_mismatch(project_dir, change):
     sources = {name: (project_dir / name).read_text()
                for name in ("main.py", "controller.py", "robot.preset.yaml")}
     if change == "controller":
@@ -358,11 +360,17 @@ def test_build_rejects_browser_source_mismatch_before_identity_creation(project_
         sources["robot.preset.yaml"] = sources["robot.preset.yaml"].replace("actionScale: 1.0", "actionScale: 2.0")
     elif change == "extra":
         sources["helper.py"] = "# Browser-only file"
-    else:
+    elif change == "missing":
         del sources["robot.preset.yaml"]
+    elif change == "identity":
+        build_project(project_dir)
+        sources[PROJECT_IDENTITY_FILE] = json.dumps({"id": "another-project"})
+    else:
+        # The project on disk already has its identity: a browser showing the
+        # same sources without it is not showing this project.
+        build_project(project_dir)
     with pytest.raises(HilError, match="Browser sources differ"):
         build_project(project_dir, expected_sources=sources)
-    assert not (project_dir / ".botlab/project.json").exists()
 
 
 @pytest.mark.parametrize("sources", [[], {}, {"main.py": 123}, {"main.py": "x" * (4 * 1024 * 1024 + 1)}])

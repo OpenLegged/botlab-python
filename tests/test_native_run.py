@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -284,16 +285,20 @@ MICRODUCK_TEMPLATE = BOTLAB_CHECKOUT / "public/templates/microduck"
     or not MICRODUCK_TEMPLATE.is_dir(),
     reason="runtime extras, UI snapshot, or the botlab checkout missing",
 )
-def test_cli_run_native_flag_serves_viewer():
+def test_cli_run_native_flag_serves_viewer(tmp_path):
     # A PolicyController project: the CLI compile contract (main.py runs
     # offline to capture the plan) only accepts compilable controllers.
+    # `botlab run` mints botlab.identity.json in the project folder: copy the
+    # shared checkout's template rather than run it in place.
+    project = tmp_path / "microduck"
+    shutil.copytree(MICRODUCK_TEMPLATE, project)
     result = subprocess.run(
         [
             sys.executable,
             "-m",
             "botlab._cli",
             "run",
-            str(MICRODUCK_TEMPLATE),
+            str(project),
             "--native",
             "--no-browser",
             "--port",

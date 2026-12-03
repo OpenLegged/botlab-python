@@ -267,6 +267,34 @@ def test_inventory_ids_mirror_the_editor_synthetic_ids(project_dir: Path):
     read_project_archive(create_release_zip(project))
 
 
+def test_undeclared_files_under_assets_travel_as_inventory_entries(project_dir: Path):
+    """The whole assets/ tree travels, the way the editor lists the folder it
+    opens: an undeclared model and a note next to it are inventory entries, so
+    a package saved in the editor and one built here carry the same files. The
+    project walker's skips apply (ignored directories, OS junk)."""
+    models = project_dir / "assets" / "models"
+    (models / "unrelated.onnx").write_bytes(b"not declared")
+    (models / "notes.md").write_text("# notes\n")
+    (models / "__pycache__").mkdir()
+    (models / "__pycache__" / "policy.cpython-312.pyc").write_bytes(b"cache")
+    (models / ".DS_Store").write_bytes(b"junk")
+    project = load_project(project_dir)
+    release = unpack_project_archive(create_project_archive(project))
+    inventory = [a for a in release["workspace"]["assets"] if a["resourceId"].startswith("workspace-asset-")]
+    assert [(a["path"], a["role"]) for a in inventory] == [
+        ("assets/models/notes.md", "mesh"),
+        ("assets/models/unrelated.onnx", "mesh"),
+    ]
+    assert release["workspace"]["assetPaths"] == [
+        "assets/models/notes.md",
+        "assets/models/policy.onnx",
+        "assets/models/unrelated.onnx",
+        "assets/robot/scene.xml",
+    ]
+    assert release["entries"]["assets/models/unrelated.onnx"] == b"not declared"
+    assert not any("__pycache__" in name or name.endswith(".DS_Store") for name in release["entries"])
+
+
 def test_declared_file_removed_after_load_is_an_error(project_dir: Path):
     project = load_project(project_dir)
     (project_dir / "assets" / "models" / "policy.onnx").unlink()

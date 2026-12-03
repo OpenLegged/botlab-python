@@ -20,6 +20,11 @@
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   UI snapshot tools, and the bundled docs location.
 
+``run`` (except ``--headless`` and ``--browser-adapter``) and ``build`` mint the
+project identity (``botlab.identity.json``, the file the editor mints when it
+installs a workspace and every package carries) into the project directory when
+it is missing; ``validate``, ``--headless`` and adapter runs never write.
+
 Any standard two-file BotLab project works; nothing here knows about a specific
 robot or policy.
 """
@@ -43,7 +48,7 @@ from ._browser_runtime import (
 from ._debug import DebugReleaseProvider, _project_signature, build_debug_release
 from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
-from ._project import load_project
+from ._project import ensure_project_identity, load_project
 from ._release import PROJECT_ARCHIVE_ENTRY, create_project_archive, create_release_zip
 from ._server import serve_project, ui_snapshot_dir
 
@@ -166,6 +171,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print("[botlab.run] interrupted", file=sys.stderr)
             return 130
 
+    # The editor mints the project identity when it installs a workspace; the
+    # CLI does the same before the project is loaded, so the sources it serves
+    # (and the HIL host compares against the browser's) carry the same file.
+    ensure_project_identity(project_dir)
     project = load_project(project_dir)
     if os.environ.get("BOTLAB_VERBOSE"):
         _print_project_summary(project)
@@ -270,9 +279,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     ``--site`` additionally assembles the static site around the site's own
     ``release.zip`` — the project archive plus its ``compiled.json``, the only
-    artifact that carries the plan.
+    artifact that carries the plan. Like the editor's save, the archive carries
+    the project identity file; it is minted here when the project has none.
     """
     project_dir = Path(args.project_dir or ".").resolve()
+    ensure_project_identity(project_dir)
     project = load_project(project_dir)
     package = create_project_archive(project)
     if args.site:

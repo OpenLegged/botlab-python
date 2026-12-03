@@ -49,7 +49,13 @@ my-robot-project/
 | `assets/models/` | 单文件 ONNX 平铺；一组模型带附属文件时按模型组一个文件夹 |
 | 其他资产 | 场景 XML 连同贴图放同目录；`motions/`、`meshes/`、`data/` 沿用惯例目录 |
 | `import_tools/` | 仅动作导入类项目放 `file_rules.json` 等处理器声明 |
-| 不要建 | `manifest.json`（平台模板专属）、根级 `*.preset.yaml`、`botlab.yaml`（旧形态） |
+| `botlab.identity.json` | 工程身份（`{"id": "<uuid>"}`）：`botlab run` / `botlab build` 首次运行时在工程根写一次，随项目包走，与编辑器保存的工程同形；别删、别手改（`botlab validate` 与 `--headless` 不写） |
+| 不要建 | `manifest.json`（平台模板专属，工程根出现即跳过）、根级 `*.preset.yaml`、`botlab.yaml`（旧形态） |
+
+`assets/` 之外只放文本文件：二进制或未知类型的文件放在外面，`botlab run` / `build` /
+`validate` 与编辑器打开文件夹一样直接拒绝，不静默丢掉。目录 `.git`、`.hg`、`.svn`、
+`.botlab`、`__MACOSX`、`__pycache__`、`node_modules`、`tmp`、`.venv` 在任意层级都跳过
+（与编辑器一致）；`.github/` 这类其他点目录是工程文本，照常进包。
 
 ## 搭建步骤
 

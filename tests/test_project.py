@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -491,24 +492,78 @@ def test_nested_python_package_is_collected_and_evicted(tmp_path: Path):
     assert "helpers.math" not in sys.modules
 
 
-def test_walk_skips_dot_entries_written_between_builds(nested_config_project: Path):
+def test_walk_skips_entries_written_between_builds(nested_config_project: Path):
     first = load_project(nested_config_project)
-    # the CLI writes .botlab/project.json (project identity) into a project
-    # after the first build, and macOS drops .DS_Store anywhere — neither may
-    # change the collected file set or the digest
-    identity = nested_config_project / ".botlab"
-    identity.mkdir()
-    (identity / "project.json").write_text('{"id": "abc"}\n', encoding="utf-8")
+    # older CLI versions left .botlab/project.json in a project, a built folder
+    # carries project.botlab.zip / an unpacked botlab.project.json, and macOS
+    # drops .DS_Store anywhere — none of them may change the collected file set
+    # or the digest
+    legacy_identity = nested_config_project / ".botlab"
+    legacy_identity.mkdir()
+    (legacy_identity / "project.json").write_text('{"id": "abc"}\n', encoding="utf-8")
     (nested_config_project / ".DS_Store").write_bytes(b"\x00\x01")
+    (nested_config_project / "project.botlab.zip").write_bytes(b"PK\x05\x06")
+    (nested_config_project / "botlab.project.json").write_text('{"format": "botlab-project"}\n', encoding="utf-8")
     second = load_project(nested_config_project)
     assert second.files == first.files
     assert second.project_digest == first.project_digest
 
 
+def test_walk_skips_ignored_directories_at_any_depth_and_the_template_manifest(
+    nested_config_project: Path,
+):
+    # The editor's ignoredDirectories, mirrored: wherever they appear in the
+    # tree these directories are not project content (editor workspaceFiles.ts);
+    # the template registry's root manifest.json is platform metadata. Other
+    # dot-leading directories (.github/) are project content like any other.
+    for relative in ("tmp/notes.md", "config/node_modules/x/README.md", "config/.svn/entries.txt"):
+        path = nested_config_project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("scratch\n", encoding="utf-8")
+    (nested_config_project / ".venv/bin").mkdir(parents=True)
+    (nested_config_project / ".venv/bin/python").write_bytes(b"\x00binary")
+    (nested_config_project / "manifest.json").write_text('{"id": "template"}\n', encoding="utf-8")
+    (nested_config_project / "config/manifest.json").write_text('{"kept": true}\n', encoding="utf-8")
+    loaded = load_project(nested_config_project)
+    assert "config/manifest.json" in loaded.files
+    assert not {"tmp/notes.md", "config/node_modules/x/README.md", "config/.svn/entries.txt", "manifest.json"} & set(loaded.files)
+
+
+def test_walk_refuses_files_outside_assets_that_are_not_project_text(nested_config_project: Path):
+    # The package is the project's file tree: a binary outside assets/ cannot
+    # travel (the archive classifies by prefix) and is refused, as the editor
+    # refuses it when a folder is opened — never dropped silently.
+    (nested_config_project / "docs").mkdir()
+    (nested_config_project / "docs/figure.png").write_bytes(b"\x89PNG")
+    with pytest.raises(BotLabError, match=r"Unsupported project files outside assets/: docs/figure.png"):
+        load_project(nested_config_project)
+
+
+def test_project_identity_is_minted_once_in_the_editor_file_format(nested_config_project: Path):
+    from botlab._project import (
+        PROJECT_IDENTITY_FILE,
+        ensure_project_identity,
+        read_project_identity,
+    )
+
+    assert read_project_identity(nested_config_project) is None
+    identity = ensure_project_identity(nested_config_project)
+    assert re.fullmatch(r"[0-9a-f-]{36}", identity)
+    assert (nested_config_project / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8") == (
+        '{\n  "id": "' + identity + '"\n}\n'
+    )
+    assert ensure_project_identity(nested_config_project) == identity
+    # The identity file is project text: it travels in files like the editor's.
+    assert load_project(nested_config_project).files[PROJECT_IDENTITY_FILE] == json.dumps({"id": identity}, indent=2) + "\n"
+    (nested_config_project / PROJECT_IDENTITY_FILE).write_text('{"id": "not an id"}\n', encoding="utf-8")
+    with pytest.raises(BotLabError, match="preserve or repair the project identity"):
+        read_project_identity(nested_config_project)
+
+
 def test_walk_keeps_dot_leading_project_text_and_skips_os_junk_by_name(nested_config_project: Path):
     # .gitignore / .env are project text and travel in files; OS junk is skipped by
-    # explicit name, not by a dot-prefix guess; dot *directories* (.github/, .botlab/)
-    # stay out of a release entirely.
+    # explicit name, not by a dot-prefix guess; only the ignoredDirectories
+    # (.git/, .botlab/, …) stay out of a release — .github/ is project content.
     (nested_config_project / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
     (nested_config_project / ".env").write_text("API_KEY=\n", encoding="utf-8")
     (nested_config_project / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
@@ -520,7 +575,8 @@ def test_walk_keeps_dot_leading_project_text_and_skips_os_junk_by_name(nested_co
     loaded = load_project(nested_config_project)
     assert loaded.files[".gitignore"] == "node_modules/\n"
     assert loaded.files[".env"] == "API_KEY=\n"
-    assert not {"Thumbs.db", "desktop.ini", "._main.py", ".github/workflows/ci.yml"} & set(loaded.files)
+    assert loaded.files[".github/workflows/ci.yml"] == "name: ci\n"
+    assert not {"Thumbs.db", "desktop.ini", "._main.py"} & set(loaded.files)
 
 
 def test_is_project_text_file_mirrors_editor_paths():

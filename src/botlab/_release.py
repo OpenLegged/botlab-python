@@ -230,10 +230,10 @@ def _workspace_archive(
     """The ``botlab-project`` v1 archive bytes and the manifest's asset entries.
 
     Text entries are exactly ``project.files``; ``assets/`` entries are every
-    declared resource file plus the files they resolve underneath (MJCF
-    includes, meshes) — the closure ``load_project`` already computed. The
-    declared files are listed under their resource, the rest as inventory
-    entries. ``compiled_bytes`` is the ``compiled.json`` root entry of a
+    file of the ``assets/`` tree — the declared resource files (and what they
+    resolve underneath: MJCF includes, meshes) listed under their resource, the
+    rest as inventory entries, the way the editor lists the folder it opens.
+    ``compiled_bytes`` is the ``compiled.json`` root entry of a
     ``release.zip``, placed right after the container manifest; a project
     archive passes none.
     """
@@ -253,15 +253,8 @@ def _workspace_archive(
     assets: dict[str, bytes] = {entry["path"]: entry["_buffer"] for entry in listed}
     inventory: list[dict] = []
 
-    # Files inside a motion folder that are not part of the layout (.DS_Store,
-    # notes) are not part of the motion.
-    motion_folders = sorted(
-        f'{resource["source"].rstrip("/")}/'
-        for resource in project.manifest["resources"]
-        if resource["kind"] == "motion" and not _is_npz_motion_source(resource["source"])
-    )
     for relative in project.asset_paths:
-        if relative in assets or any(relative.startswith(folder) for folder in motion_folders):
+        if relative in assets:
             continue
         _require_asset_path(relative, "Project asset")
         data = _read_project_file(project.project_dir, relative, "Project asset")

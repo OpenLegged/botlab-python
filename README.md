@@ -253,8 +253,8 @@ selects — the multi-threaded MuJoCo, ONNX Runtime variants for other providers
 — are dropped according to the browser runtime's `runtime-variants.json`, so
 the result matches BotLab's own `scripts/build-embed.mjs` byte for byte. The
 output directory must not exist yet. Keep it outside the project directory, or
-delete it before the next build: its `index.html` and `assets/*.js` count as
-project text files and would enter the next archive.
+delete it before the next build: the next build walks the folder again and
+refuses the site's binaries (nothing outside `assets/` may be non-text).
 
 The project must be self-contained: every resource lives under `assets/` in
 the project directory, and Python sources, presets and config stay outside
@@ -408,23 +408,39 @@ project.botlab.zip                          release.zip (site / debug server onl
                                             + compiled.json  ← { manifest, compiledController } — the project manifest and the compiled controller plan
 ```
 
-The archive holds the project's text files as plain entries and every binary
-resource under `assets/`: the declared resources, each listed once under its
-resource (`resourceId`, `source`, `path`, `name`, `mimeType`, `role`), plus the
-MJCF files they include, listed the way the editor lists its own inventory
-assets — a `workspace-asset-…` id, `source === path`, the `mesh` role.
+The archive holds the project's text files as plain entries and every file of
+the `assets/` tree: the declared resources, each listed once under its
+resource (`resourceId`, `source`, `path`, `name`, `mimeType`, `role`), plus
+every other file — the MJCF files they include, an undeclared model, a note —
+listed the way the editor lists the folder it opens: a `workspace-asset-…` id,
+`source === path`, the `mesh` role.
 Project text is whatever the editor treats as text: files with a text
 extension, plus extensionless and dot-leading names (`LICENSE`, `NOTICE`,
-`.gitignore`, `.env`) whose bytes must be NUL-free UTF-8 — a binary with such a
-name is rejected with a hint to keep it under `assets/`. OS junk (`.DS_Store`,
-`._*` AppleDouble, `Thumbs.db`, `desktop.ini`) is skipped by name, as are dot
-directories such as `.git/`. `compiled.json` pins the plan to these exact
+`.gitignore`, `.env`) whose bytes must be NUL-free UTF-8. A file outside
+`assets/` that is not project text is refused with a hint to keep it under
+`assets/` — the rule the editor applies when a folder is opened, so nothing is
+dropped silently. OS junk (`.DS_Store`, `._*` AppleDouble, `Thumbs.db`,
+`desktop.ini`) is skipped by name, as are, wherever they appear, the
+directories the editor skips (`.git`, `.hg`, `.svn`, `.botlab`, `__MACOSX`,
+`__pycache__`, `node_modules`, `tmp`, `.venv`) and the root-level files the
+tools leave behind (`release.zip`, `*.botlab.zip`, the unpacked
+`compiled.json` / `botlab.project.json`, a template's gallery `manifest.json`).
+Other dot directories such as `.github/` are project text like any other.
+`compiled.json` pins the plan to these exact
 sources — `compiledController.projectDigest` covers the manifest plus every
 text file — so a release edited after compiling is rejected instead of run.
 `compiled.json` is a derived root entry of the release, never a source file:
 the project directory walker skips it, so unpacking a `release.zip` and
 building again yields the same files, digest and package. Both zips are
 deterministic: the same project snapshot yields the same bytes.
+
+`botlab.identity.json` (`{"id": "<uuid>"}`) is the project's identity and is
+ordinary project text. The editor mints it when it installs a workspace and
+every package it saves carries it, so `botlab run` and `botlab build` mint it
+into the project folder the same way — once, before the project is loaded —
+and two builds of one project yield the same bytes. `botlab validate` never
+writes it; `botlab run --headless` does not need it, and browser adapter runs
+(below) neither load nor write the project folder.
 
 A release with a compiled controller does not need Pyodide in the browser. The
 TypeScript simulation engine—MuJoCo worker plus ONNX Runtime Web—executes the
@@ -443,9 +459,10 @@ Current constraints:
 - Legacy projects with a non-empty `botlab.yaml` are not supported by the CLI;
   Python declarations are the only CLI entry point.
 - Project assets must use project-relative paths, live under `assets/` and
-  exist in the project directory. (`botlab run --headless` additionally
-  resolves the shared assets root, but `botlab build`/`validate` still require
-  self-contained projects.)
+  exist in the project directory; any other file outside `assets/` must be
+  project text. (`botlab run --headless` additionally resolves the shared
+  assets root, but `botlab build`/`validate` still require self-contained
+  projects.)
 
 ## Saved runtime results
 
@@ -548,8 +565,10 @@ exit code. The context contains `project_dir`, `ui_dir`, `host`, `port`,
 `open_browser`, and optional `inference_endpoint`. The adapter runs with the
 project on the Python import path and as the working directory. Selecting an
 adapter executes its Python code; it is an explicit alternative to the usual
-controller compilation/release path. It cannot be combined with native,
-headless, release export, `--no-server`, or native report options.
+controller compilation/release path: the launcher neither loads the project
+(the folder need not hold `main.py` / `controller.py`) nor writes into it. It
+cannot be combined with native, headless, release export, `--no-server`, or
+native report options.
 
 The SDK supplies its versioned, integrity-checked browser runtime in `ui_dir`;
 the project serves its own controller, assets, and inference transport. Adapter

@@ -35,13 +35,47 @@ def test_build_writes_default_project_archive(project_dir, capsys, monkeypatch):
     assert "project.botlab.zip" in out
     assert "no compiled plan" not in out
     with zipfile.ZipFile(io.BytesIO(output.read_bytes())) as archive:
-        assert {"botlab.project.json", "main.py", "controller.py"} <= set(archive.namelist())
+        assert {"botlab.project.json", "botlab.identity.json", "main.py", "controller.py"} <= set(archive.namelist())
         assert "compiled.json" not in archive.namelist()
     release = unpack_project_archive(output.read_bytes())
     assert release["compiled"] is None
     assert (release["workspace"]["format"], release["workspace"]["version"]) == ("botlab-project", 1)
     with pytest.raises(BotLabError, match="carries no compiled plan"):
         read_project_archive(output.read_bytes())
+
+
+def test_build_mints_the_project_identity_once_and_validate_never_writes(project_dir, tmp_path_factory):
+    """Every package carries botlab.identity.json like the editor's packages do:
+    `build` (and `run`) mint it into the project folder once, so two builds of
+    one project are the same bytes; `validate` only reports."""
+    from botlab._project import PROJECT_IDENTITY_FILE
+
+    assert main(["validate", str(project_dir)]) == 0
+    assert not (project_dir / PROJECT_IDENTITY_FILE).exists()
+    out = tmp_path_factory.mktemp("out")
+    first, second = out / "first.zip", out / "second.zip"
+    assert main(["build", str(project_dir), "--out", str(first)]) == 0
+    identity = json.loads((project_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8"))
+    assert set(identity) == {"id"} and len(identity["id"]) == 36
+    assert main(["build", str(project_dir), "--out", str(second)]) == 0
+    assert first.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(first.read_bytes())) as archive:
+        assert archive.read(PROJECT_IDENTITY_FILE) == (project_dir / PROJECT_IDENTITY_FILE).read_bytes()
+
+
+def test_run_and_build_refuse_a_folder_that_is_not_a_project_and_write_nothing(tmp_path, capsys):
+    """Minting the identity never touches a folder that is not a project: `run`
+    and `build` refuse it with load_project's message and leave it as it was."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for command in (["run", str(empty), "--no-server"], ["build", str(empty)]):
+        assert main(command) == 2
+        assert 'A BotLab project requires "main.py".' in capsys.readouterr().err
+        assert list(empty.iterdir()) == []
+    missing = tmp_path / "missing"
+    assert main(["build", str(missing)]) == 2
+    assert "Project directory does not exist" in capsys.readouterr().err
+    assert not missing.exists()
 
 
 def test_build_supports_explicit_out_path(project_dir, tmp_path):
@@ -63,16 +97,19 @@ def test_validate_reports_archive_size(project_dir, capsys):
     assert not (project_dir / "project.botlab.zip").exists()
 
 
-def test_run_no_server_writes_out(project_dir, tmp_path):
-    """--out is the project archive `botlab build` writes, plan or no plan."""
-    target = tmp_path / "exported.zip"
+def test_run_no_server_writes_out(project_dir, tmp_path_factory):
+    """--out is the project archive `botlab build` writes, plan or no plan. The
+    outputs go outside the project folder: a zip left inside it is a file the
+    package cannot carry, and the next command refuses it."""
+    out = tmp_path_factory.mktemp("out")
+    target = out / "exported.zip"
     assert main(["run", str(project_dir), "--no-server", "--out", str(target)]) == 0
     assert target.is_file()
     release = unpack_project_archive(target.read_bytes())
     assert release["compiled"] is None
     assert (release["workspace"]["format"], release["workspace"]["version"]) == ("botlab-project", 1)
     assert release["entries"]["controller.py"] == (project_dir / "controller.py").read_bytes()
-    built = tmp_path / "built.zip"
+    built = out / "built.zip"
     assert main(["build", str(project_dir), "--out", str(built)]) == 0
     assert target.read_bytes() == built.read_bytes()
 
@@ -162,13 +199,12 @@ def test_main_reports_oserror_subclasses_without_traceback(project_dir, capsys, 
 
 
 @pytest.mark.parametrize("project_fixture", ["modify_project_dir", "custom_controller_project_dir"])
-def test_build_and_validate_write_a_planless_project_archive(request, project_fixture, tmp_path, capsys):
+def test_build_and_validate_write_a_planless_project_archive(request, project_fixture, tmp_path_factory, capsys):
     """Publishing does not depend on compiling: a modify= or custom-Controller project
     gets the same package as any other — and build/validate need not apologize for
     it, since the package is the deliverable and only a site / preview is out."""
     project_dir = request.getfixturevalue(project_fixture)
-    target = tmp_path / "exports" / "planless.zip"
-    target.parent.mkdir()
+    target = tmp_path_factory.mktemp("exports") / "planless.zip"
     assert main(["build", str(project_dir), "--out", str(target)]) == 0
     assert "no compiled plan" not in capsys.readouterr().out
     with zipfile.ZipFile(io.BytesIO(target.read_bytes())) as archive:

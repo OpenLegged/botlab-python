@@ -95,19 +95,29 @@ def _atomic_json(path: Path, value):
 
 
 def _project_identity(directory: Path) -> str:
-    folder = _regular(directory / ".botlab")
-    folder.mkdir(exist_ok=True)
-    path = _regular(folder / "project.json")
+    """The project's identity is the one that travels with its sources
+    (``botlab.identity.json``: ``botlab run`` / ``botlab build`` mint it like
+    the editor does on install, every package carries it), so a deployment is
+    grouped under the same id whichever machine builds the project."""
+    from .._errors import BotLabError
+    from .._project import PROJECT_IDENTITY_FILE, ensure_project_identity
+
+    _regular(directory / PROJECT_IDENTITY_FILE)
     try:
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump({"schema": 1, "id": uuid.uuid4().hex}, stream)
-    except FileExistsError:
-        pass
+        return _identity(ensure_project_identity(directory))
+    except BotLabError as exc:
+        raise HilError(f"Invalid {PROJECT_IDENTITY_FILE}; preserve or repair the project identity") from exc
+
+
+def _read_project_identity(directory: Path):
+    from .._errors import BotLabError
+    from .._project import PROJECT_IDENTITY_FILE, read_project_identity
+
+    _regular(directory / PROJECT_IDENTITY_FILE)
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        return _identity(value.get("id"))
-    except (ValueError, AttributeError) as exc:
-        raise HilError("Invalid .botlab/project.json; preserve or repair the project identity") from exc
+        return read_project_identity(directory)
+    except BotLabError as exc:
+        raise HilError(f"Invalid {PROJECT_IDENTITY_FILE}; preserve or repair the project identity") from exc
 
 
 def _check_expected_sources(expected_sources, actual_sources):
@@ -171,8 +181,7 @@ def validate_loaded_project(project_dir: Path, loaded: dict, expected_sources: d
     """Check local execution against a selection without building or selecting it."""
     project_dir = Path(project_dir).resolve()
     try:
-        identity = json.loads(_regular(project_dir / ".botlab" / "project.json").read_text())
-        if not isinstance(identity, dict) or _identity(identity.get("id")) != loaded["project_id"]:
+        if _read_project_identity(project_dir) != loaded["project_id"]:
             raise HilError("The local project identity does not match the connected project")
         project = _load_declarations(project_dir, expected_sources)
         if project.project_digest != loaded["project_digest"]:
@@ -212,10 +221,15 @@ def build_resource_entries(project_dir: Path, project) -> tuple[list[dict], dict
 
 
 def build_project(project_dir: Path, expected_sources: dict | None = None) -> dict:
-    """Compile declarations and package every project-local resource."""
+    """Compile declarations and package every project-local resource.
+
+    The identity file is settled before the sources are read: it is a project
+    text file (part of ``files`` and of the digest), and ``botlab run`` has
+    normally minted it already — building twice must read the same sources.
+    """
     project_dir = Path(project_dir).resolve()
-    project = _load_declarations(project_dir, expected_sources)
     identity = _project_identity(project_dir)
+    project = _load_declarations(project_dir, expected_sources)
     resources, contents = build_resource_entries(project_dir, project)
     resources = sorted(resources, key=lambda item: (item["kind"], item["id"]))
     manifest = {"schema": 1, "project": {"id": identity, "name": project.manifest["project"]["name"]},
