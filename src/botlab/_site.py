@@ -1,4 +1,4 @@
-"""Assemble a self-contained static site around a built project archive.
+"""Assemble a self-contained static site around a built ``release.zip``.
 
 ``botlab build --site <dir>`` turns a project into a directory that can be
 pushed to any static host (GitHub Pages included) with zero configuration:
@@ -7,13 +7,13 @@ pushed to any static host (GitHub Pages included) with zero configuration:
     ├── index.html            ← the UI snapshot's embed.html, renamed
     ├── assets/…              ← the embed runtime closure this release can request
     ├── wasm/obj-parser/…     ← the module-string referenced terrain runtime
-    └── release.zip           ← the project archive, fetched by './release.zip'
+    └── release.zip           ← the project archive + compiled.json, fetched by './release.zip'
 
 Every runtime URL is page-relative, so the site works from a sub-path such as
 ``user.github.io/<repo>/`` and needs no COOP/COEP headers (the embed runtime
-is single-threaded). The project travels inside the archive only: the site is
-assembled from the ``project.botlab.zip`` the embed player fetches — verified
-the way the player verifies it on load (``read_project_archive``) — and the
+is single-threaded). The project travels inside the release only: the site is
+assembled from the ``release.zip`` the embed player fetches — verified the
+way the player verifies it on load (``read_project_archive``) — and the
 optional engine builds are trimmed with the snapshot's
 ``runtime-variants.json``. Both mirror BotLab's
 ``scripts/build-embed-plan.mjs``; ``tests/fixtures/site-runtime-cases.json``
@@ -38,6 +38,7 @@ from ._project import python_release_project_digest
 from ._release import (
     COMPILED_PLAN_ENTRY,
     MAX_PROJECT_ARCHIVE_ENTRIES,
+    MIME_BY_ROLE,
     WORKSPACE_ARCHIVE_FORMAT,
     WORKSPACE_ARCHIVE_MANIFEST,
     WORKSPACE_ARCHIVE_VERSION,
@@ -227,34 +228,45 @@ class _ZipReader:
 
 
 def _asset_of(item: Any, reader: _ZipReader, label: str) -> dict[str, str]:
+    """One manifest asset entry, validated the way the player's reader validates
+    it (BotLab readResourceAssetManifestEntry) and present in the zip."""
     if not (
         _is_record(item)
         and isinstance(item.get("resourceId"), str)
-        and item["resourceId"]
+        and item["resourceId"].strip()
         and isinstance(item.get("source"), str)
         and item["source"]
         and isinstance(item.get("path"), str)
         and item["path"].startswith(ASSETS_PREFIX)
+        and isinstance(item.get("name"), str)
+        and item["name"].strip()
+        and isinstance(item.get("mimeType"), str)
+        and item["mimeType"].strip()
+        and item.get("role") in MIME_BY_ROLE
     ):
+        raise BotLabError(f"{label} contains an invalid asset entry.")
+    if "/" in item["name"] or "\\" in item["name"]:
         raise BotLabError(f"{label} contains an invalid asset entry.")
     _require_safe_site_path(item["path"], "asset path")
     if item["path"] not in reader.entries:
         raise BotLabError(f'{label} asset "{item["path"]}" is missing.')
-    return {"resourceId": item["resourceId"], "source": item["source"], "path": item["path"]}
+    return {key: item[key] for key in ("resourceId", "source", "path", "name", "mimeType", "role")}
 
 
 def read_project_archive(package: bytes) -> dict[str, Any]:
-    """Read and fully verify one project archive (``project.botlab.zip``) before
-    anything is copied: the container manifest, the presence and kind of the
-    compiled plan, and the plan's ``projectDigest`` recomputed over the
-    archive's own text files — the checks the embed player runs on load, so an
-    archive the player cannot play fails here instead of on the deployed page.
+    """Read and fully verify one ``release.zip`` — the project archive plus its
+    ``compiled.json`` — before anything is copied: the container manifest
+    (``botlab-project`` version 1, the format the editor saves and uploads),
+    that every zip entry is listed by it, the compiled plan, and the plan's
+    ``projectDigest`` recomputed over the archive's own text files — the
+    checks the embed player runs on load, so a release the player cannot play
+    fails here instead of on the deployed page.
 
     Returns the site's view of the project: ``config.project`` is what
     ``collect_site_asset_roots`` and ``site_runtime_facts`` classify,
-    ``config.assets`` the packaged asset inventory. ``compiled.json`` is a
-    derived root entry of the format, never a source file: it stays out of the
-    text files the digest is recomputed over.
+    ``config.assets`` the manifest's asset entries. ``compiled.json`` is a
+    derived root entry, never a source file: it stays out of the text files
+    the digest is recomputed over.
     """
     label = "Project archive"
     if not 0 < len(package) <= MAX_RELEASE_ZIP_BYTES:
@@ -274,32 +286,55 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
         ):
             raise BotLabError(
                 f"Unsupported project archive: format={shown.get('format', 'invalid')} "
-                f"version={shown.get('version', 'invalid')}. Build the package again with `botlab build`."
+                f"version={shown.get('version', 'invalid')}; expected {WORKSPACE_ARCHIVE_FORMAT} "
+                f"version {WORKSPACE_ARCHIVE_VERSION}, the format the BotLab editor saves. "
+                "Build the package again with `botlab build`."
             )
-        # v2 classifies by prefix: every assets/ entry is an asset, every other entry a text file.
-        meta: dict[str, dict[str, str]] = {}
-        for item in shown.get("assets") if isinstance(shown.get("assets"), list) else []:
-            asset = _asset_of(item, reader, label)
-            if asset["path"] in meta:
-                raise BotLabError(f'{label} lists asset "{asset["path"]}" twice.')
-            meta[asset["path"]] = asset
-        files: dict[str, str] = {}
+        listed_files = shown.get("files")
+        listed_assets = shown.get("assets")
+        if not isinstance(listed_files, list) or not isinstance(listed_assets, list):
+            raise BotLabError(
+                f"{label} {WORKSPACE_ARCHIVE_MANIFEST} must list its files and assets."
+            )
         assets: list[dict[str, str]] = []
-        for name in reader.entries:
-            if name in (WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY):
+        asset_paths: set[str] = set()
+        for item in listed_assets:
+            asset = _asset_of(item, reader, label)
+            if asset["path"] in asset_paths:
+                raise BotLabError(f'{label} lists asset "{asset["path"]}" twice.')
+            asset_paths.add(asset["path"])
+            assets.append(asset)
+        files: dict[str, str] = {}
+        for name in listed_files:
+            if (
+                not isinstance(name, str)
+                or not _is_safe_site_path(name)
+                or name.startswith(ASSETS_PREFIX)
+                or name in files
+            ):
+                raise BotLabError(f"{label} lists an invalid or duplicate file path {name!r}.")
+            files[name] = reader.text(name)
+        # Every entry is accounted for by the manifest: nothing travels unlisted.
+        for name in sorted(reader.entries):
+            if (
+                name in (WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY)
+                or name in files
+                or name in asset_paths
+            ):
                 continue
-            if name.startswith(ASSETS_PREFIX):
-                assets.append(meta.get(name) or {"resourceId": f"file:{name}", "source": name, "path": name})
-            else:
-                files[name] = reader.text(name)
+            raise BotLabError(
+                f'{label} entry "{name}" is not listed in {WORKSPACE_ARCHIVE_MANIFEST}.'
+            )
         _require_project_files(files, label)
 
         if COMPILED_PLAN_ENTRY not in reader.entries:
             raise BotLabError(
-                f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): this project runs "
-                "live Python (Signal.action(modify=...) or a custom Controller.step()), which the "
-                "standalone site cannot execute. "
-                "Import the archive into the BotLab editor to run it."
+                f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): a project archive "
+                "alone cannot be played here. Either the project runs live Python "
+                "(Signal.action(modify=...) or a custom Controller.step()), which the standalone "
+                "site cannot execute, or the plan was never attached (`botlab build --site` and "
+                "`botlab run --out` attach it for projects with a plan). Import the archive into "
+                "the BotLab editor to run it."
             )
         attachment = _parse_json(
             reader.read(COMPILED_PLAN_ENTRY, MAX_RELEASE_UNCOMPRESSED_BYTES), label, COMPILED_PLAN_ENTRY
@@ -325,8 +360,8 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
             "config": {
                 "project": {
                     "manifest": attachment["manifest"],
-                    "assetBase": "project",
-                    "assetPaths": [asset["path"] for asset in assets],
+                    "assetBase": shown.get("assetBase"),
+                    "assetPaths": shown.get("assetPaths"),
                     "compiledController": controller,
                 },
                 "assets": assets,
@@ -565,10 +600,10 @@ def _iter_project_files(root: Path) -> list[str]:
     return sorted(item.relative_to(root).as_posix() for item in root.rglob("*") if item.is_file())
 
 
-def build_site_directory(package: bytes, out_dir: Path) -> dict[str, Any]:
-    """Write the standalone site for one already-built project archive
-    (``project.botlab.zip``); the archive lands in the site as ``release.zip``,
-    the URL the embed player fetches."""
+def build_site_directory(release: bytes, out_dir: Path) -> dict[str, Any]:
+    """Write the standalone site for one already-built ``release.zip`` (the
+    project archive plus its ``compiled.json``); it lands in the site as
+    ``release.zip``, the URL the embed player fetches."""
     snapshot_dir = ensure_browser_runtime()
     if not (snapshot_dir / "embed.html").is_file():
         raise BotLabError(
@@ -578,7 +613,7 @@ def build_site_directory(package: bytes, out_dir: Path) -> dict[str, Any]:
     if out_dir.exists():
         raise BotLabError(f"Output directory already exists: {out_dir} (remove it or pass another).")
 
-    config = read_project_archive(package)["config"]
+    config = read_project_archive(release)["config"]
     project_name = (config["project"]["manifest"].get("project") or {}).get("name") or "(unnamed)"
 
     snapshot_files = _iter_project_files(snapshot_dir)
@@ -623,7 +658,7 @@ def build_site_directory(package: bytes, out_dir: Path) -> dict[str, Any]:
         shutil.copyfile(source, destination)
         written.append(destination)
     release_target = _contained_file(out_dir, "release.zip", "Output path")
-    release_target.write_bytes(package)
+    release_target.write_bytes(release)
     written.append(release_target)
 
     return {

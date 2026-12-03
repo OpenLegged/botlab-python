@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from botlab._host import BotLabError
-from botlab._project import load_project
+from botlab._project import compiled_controller_envelope, load_project
 from botlab._release import (
     COMPILED_PLAN_ENTRY,
     WORKSPACE_ARCHIVE_MANIFEST,
@@ -128,21 +128,54 @@ def _entries_of(package: bytes) -> dict[str, bytes]:
         return {name: archive.read(name) for name in archive.namelist()}
 
 
-def _v1_archive(files: dict[str, str], assets: list[dict], **extra) -> bytes:
-    """A workspace archive as the editor's save writes it (botlab-project v1)."""
+def _v1_archive(
+    files: dict[str, str],
+    assets: dict[str, bytes] | None = None,
+    compiled: bytes | None = None,
+    **manifest_extra,
+) -> bytes:
+    """A ``botlab-project`` v1 archive as the editor's save writes it (every
+    asset an inventory entry), with the site-only ``compiled.json`` when given."""
     manifest = {
         "format": "botlab-project",
         "version": 1,
         "files": sorted(files),
-        "assets": assets,
-        **extra,
+        "assets": [
+            {
+                "resourceId": f"workspace-asset-{path.replace('/', '-')}",
+                "source": path,
+                "path": path,
+                "name": path.rsplit("/", 1)[-1],
+                "mimeType": "application/octet-stream",
+                "role": "mesh",
+            }
+            for path in sorted(assets or {})
+        ],
+        **manifest_extra,
     }
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("botlab.project.json", json.dumps(manifest))
+        archive.writestr(WORKSPACE_ARCHIVE_MANIFEST, json.dumps(manifest))
+        if compiled is not None:
+            archive.writestr(COMPILED_PLAN_ENTRY, compiled)
         for name, text in files.items():
             archive.writestr(name, text)
+        for path, data in sorted((assets or {}).items()):
+            archive.writestr(path, data)
     return buffer.getvalue()
+
+
+def _release(project_dir: Path) -> bytes:
+    """A site's ``release.zip`` by hand: the project archive with a
+    ``compiled.json`` pinned to its sources inserted after the manifest."""
+    project = load_project(project_dir)
+    compiled = compiled_controller_envelope(project.compiled_plan, project.manifest, project.files)
+    entries = _entries_of(create_project_archive(project))
+    manifest = entries.pop(WORKSPACE_ARCHIVE_MANIFEST)
+    entries[COMPILED_PLAN_ENTRY] = json.dumps(
+        {"manifest": project.manifest, "compiledController": compiled}, separators=(",", ":")
+    ).encode("utf-8")
+    return _rezip({WORKSPACE_ARCHIVE_MANIFEST: manifest, **entries})
 
 
 def test_closure_scan_collects_quoted_references_only(mini_snapshot: Path):
@@ -203,30 +236,116 @@ def test_collect_site_asset_roots_rules():
     assert collect_site_asset_roots(template) == {"d/template", "models/go2"}
 
 
-def test_read_project_archive_rejects_a_v1_editor_archive(project_dir: Path):
-    """v1 containers (the editor's save) list their files in the manifest and
-    never carry a compiled plan; the site reads v2 only."""
-    files = {"main.py": "print('hi')\n", "controller.py": "def create_controller(sim):\n    pass\n"}
-    with pytest.raises(BotLabError, match=r"Unsupported project archive: format=botlab-project version=1"):
-        read_project_archive(_v1_archive(files, []))
+_FILES = {"main.py": "print('hi')\n", "controller.py": "def create_controller(sim):\n    pass\n"}
+
+
+@pytest.mark.parametrize("version", [0, 2, 3])
+def test_read_project_archive_rejects_any_version_but_one(version: int):
+    """There is one container, the editor's botlab-project version 1; the CLI's
+    former v2 (runtime / entry, plan inside) is gone with every other version."""
+    with pytest.raises(
+        BotLabError,
+        match=rf"Unsupported project archive: format=botlab-project version={version}; expected botlab-project version 1",
+    ):
+        read_project_archive(_v1_archive(_FILES, version=version))
+
+
+def test_read_project_archive_rejects_another_format():
+    with pytest.raises(BotLabError, match="Unsupported project archive: format=botlab-release version=1"):
+        read_project_archive(_v1_archive(_FILES, format="botlab-release"))
+
+
+@pytest.mark.parametrize("missing", ["files", "assets"])
+def test_read_project_archive_requires_the_file_and_asset_lists(missing: str):
+    """A v1 manifest lists everything in the zip; the reader classifies by
+    nothing else, so a manifest without the lists is not a project."""
+    entries = _entries_of(_v1_archive(_FILES))
+    manifest = json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST])
+    del manifest[missing]
+    entries[WORKSPACE_ARCHIVE_MANIFEST] = json.dumps(manifest).encode("utf-8")
+    with pytest.raises(BotLabError, match="must list its files and assets"):
+        read_project_archive(_rezip(entries))
+
+
+def test_read_project_archive_accepts_an_editor_shaped_release(project_dir: Path):
+    """Manifest keys the editor adds (sourceCommit, assetDirectories), another
+    JSON layout and another entry order do not matter: the manifest lists
+    every entry and compiled.json pins the plan to those sources."""
+    release = _release(project_dir)
+    expected = read_project_archive(release)
+    shipped = _entries_of(release)
+    manifest = {
+        **json.loads(shipped[WORKSPACE_ARCHIVE_MANIFEST]),
+        "sourceCommit": "0f" * 20,
+        "assetDirectories": ["assets"],
+    }
+    reordered = {
+        **{name: data for name, data in shipped.items() if name.startswith("assets/")},
+        **{name: data for name, data in shipped.items() if not name.startswith("assets/")},
+        WORKSPACE_ARCHIVE_MANIFEST: json.dumps(manifest, indent=1).encode("utf-8"),
+    }
+    assert read_project_archive(_rezip(reordered)) == expected
+
+
+def test_read_project_archive_rejects_an_unlisted_entry(project_dir: Path):
+    """Nothing travels unlisted: a zip entry the manifest does not name is not
+    read, even when it sits under assets/."""
+    entries = _entries_of(_release(project_dir))
+    entries["assets/robot/extra.obj"] = b"smuggled"
+    with pytest.raises(
+        BotLabError, match='entry "assets/robot/extra.obj" is not listed in botlab.project.json'
+    ):
+        read_project_archive(_rezip(entries))
+
+
+def test_read_project_archive_rejects_a_file_listed_twice(project_dir: Path):
+    entries = _entries_of(_release(project_dir))
+    manifest = json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST])
+    manifest["files"] = ["main.py", "main.py", *manifest["files"][1:]]
+    entries[WORKSPACE_ARCHIVE_MANIFEST] = json.dumps(manifest).encode("utf-8")
+    with pytest.raises(BotLabError, match="lists an invalid or duplicate file path 'main.py'"):
+        read_project_archive(_rezip(entries))
+
+
+@pytest.mark.parametrize(
+    "mutate, expected",
+    [
+        (lambda entry: entry.update(role="bin"), "contains an invalid asset entry"),
+        (lambda entry: entry.update(name="models/policy.onnx"), "contains an invalid asset entry"),
+        (lambda entry: entry.update(path="models/policy.onnx"), "contains an invalid asset entry"),
+        (lambda entry: entry.update(path="assets/models/missing.onnx"), 'asset "assets/models/missing.onnx" is missing'),
+        (lambda entry: entry.update(resourceId=""), "contains an invalid asset entry"),
+    ],
+)
+def test_read_project_archive_validates_every_asset_entry(project_dir: Path, mutate, expected):
+    """Each entry passes the player's readResourceAssetManifestEntry: id, path
+    under assets/, a plain name, a mime type, a known role — and the zip has it."""
+    entries = _entries_of(_release(project_dir))
+    manifest = json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST])
+    mutate(next(a for a in manifest["assets"] if a["role"] == "model"))
+    entries[WORKSPACE_ARCHIVE_MANIFEST] = json.dumps(manifest).encode("utf-8")
+    with pytest.raises(BotLabError, match=expected):
+        read_project_archive(_rezip(entries))
 
 
 def test_build_site_directory_layout(project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch):
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
-    package = create_project_archive(load_project(project_dir))
+    release = _release(project_dir)
     out_dir = tmp_path / "site"
-    stats = build_site_directory(package, out_dir)
+    stats = build_site_directory(release, out_dir)
 
     assert stats["project"] == "Test Duck"
     produced = [item for item in out_dir.rglob("*") if item.is_file()]
     assert stats["files"] == len(produced)
     assert stats["total_bytes"] == sum(item.stat().st_size for item in produced)
     assert (out_dir / "index.html").read_text(encoding="utf-8").startswith("<script")
-    # The project travels inside release.zip only.
+    # The project travels inside release.zip only: the site's own copy, the
+    # project archive plus its compiled.json — never the bare package.
     assert not (out_dir / "project").exists()
-    assert (out_dir / "release.zip").read_bytes() == package
+    assert (out_dir / "release.zip").read_bytes() == release
+    assert COMPILED_PLAN_ENTRY in _entries_of(release)
     # The release's engine builds (single-threaded MuJoCo, default ORT with a
     # webgpu model) stay, including files the chunk scanner never saw; the
     # others are dropped.
@@ -241,7 +360,7 @@ def test_build_site_directory_layout(project_dir: Path, mini_snapshot: Path, tmp
     assert not (out_dir / "assets" / "ort-official.wasm").exists()
 
     with pytest.raises(BotLabError, match="already exists"):
-        build_site_directory(package, out_dir)
+        build_site_directory(release, out_dir)
 
 
 def test_build_site_directory_requires_the_runtime_manifest(
@@ -251,25 +370,41 @@ def test_build_site_directory_requires_the_runtime_manifest(
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
     (mini_snapshot / SITE_RUNTIME_MANIFEST_FILE).unlink()
-    package = create_project_archive(load_project(project_dir))
+    release = _release(project_dir)
     with pytest.raises(BotLabError, match="runtime-variants.json"):
-        build_site_directory(package, tmp_path / "site")
+        build_site_directory(release, tmp_path / "site")
     assert not (tmp_path / "site").exists()
 
 
-def test_build_site_directory_refuses_a_planless_archive(
-    modify_project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch
+def test_build_site_directory_refuses_a_project_archive(
+    project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch
 ):
-    """A planless archive imports into the editor but cannot be played: the site
-    refuses it before anything is written."""
+    """The bare project archive (no compiled.json) is not a release: the site
+    refuses it before anything is written, whatever the project could compile."""
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
-    package = create_project_archive(load_project(modify_project_dir))
+    package = create_project_archive(load_project(project_dir))
     site = tmp_path / "site"
     with pytest.raises(BotLabError, match="carries no compiled plan"):
         build_site_directory(package, site)
     assert not site.exists()
+
+
+def test_build_site_directory_refuses_a_planless_project(
+    modify_project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch
+):
+    """A modify= project has no release.zip to assemble a site around: refused
+    before anything is written, while its project archive still builds."""
+    from botlab import _site
+
+    monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
+    project = load_project(modify_project_dir)
+    package = create_project_archive(project)
+    assert COMPILED_PLAN_ENTRY not in _entries_of(package)
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        build_site_directory(package, tmp_path / "site")
+    assert not (tmp_path / "site").exists()
 
 
 @pytest.mark.parametrize(
@@ -287,7 +422,7 @@ def test_build_site_directory_refuses_a_planless_archive(
     ],
 )
 def test_read_project_archive_verifies_every_part(project_dir: Path, tamper: str):
-    package = create_project_archive(load_project(project_dir))
+    package = _release(project_dir)
     entries = _entries_of(package)
     workspace = json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST])
     compiled = json.loads(entries[COMPILED_PLAN_ENTRY])
@@ -303,9 +438,9 @@ def test_read_project_archive_verifies_every_part(project_dir: Path, tamper: str
         entries[WORKSPACE_ARCHIVE_MANIFEST] = dump(workspace)
         expected = "Unsupported project archive: format=botlab-release"
     elif tamper == "version":
-        workspace["version"] = 1
+        workspace["version"] = 3
         entries[WORKSPACE_ARCHIVE_MANIFEST] = dump(workspace)
-        expected = "Unsupported project archive: format=botlab-project version=1"
+        expected = "Unsupported project archive: format=botlab-project version=3"
     elif tamper == "no-compiled":
         del entries[COMPILED_PLAN_ENTRY]
         expected = "carries no compiled plan \\(no compiled.json\\)"
@@ -325,8 +460,9 @@ def test_read_project_archive_verifies_every_part(project_dir: Path, tamper: str
         entries["controller.py"] += b"\n# edited after compiling\n"
         expected = "captured from different project sources"
     else:
+        # Added after compiling: nothing travels unlisted.
         entries["notes.txt"] = b"added after compiling\n"
-        expected = "captured from different project sources"
+        expected = 'entry "notes.txt" is not listed in botlab.project.json'
 
     with pytest.raises(BotLabError, match=expected):
         read_project_archive(_rezip(entries))

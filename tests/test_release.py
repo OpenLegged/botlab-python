@@ -1,11 +1,12 @@
 """Project archive (project.botlab.zip) rules beyond the round-trip in
-test_project.py: determinism, the assets/ contract of the archive, the
-compiled.json entry's placement and compression, and the limits the editor
+test_project.py: determinism, the botlab-project v1 manifest the editor
+writes, the assets/ contract of the archive, and the limits the editor
 enforces on the archives it imports."""
 
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -24,30 +25,66 @@ from botlab._site import read_project_archive
 from tests.conftest import unpack_project_archive
 
 
+def _names(package: bytes) -> list[str]:
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        return archive.namelist()
+
+
 def test_archive_is_deterministic(project_dir: Path):
-    first = create_project_archive(load_project(project_dir))
-    second = create_project_archive(load_project(project_dir))
-    assert first == second
+    project = load_project(project_dir)
+    assert create_project_archive(project) == create_project_archive(project)
     # No creation time anywhere: fixed entry timestamps.
-    with zipfile.ZipFile(io.BytesIO(first)) as archive:
+    with zipfile.ZipFile(io.BytesIO(create_project_archive(project))) as archive:
         assert {info.date_time for info in archive.infolist()} == {(2000, 1, 1, 0, 0, 0)}
 
 
-@pytest.mark.parametrize("compression", ["deflate", "stored"])
-def test_compiled_json_is_an_entry_like_the_others(project_dir: Path, compression: str):
-    """compiled.json sits between the container manifest and the sorted sources
-    and takes the archive's compression method, like every other entry."""
+def test_project_archive_is_the_editor_v1_container(project_dir: Path):
+    """Manifest field for field what the editor's save writes: format, version,
+    the sorted text files, one entry per listed asset, assetBase and
+    assetPaths; zip order manifest, sorted text, sorted assets."""
     project = load_project(project_dir)
-    package = create_project_archive(project, compression=compression)
+    package = create_project_archive(project)
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        names = archive.namelist()
-        assert names[:2] == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY]
-        assert names[2 : 2 + len(project.files)] == sorted(project.files)
-        assert names[2 + len(project.files) :] == sorted(project.asset_paths)
-        methods = {info.filename: info.compress_type for info in archive.infolist()}
-    assert set(methods.values()) == {
-        zipfile.ZIP_STORED if compression == "stored" else zipfile.ZIP_DEFLATED
-    }
+        manifest = json.loads(archive.read(WORKSPACE_ARCHIVE_MANIFEST))
+        assert archive.testzip() is None
+    assert _names(package) == [
+        WORKSPACE_ARCHIVE_MANIFEST,
+        *sorted(project.files),
+        *sorted(project.asset_paths),
+    ]
+    assert list(manifest) == ["format", "version", "files", "assets", "assetBase", "assetPaths"]
+    assert (manifest["format"], manifest["version"]) == ("botlab-project", 1)
+    assert manifest["files"] == sorted(project.files)
+    assert manifest["assetBase"] == "project"
+    assert manifest["assetPaths"] == sorted(project.asset_paths)
+    assert manifest["assets"] == [
+        {
+            "resourceId": "assets/robot/scene.xml",
+            "source": "assets/robot/scene.xml",
+            "path": "assets/robot/scene.xml",
+            "name": "scene.xml",
+            "mimeType": "application/xml",
+            "role": "robot",
+        },
+        {
+            "resourceId": "assets/models/policy.onnx",
+            "source": "assets/models/policy.onnx",
+            "path": "assets/models/policy.onnx",
+            "name": "policy.onnx",
+            "mimeType": "application/octet-stream",
+            "role": "model",
+        },
+    ]
+
+
+def test_project_archive_carries_no_compiled_plan(project_dir: Path):
+    """compiled.json belongs to the site's release.zip only: `botlab build`
+    writes sources and assets, and the release reader refuses the bare package."""
+    package = create_project_archive(load_project(project_dir))
+    assert unpack_project_archive(package)["compiled"] is None
+    assert COMPILED_PLAN_ENTRY not in _names(package)
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
 
 
 def test_archive_rejects_an_unknown_compression(project_dir: Path):
@@ -89,21 +126,22 @@ def test_shared_resource_file_is_listed_once(project_dir: Path):
         ),
         encoding="utf-8",
     )
-    package = create_project_archive(load_project(project_dir))
-    models = [a for a in unpack_project_archive(package)["workspace"]["assets"] if a["role"] == "model"]
+    project = load_project(project_dir)
+    workspace = unpack_project_archive(create_project_archive(project))["workspace"]
+    models = [a for a in workspace["assets"] if a["role"] == "model"]
     assert [a["path"] for a in models] == ["assets/models/policy.onnx"]
     assert models[0]["resourceId"] == "assets/models/policy.onnx"
-    release = read_project_archive(package)
-    assert [r["id"] for r in release["config"]["project"]["manifest"]["resources"] if r["kind"] == "model"] == [
+    # Both declarers stay in the project manifest; the archive lists the file once.
+    assert [r["id"] for r in project.manifest["resources"] if r["kind"] == "model"] == [
         "assets/models/policy.onnx",
         "critic",
     ]
-    assert [a["path"] for a in release["config"]["assets"] if a["path"].endswith(".onnx")] == [
+    assert [a["path"] for a in workspace["assets"] if a["path"].endswith(".onnx")] == [
         "assets/models/policy.onnx"
     ]
 
 
-def test_mjcf_closure_travels_as_unlisted_inventory(project_dir: Path):
+def test_mjcf_closure_travels_as_inventory_entries(project_dir: Path):
     shared = project_dir / "assets" / "shared"
     shared.mkdir()
     (shared / "body.xml").write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
@@ -113,28 +151,86 @@ def test_mjcf_closure_travels_as_unlisted_inventory(project_dir: Path):
         "<asset><mesh file='mesh.obj'/></asset></mujoco>",
         encoding="utf-8",
     )
-    package = create_project_archive(load_project(project_dir))
-    release = unpack_project_archive(package)
-    # Only declared resources are listed; what they include just travels.
+    project = load_project(project_dir)
+    release = unpack_project_archive(create_project_archive(project))
+    assert release["entries"]["assets/shared/body.xml"] == b"<mujoco><worldbody/></mujoco>"
+    assert release["entries"]["assets/shared/mesh.obj"] == b"fixture"
+    # Only declared resources are declared; what they include is listed the way
+    # the editor lists its own inventory, so the includes resolve on import.
     assert {a["path"] for a in release["workspace"]["assets"]} == {
         "assets/robot/scene.xml",
         "assets/models/policy.onnx",
+        "assets/shared/body.xml",
+        "assets/shared/mesh.obj",
     }
-    assert release["entries"]["assets/shared/body.xml"] == b"<mujoco><worldbody/></mujoco>"
-    assert release["entries"]["assets/shared/mesh.obj"] == b"fixture"
-    # The player's reader inventories every assets/ entry so the includes resolve.
-    config = read_project_archive(package)["config"]
-    assert config["project"]["assetPaths"] == [
+    assert next(a for a in release["workspace"]["assets"] if a["path"] == "assets/shared/body.xml") == {
+        "resourceId": "workspace-asset-assets-shared-body.xml",
+        "source": "assets/shared/body.xml",
+        "path": "assets/shared/body.xml",
+        "name": "body.xml",
+        "mimeType": "application/octet-stream",
+        "role": "mesh",
+    }
+    workspace = release["workspace"]
+    assert workspace["assetPaths"] == [
         "assets/models/policy.onnx",
         "assets/robot/scene.xml",
         "assets/shared/body.xml",
         "assets/shared/mesh.obj",
     ]
-    assert next(a for a in config["assets"] if a["path"] == "assets/shared/mesh.obj") == {
-        "resourceId": "file:assets/shared/mesh.obj",
+    assert next(a for a in workspace["assets"] if a["path"] == "assets/shared/mesh.obj") == {
+        "resourceId": "workspace-asset-assets-shared-mesh.obj",
         "source": "assets/shared/mesh.obj",
         "path": "assets/shared/mesh.obj",
+        "name": "mesh.obj",
+        "mimeType": "application/octet-stream",
+        "role": "mesh",
     }
+
+
+def test_inventory_ids_mirror_the_editor_synthetic_ids(project_dir: Path):
+    """The editor's uniqueWorkspaceAssetId, mirrored: the path with slashes as
+    dashes, sanitized, under ``workspace-asset-``; ``-2``/``-3`` on collision
+    (declared resource ids included), in path order."""
+    for path in ("a-b/c.obj", "a/b-c.obj", "a-b/c d (1).obj"):
+        target = project_dir / "assets" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"mesh")
+    (project_dir / "assets" / "robot" / "scene.xml").write_text(
+        "<mujoco><compiler meshdir='../'/><asset>"
+        "<mesh file='a-b/c.obj'/><mesh file='a/b-c.obj'/><mesh file='a-b/c d (1).obj'/>"
+        "</asset></mujoco>",
+        encoding="utf-8",
+    )
+    controller = project_dir / "controller.py"
+    controller.write_text(
+        controller.read_text(encoding="utf-8").replace(
+            'actor = Model("assets/models/policy.onnx")\n',
+            'actor = Model("assets/models/policy.onnx")\n'
+            'critic = Model("assets/models/policy.onnx", name="workspace-asset-assets-a-b-c.obj")\n',
+        ),
+        encoding="utf-8",
+    )
+    project = load_project(project_dir)
+    manifest = unpack_project_archive(create_project_archive(project))["workspace"]
+    inventory = [a for a in manifest["assets"] if a["resourceId"].startswith("workspace-asset-")]
+    assert [(a["resourceId"], a["path"], a["name"]) for a in inventory] == [
+        ("workspace-asset-assets-a-b-c-d-1-.obj", "assets/a-b/c d (1).obj", "c d (1).obj"),
+        ("workspace-asset-assets-a-b-c.obj-2", "assets/a-b/c.obj", "c.obj"),
+        ("workspace-asset-assets-a-b-c.obj-3", "assets/a/b-c.obj", "b-c.obj"),
+    ]
+    assert all(
+        a == {**a, "source": a["path"], "mimeType": "application/octet-stream", "role": "mesh"}
+        for a in inventory
+    )
+    # Every declared id is reserved, listed or not: the critic shares the actor's
+    # ONNX file (listed once, under the first declarer) and still owns its id.
+    assert [a["resourceId"] for a in manifest["assets"]] == [
+        "assets/robot/scene.xml",
+        "assets/models/policy.onnx",
+        *[a["resourceId"] for a in inventory],
+    ]
+    assert "workspace-asset-assets-a-b-c.obj" not in [a["resourceId"] for a in manifest["assets"]]
 
 
 def test_declared_file_removed_after_load_is_an_error(project_dir: Path):

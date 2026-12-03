@@ -165,37 +165,25 @@ def test_create_project_archive_roundtrip(project_dir: Path):
     project = load_project(project_dir)
     package = create_project_archive(project)
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        # compiled.json sits right after the container manifest, before the sorted sources.
-        assert archive.namelist()[:2] == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY]
+        # The container manifest first, then the sorted sources, then the sorted assets.
+        assert archive.namelist() == [
+            WORKSPACE_ARCHIVE_MANIFEST,
+            *sorted(project.files),
+            "assets/models/policy.onnx",
+            "assets/robot/scene.xml",
+        ]
         assert archive.testzip() is None
     release = unpack_project_archive(package)
+    assert release["compiled"] is None
 
-    # compiled.json: the plan and the manifest it was compiled from, pinned to those
-    # sources by projectDigest. No revision: an archive cannot carry its own digest.
-    compiled = release["compiled"]
-    assert set(compiled) == {"manifest", "compiledController"}
-    assert compiled["manifest"] == project.manifest
-    controller = compiled["compiledController"]
-    assert set(controller) == {"kind", "version", "runtime", "projectDigest", "plan"}
-    assert controller["kind"] == "policy-controller-plan"
-    assert controller["version"] == 1
-    assert controller["runtime"]["abi"] == 1
-    assert controller["projectDigest"] == project.project_digest
-    assert controller["plan"] == project.compiled_plan
-
-    # botlab-project v2: text entries are exactly the project's text files; assets/
-    # holds the declared resources at their project-relative paths, source === path.
+    # botlab-project v1 (the editor's own container): text entries are exactly the
+    # project's text files; assets/ holds the declared resources at their
+    # project-relative paths, source === path, each listed once under its resource.
     workspace = release["workspace"]
-    assert (workspace["format"], workspace["version"]) == ("botlab-project", 2)
-    assert (workspace["runtime"], workspace["entry"]) == ("botlab-python", "main.py")
+    assert (workspace["format"], workspace["version"]) == ("botlab-project", 1)
+    assert set(workspace) == {"format", "version", "files", "assets", "assetBase", "assetPaths"}
     entries = release["entries"]
-    assert set(entries) == {
-        WORKSPACE_ARCHIVE_MANIFEST,
-        COMPILED_PLAN_ENTRY,
-        *project.files,
-        "assets/robot/scene.xml",
-        "assets/models/policy.onnx",
-    }
+    assert set(entries) == {WORKSPACE_ARCHIVE_MANIFEST, *project.files, "assets/robot/scene.xml", "assets/models/policy.onnx"}
     for path, text in project.files.items():
         assert entries[path].decode("utf-8") == text
     assert entries["assets/models/policy.onnx"] == IDENTITY_ONNX
@@ -209,8 +197,9 @@ def test_create_project_archive_roundtrip(project_dir: Path):
         "mimeType": "application/octet-stream",
         "role": "model",
     }
-    # The same bytes pass the standalone site's reader.
-    assert read_project_archive(package)["config"]["project"]["compiledController"] == controller
+    # The package alone is not a release: the site's reader wants the plan too.
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
 
 
 def test_validate_compiled_plan_rejects_unknown_nodes():
@@ -265,8 +254,9 @@ def test_modify_hook_project_archives_without_a_compiled_plan(modify_project_dir
 
 
 def test_root_compiled_json_is_not_a_source_file(project_dir: Path):
-    """``compiled.json`` is the archive format's reserved root entry: unpacking a
-    published archive and building again must yield the same files and digest."""
+    """``compiled.json`` is the release.zip's root entry, not source: unpacking a
+    site's release.zip into the project and building again must yield the same
+    files, digest and package."""
     before = load_project(project_dir)
     (project_dir / "compiled.json").write_text('{"manifest": {}, "compiledController": {}}', encoding="utf-8")
     (project_dir / "project.botlab.zip").write_bytes(b"stale archive")
@@ -671,7 +661,6 @@ def test_runtime_results_do_not_change_release_sources_or_digest(project_dir):
         assert loaded.compiled_plan == original.compiled_plan
         release = unpack_project_archive(create_project_archive(loaded))
         assert not any(name.startswith("results/") for name in release["entries"])
-        assert release["compiled"]["compiledController"]["projectDigest"] == original.project_digest
 
 
 @pytest.mark.parametrize(("path", "content"), [

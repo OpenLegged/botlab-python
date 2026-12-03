@@ -1,28 +1,21 @@
-"""BotLab project archive writer (``botlab-project`` v2 + ``compiled.json``).
+"""BotLab project archive writer (``botlab-project`` v1).
 
-The browser embed runtime, the standalone site and the BotLab editor read one
-zip — the same ``project.botlab.zip`` the editor saves and uploads, with no
-envelope around it:
+编辑器「保存项目」、「发布」上传 BotWorld 和 ``botlab build`` 写的是同一份项目包，清单与
+BotLab 编辑器写手（``src/app/low-code/workspaceArchive.ts``）逐字段同形：
 
-    botlab.project.json   容器清单：format / version / runtime / entry / 已声明的 assets
+    botlab.project.json   清单：format / version / files / assets / assetBase / assetPaths
     <text files>          源码（``project.files``），逐个 UTF-8
     assets/**             二进制资产，保持工程相对路径（source === path）
-    compiled.json         可选：{ manifest, compiledController }，由归档自己的文本编译得到
 
-This module writes it from a loaded project. Every entry under ``assets/`` is
-a binary asset, every other entry is a UTF-8 text file, and
-``botlab.project.json`` lists the declared resources. Assets keep their
-project-relative path, so MJCF includes, mesh directories and motion folders
-resolve exactly as they do in the workspace; binary resources therefore live
-under ``assets/`` and project text files outside it.
+Every entry under ``assets/`` is a binary asset, every other entry is a UTF-8
+text file. Assets keep their project-relative path, so MJCF includes, mesh
+directories and motion folders resolve exactly as they do in the workspace;
+binary resources therefore live under ``assets/`` and project text files
+outside it.
 
-发布只要求工程能在编辑器里跑：导入工作区用的只是归档。编译计划是增量，控制器降解成纯 plan
-的工程才带 ``compiled.json``；``Signal.action(modify=...)`` 这类逐帧 Python 编译不出计划，包
-照样出——需要计划的读取端（独立站点、embed）明确拒绝，不静默降级。
-
-``compiled.json`` 是归档格式的保留根条目（派生产物，不是源码）：工程目录 walker 在根级跳过
-它，读取端构造 ``files`` 时也不收它。没有 ``revision`` 键——归档自己的摘要写不进归档，也
-不需要：计划通过 ``compiledController.projectDigest`` 钉在它编译自的那份源码上。
+项目包不带编译计划：``compiled.json`` 只有 embed 运行时要（它没有 Python），是站点
+``release.zip`` 的根条目，不是工程的一部分。``Signal.action(modify=...)`` 这类逐帧 Python
+编译不出计划的项目，包照样出——所有工程同形。
 
 The archive is deterministic — the same project snapshot yields the same
 bytes (fixed entry timestamps, sorted entries, no creation time).
@@ -47,15 +40,16 @@ from ._project import (
 )
 
 PROJECT_ARCHIVE_ENTRY = "project.botlab.zip"
-# 归档格式的保留根条目：派生产物，不是源码。工程目录 walker 与读取端的 ``files`` 都不收它。
+# 站点 ``release.zip`` 的根条目（读取端要求）：派生产物，不是源码。项目包不带它；工程目录 walker 在根级跳过它。
 COMPILED_PLAN_ENTRY = "compiled.json"
 # 归档条目数上限，与 BotLab inspectPythonReleaseArchive 一致。
 MAX_PROJECT_ARCHIVE_ENTRIES = 1024
 
 WORKSPACE_ARCHIVE_FORMAT = "botlab-project"
-WORKSPACE_ARCHIVE_VERSION = 2
-WORKSPACE_ARCHIVE_RUNTIME = "botlab-python"
+WORKSPACE_ARCHIVE_VERSION = 1
 WORKSPACE_ARCHIVE_MANIFEST = "botlab.project.json"
+# 清单的 assetBase：资产路径相对工程根（编辑器的 portable 归档同值）。
+WORKSPACE_ASSET_BASE = "project"
 ASSETS_PREFIX = "assets/"
 MOTION_METADATA_FILE = "metadata.json"
 
@@ -193,17 +187,42 @@ def _pack_resource(project_dir: Path, resource: dict, claimed: set[str]) -> list
     return entries
 
 
-def _workspace_archive(
-    project: LoadedProject, *, compression: str, compiled_bytes: bytes | None = None
-) -> tuple[bytes, list[dict]]:
-    """The ``botlab-project`` v2 archive bytes and the manifest's asset entries.
+def _sanitize_segment(value: str, fallback: str) -> str:
+    """Editor sanitizeAssetPathSegment, mirrored."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-")
+    return safe or fallback
+
+
+def _inventory_entry(path: str, data: bytes, used_resource_ids: set[str]) -> dict:
+    """An ``assets/`` file no declared resource names (MJCF includes, meshes,
+    textures): listed the way the editor lists its own inventory assets —
+    under a synthetic id that cannot collide with a declared resource, with
+    the mesh storage role and ``source === path``. No declaration is added."""
+    base = f"workspace-asset-{_sanitize_segment(path.replace('/', '-'), 'asset')}"
+    resource_id, suffix = base, 2
+    while resource_id in used_resource_ids:
+        resource_id = f"{base}-{suffix}"
+        suffix += 1
+    used_resource_ids.add(resource_id)
+    return {
+        "resourceId": resource_id,
+        "source": path,
+        "path": path,
+        "name": path.rsplit("/", 1)[-1],
+        "mimeType": "application/octet-stream",
+        "role": "mesh",
+        "_buffer": data,
+    }
+
+
+def _workspace_archive(project: LoadedProject, *, compression: str) -> tuple[bytes, list[dict]]:
+    """The ``botlab-project`` v1 archive bytes and the manifest's asset entries.
 
     Text entries are exactly ``project.files``; ``assets/`` entries are every
     declared resource file plus the files they resolve underneath (MJCF
-    includes, meshes) — the closure ``load_project`` already computed. Only
-    the declared files are listed in the manifest; the rest travel as
-    inventory entries. ``compiled_bytes`` is the optional ``compiled.json``
-    root entry, placed right after the container manifest.
+    includes, meshes) — the closure ``load_project`` already computed. The
+    declared files are listed under their resource, the rest as inventory
+    entries.
     """
     text_under_assets = sorted(path for path in project.files if path.startswith(ASSETS_PREFIX))
     if text_under_assets:
@@ -215,9 +234,11 @@ def _workspace_archive(
 
     claimed: set[str] = set()
     listed: list[dict] = []
+    used_resource_ids = {resource["id"] for resource in project.manifest["resources"]}
     for resource in project.manifest["resources"]:
         listed.extend(_pack_resource(project.project_dir, resource, claimed))
     assets: dict[str, bytes] = {entry["path"]: entry["_buffer"] for entry in listed}
+    inventory: list[dict] = []
 
     # Files inside a motion folder that are not part of the layout (.DS_Store,
     # notes) are not part of the motion.
@@ -230,22 +251,27 @@ def _workspace_archive(
         if relative in assets or any(relative.startswith(folder) for folder in motion_folders):
             continue
         _require_asset_path(relative, "Project asset")
-        assets[relative] = _read_project_file(project.project_dir, relative, "Project asset")
+        data = _read_project_file(project.project_dir, relative, "Project asset")
+        assets[relative] = data
+        inventory.append(_inventory_entry(relative, data, used_resource_ids))
+    inventory.sort(key=lambda entry: entry["path"])
 
     manifest = {
         "format": WORKSPACE_ARCHIVE_FORMAT,
         "version": WORKSPACE_ARCHIVE_VERSION,
-        "runtime": WORKSPACE_ARCHIVE_RUNTIME,
-        "entry": "main.py",
-        "assets": [{key: value for key, value in entry.items() if key != "_buffer"} for entry in listed],
+        "files": sorted(project.files),
+        "assets": [
+            {key: value for key, value in entry.items() if key != "_buffer"}
+            for entry in (*listed, *inventory)
+        ],
+        "assetBase": WORKSPACE_ASSET_BASE,
+        "assetPaths": sorted(assets),
     }
     stored = compression == "stored"
     method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
     entries: list[tuple[str, bytes, int]] = [
         (WORKSPACE_ARCHIVE_MANIFEST, json.dumps(manifest, indent=2).encode("utf-8"), method)
     ]
-    if compiled_bytes is not None:
-        entries.append((COMPILED_PLAN_ENTRY, compiled_bytes, method))
     entries.extend((path, project.files[path].encode("utf-8"), method) for path in sorted(project.files))
     entries.extend((path, data, method) for path, data in sorted(assets.items()))
     if len(entries) > MAX_PROJECT_ARCHIVE_ENTRIES:
@@ -256,22 +282,7 @@ def _workspace_archive(
     return _write_zip(entries), listed
 
 
-def create_project_archive(project: LoadedProject, *, compression: str = "deflate") -> bytes:
-    """Build the ``botlab-project`` v2 archive for a loaded project.
-
-    The archive always carries the sources; a project whose controller
-    degrades to a plan also carries it as ``compiled.json``, which the embed
-    runtime executes without Python. A project whose action hook needs a live
-    runtime (``modify=...``) has no plan: the archive is still written — the
-    editor's workspace import only needs the sources — without
-    ``compiled.json``, and the readers that need the plan (standalone site,
-    embed) refuse it.
-
-    ``compression`` picks the zip method: ``"deflate"`` for publishable
-    archives (``botlab build``) and ``"stored"`` for the debug server, which
-    rebuilds the archive in memory on every source change and cares about
-    build latency, not package size.
-    """
+def _package(project: LoadedProject, *, compression: str) -> bytes:
     if compression not in ("deflate", "stored"):
         raise BotLabError(f"archive compression must be 'deflate' or 'stored', got {compression!r}")
     if "panels" in project.manifest:
@@ -279,30 +290,18 @@ def create_project_archive(project: LoadedProject, *, compression: str = "deflat
 
         validate_project_panels(project.manifest["panels"])
 
+    # The plan is checked against the sources and read for model-call names on
+    # every package even though it is not written: a wrong input_name must fail
+    # `botlab build`, not only the site.
     compiled = None
-    compiled_bytes = None
     if project.compiled_plan is not None:
-        compiled = compiled_controller_envelope(
-            project.compiled_plan, project.manifest, project.files
-        )
+        compiled = compiled_controller_envelope(project.compiled_plan, project.manifest, project.files)
         if compiled["projectDigest"] != project.project_digest:
             raise BotLabError(
                 "Cannot create project archive: compiled controller does not match "
                 "the current manifest and source files."
             )
-        compiled_bytes = json.dumps(
-            {
-                "manifest": project.manifest,
-                "compiledController": compiled,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-
-    archive, listed = _workspace_archive(
-        project, compression=compression, compiled_bytes=compiled_bytes
-    )
+    archive, listed = _workspace_archive(project, compression=compression)
     _validate_onnx_assets(listed, compiled)
     if not 0 < len(archive) <= MAX_PYTHON_RELEASE_PACKAGE_BYTES:
         raise BotLabError(
@@ -310,6 +309,23 @@ def create_project_archive(project: LoadedProject, *, compression: str = "deflat
             f"outside the 1..{MAX_PYTHON_RELEASE_PACKAGE_BYTES}-byte range."
         )
     return archive
+
+
+def create_project_archive(project: LoadedProject, *, compression: str = "deflate") -> bytes:
+    """Build the ``botlab-project`` v1 project archive for a loaded project.
+
+    Sources and assets only — the same package the editor's save and publish
+    write, with no compiled plan. A project whose action hook needs a live
+    runtime (``modify=...`` or a custom ``Controller``) packages the same way;
+    the readers that need a plan (standalone site, ``/embed.html`` preview)
+    refuse the release, never the package.
+
+    ``compression`` picks the zip method: ``"deflate"`` for archives written
+    to disk (``botlab build``) and ``"stored"`` for the debug server, which
+    rebuilds in memory on every source change and cares about build latency,
+    not package size.
+    """
+    return _package(project, compression=compression)
 
 
 # ── ONNX validation ────────────────────────────────────────────────────────────────────────────
