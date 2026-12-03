@@ -53,9 +53,11 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | 报错关键词 | 原因 | 修复 |
 |-----------|------|------|
 | `Failed to fetch release.zip` | 服务没起/被代理拦 | 保留 CLI 起的服务；代理需放行 `/release.zip` |
-| `Unsupported project export package` | 旧版包（带 `release.json` 的 `botlab-release`）或格式/版本不对 | 用新版 CLI 重新 `botlab build`；编辑器侧重新「下载发布包」 |
-| `Invalid Python release package` + `failed SHA-256 integrity` / `unexpected archive entry` | 包被改过或传输损坏 | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
-| `Invalid Python release package` + `revision does not match` / `does not match the project files` | `compiled.json` 不是从包里的源码编译的 | 重新 `botlab build`，不要手工拼包 |
+| `Invalid project package: project archive entry "botlab.project.json" is missing` | zip 根级没有工程清单：手工把源码压成 zip、把工程文件夹整个压进 zip（清单在下一层目录），或不是项目包的 zip | 用编辑器「下载发布包」或 `botlab build` 重新出包，不要手工拼 zip |
+| `Invalid Python release package: package size must be between` / `ZIP central directory` / `duplicate archive entry` / `total uncompressed content exceeds` | 包为空、超过 200 MB，或 zip 本身坏（被截断、条目重名、加密、ZIP64） | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
+| `Invalid Python release package: it carries no compiled plan` | 工程是逐帧 Python（`action(modify=…)` / 自定义 `Controller.step()`），包里没有 `compiled.json`；embed 里没有 Python | 这种包只能导入编辑器运行；要 embed 就把控制器改写成 Signal 表达式再发布 |
+| `Compiled App does not match the project files` / `compiled controllers require the standard main.py entrypoint` | `compiled.json` 不是从包里的源码编译的，或 `main.py` 不是标准入口 | 重新 `botlab build`，不要手工拼包；`main.py` 用标准四行 |
+| `Unsupported or invalid BotLab project archive` / `Unsupported BotLab project runtime` | 包的格式 / 版本 / 运行时不对：不是 `botlab-project` v1（编辑器出的）或 v2（`botlab-python` 出的） | 两端同批升级后重新出包；只有一端升级时另一端产出的包读不了 |
 | `engine ABI` | UI 快照与 plan 编译期版本差代 | `botlab ui sync` 重新同步快照 |
 | 仿真黑屏 + 控制台 WebGL 报错 | 浏览器无硬件 WebGL | 换 Chrome/Edge，查 `chrome://gpu` |
 
