@@ -1,4 +1,4 @@
-"""Assemble a self-contained static site around a built release package.
+"""Assemble a self-contained static site around a built project archive.
 
 ``botlab build --site <dir>`` turns a project into a directory that can be
 pushed to any static host (GitHub Pages included) with zero configuration:
@@ -7,21 +7,21 @@ pushed to any static host (GitHub Pages included) with zero configuration:
     ├── index.html            ← the UI snapshot's embed.html, renamed
     ├── assets/…              ← the embed runtime closure this release can request
     ├── wasm/obj-parser/…     ← the module-string referenced terrain runtime
-    └── release.zip           ← the release package, fetched by './release.zip'
+    └── release.zip           ← the project archive, fetched by './release.zip'
 
 Every runtime URL is page-relative, so the site works from a sub-path such as
 ``user.github.io/<repo>/`` and needs no COOP/COEP headers (the embed runtime
-is single-threaded). The project travels inside the package only: the site is
-assembled from the ``botlab-export`` envelope itself — verified the way the
-embed player verifies it on load — and the optional engine builds are trimmed
-with the snapshot's ``runtime-variants.json``. Both mirror BotLab's
+is single-threaded). The project travels inside the archive only: the site is
+assembled from the ``project.botlab.zip`` the embed player fetches — verified
+the way the player verifies it on load (``read_project_archive``) — and the
+optional engine builds are trimmed with the snapshot's
+``runtime-variants.json``. Both mirror BotLab's
 ``scripts/build-embed-plan.mjs``; ``tests/fixtures/site-runtime-cases.json``
 pins the two implementations to the same answers.
 """
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import posixpath
@@ -36,20 +36,16 @@ from ._browser_runtime import ensure_browser_runtime
 from ._errors import BotLabError
 from ._project import python_release_project_digest
 from ._release import (
-    COMPILED_ATTACHMENT_ENTRY,
-    EXPORT_MANIFEST_ENTRY,
-    MAX_COMPILED_ATTACHMENT_BYTES,
+    COMPILED_PLAN_ENTRY,
     MAX_PROJECT_ARCHIVE_ENTRIES,
     PROJECT_ARCHIVE_ENTRY,
-    PROJECT_EXPORT_FORMAT,
-    PROJECT_EXPORT_VERSION,
+    WORKSPACE_ARCHIVE_FORMAT,
     WORKSPACE_ARCHIVE_MANIFEST,
+    WORKSPACE_ARCHIVE_VERSION,
 )
 
 MAX_RELEASE_ZIP_BYTES = 200 * 1024 * 1024
 MAX_RELEASE_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
-MAX_EXPORT_MANIFEST_BYTES = 64 * 1024
-EXPORT_ENTRIES = frozenset({EXPORT_MANIFEST_ENTRY, PROJECT_ARCHIVE_ENTRY, COMPILED_ATTACHMENT_ENTRY})
 ASSETS_PREFIX = "assets/"
 
 SITE_RUNTIME_MANIFEST_FILE = "runtime-variants.json"
@@ -248,161 +244,81 @@ def _asset_of(item: Any, reader: _ZipReader, label: str) -> dict[str, str]:
     return {"resourceId": item["resourceId"], "source": item["source"], "path": item["path"]}
 
 
-def read_project_archive(data: bytes) -> dict[str, Any]:
-    """The ``botlab-project`` container of a release (v1 from the editor's save,
-    v2 from ``botlab build``), mirroring ``readProjectArchive`` in BotLab's
-    build-embed-plan.mjs: v2 classifies by prefix — every ``assets/`` entry is
-    an asset, every other entry a text file; v1 reads both lists from the
-    manifest."""
+def read_project_archive(package: bytes) -> dict[str, Any]:
+    """Read and fully verify one project archive (``project.botlab.zip``) before
+    anything is copied: the container manifest, the presence and kind of the
+    compiled plan, and the plan's ``projectDigest`` recomputed over the
+    archive's own text files — the checks the embed player runs on load, so an
+    archive the player cannot play fails here instead of on the deployed page.
+
+    Returns the site's view of the project: ``config.project`` is what
+    ``collect_site_asset_roots`` and ``site_runtime_facts`` classify,
+    ``config.assets`` the packaged asset inventory. ``compiled.json`` is a
+    derived root entry of the format, never a source file: it stays out of the
+    text files the digest is recomputed over.
+    """
     label = "Project archive"
-    with _ZipReader(data, label, max_entries=MAX_PROJECT_ARCHIVE_ENTRIES) as reader:
-        if WORKSPACE_ARCHIVE_MANIFEST not in reader.entries:
-            raise BotLabError(f"{label} is missing {WORKSPACE_ARCHIVE_MANIFEST}.")
-        value = _parse_json(reader.read(WORKSPACE_ARCHIVE_MANIFEST, MAX_RELEASE_UNCOMPRESSED_BYTES), label, WORKSPACE_ARCHIVE_MANIFEST)
-        if _is_record(value) and value.get("format") == "botlab-project" and value.get("version") == 2:
-            if value.get("runtime") != "botlab-python" or value.get("entry") != "main.py":
-                raise BotLabError(f'Unsupported project archive runtime: {value.get("runtime")}.')
-            meta: dict[str, dict[str, str]] = {}
-            for item in value.get("assets") if isinstance(value.get("assets"), list) else []:
-                asset = _asset_of(item, reader, label)
-                if asset["path"] in meta:
-                    raise BotLabError(f'{label} lists asset "{asset["path"]}" twice.')
-                meta[asset["path"]] = asset
-            files: dict[str, str] = {}
-            assets: list[dict[str, str]] = []
-            for name in reader.entries:
-                if name == WORKSPACE_ARCHIVE_MANIFEST:
-                    continue
-                if name.startswith(ASSETS_PREFIX):
-                    assets.append(meta.get(name) or {"resourceId": f"file:{name}", "source": name, "path": name})
-                else:
-                    files[name] = reader.text(name)
-            _require_project_files(files, label)
-            return {"files": files, "assets": assets, "assetBase": "project", "assetPaths": [a["path"] for a in assets]}
-
-        if not (
-            _is_record(value)
-            and value.get("format") == "botlab-project"
-            and value.get("version") == 1
-            and isinstance(value.get("files"), list)
-            and isinstance(value.get("assets"), list)
-        ):
-            raise BotLabError("Unsupported or invalid BotLab project archive.")
-        files = {}
-        for name in value["files"]:
-            if not isinstance(name, str):
-                raise BotLabError(f"{label} file path is invalid.")
-            files[name] = reader.text(name)
-        _require_project_files(files, label)
-        assets = [_asset_of(item, reader, label) for item in value["assets"]]
-        asset_base = value.get("assetBase")
-        if "assetBase" in value and not isinstance(asset_base, str):
-            raise BotLabError(f"{label} assetBase is invalid.")
-        asset_paths = value.get("assetPaths")
-        if "assetPaths" in value and not isinstance(asset_paths, list):
-            raise BotLabError(f"{label} assetPaths are invalid.")
-        return {
-            "files": files,
-            "assets": assets,
-            "assetBase": asset_base if asset_base is not None else "project",
-            "assetPaths": asset_paths if asset_paths is not None else [a["path"] for a in assets],
-        }
-
-
-def _require_project_files(files: dict[str, str], label: str) -> None:
-    for required in ("main.py", "controller.py"):
-        if required not in files:
-            raise BotLabError(f"{label} is missing {required}.")
-
-
-def _integrity_of(value: Any, label: str, part: str, max_bytes: int) -> dict[str, Any]:
-    byte_length = value.get("byteLength") if _is_record(value) else None
-    digest = value.get("digest") if _is_record(value) else None
-    if not (
-        _is_record(value)
-        and value.get("algorithm") == "SHA-256"
-        and isinstance(byte_length, int)
-        and not isinstance(byte_length, bool)
-        and byte_length >= 0
-        and isinstance(digest, str)
-        and _SHA256_HEX.match(digest)
-    ):
-        raise BotLabError(f"{label} {part} integrity is invalid.")
-    if byte_length > max_bytes:
-        raise BotLabError(f"{label} {part} exceeds the {max_bytes}-byte limit.")
-    return {"byteLength": byte_length, "digest": digest}
-
-
-def _read_verified(reader: _ZipReader, name: str, integrity: dict[str, Any], label: str, part: str) -> bytes:
-    info = reader.entries.get(name)
-    if info is None:
-        raise BotLabError(f'{label} entry "{name}" is missing.')
-    if info.file_size != integrity["byteLength"]:
-        raise BotLabError(f"{label} {part} declared size does not match its archive entry.")
-    data = reader.read(name, integrity["byteLength"])
-    if hashlib.sha256(data).hexdigest() != integrity["digest"]:
-        raise BotLabError(f"{label} {part} failed SHA-256 integrity verification.")
-    return data
-
-
-def read_project_export(package: bytes) -> dict[str, Any]:
-    """Read and fully verify one release package before anything is copied:
-    payload sizes and SHA-256 from export.json, compiled revision against the
-    archive bytes, and the compiled plan's projectDigest against the archive's
-    own text files — the checks ``readProjectExport`` in BotLab's
-    build-embed-plan.mjs runs, so a package the player cannot play fails here
-    instead of on the deployed page."""
-    label = "Release package"
     if not 0 < len(package) <= MAX_RELEASE_ZIP_BYTES:
-        raise BotLabError(f"Release package must be between 1 and {MAX_RELEASE_ZIP_BYTES} bytes.")
-    with _ZipReader(package, label) as reader:
-        # 带 release.json 的是已退役的旧发布包（v2/v3）：直接说明格式，而不是报一条莫名的多余条目。
-        if "release.json" in reader.entries:
-            raise BotLabError(
-                "Unsupported project export package: a legacy release.zip (with release.json) is "
-                "no longer supported. Build the package again with `botlab build`."
-            )
-        for name in reader.entries:
-            if name not in EXPORT_ENTRIES:
-                raise BotLabError(f'{label} has an unexpected entry "{name}".')
-        manifest = _parse_json(reader.read(EXPORT_MANIFEST_ENTRY, MAX_EXPORT_MANIFEST_BYTES), label, EXPORT_MANIFEST_ENTRY)
-        if not (
-            _is_record(manifest)
-            and manifest.get("format") == PROJECT_EXPORT_FORMAT
-            and manifest.get("version") == PROJECT_EXPORT_VERSION
+        raise BotLabError(f"Project archive must be between 1 and {MAX_RELEASE_ZIP_BYTES} bytes.")
+    with _ZipReader(package, label, max_entries=MAX_PROJECT_ARCHIVE_ENTRIES) as reader:
+        if WORKSPACE_ARCHIVE_MANIFEST not in reader.entries:
+            # 没有容器清单的 zip 只可能是旧发布格式，按名字点名：带 release.json 的是已退役的
+            # release.zip（v2/v3），带 export.json 的是 botlab-export 信封。都不静默降级。
+            if "release.json" in reader.entries:
+                raise BotLabError(
+                    "Unsupported project archive: a legacy release.zip (with release.json) is no "
+                    "longer supported. Build the package again with `botlab build`."
+                )
+            if "export.json" in reader.entries or PROJECT_ARCHIVE_ENTRY in reader.entries:
+                raise BotLabError(
+                    "Unsupported project archive: a legacy botlab-export release envelope "
+                    "(export.json + project.botlab.zip) is no longer supported. Build the package "
+                    "again with `botlab build`."
+                )
+            raise BotLabError(f"{label} is missing {WORKSPACE_ARCHIVE_MANIFEST}.")
+        value = _parse_json(
+            reader.read(WORKSPACE_ARCHIVE_MANIFEST, MAX_RELEASE_UNCOMPRESSED_BYTES),
+            label,
+            WORKSPACE_ARCHIVE_MANIFEST,
+        )
+        shown = value if _is_record(value) else {}
+        if (
+            shown.get("format") != WORKSPACE_ARCHIVE_FORMAT
+            or shown.get("version") != WORKSPACE_ARCHIVE_VERSION
         ):
-            shown = manifest if _is_record(manifest) else {}
             raise BotLabError(
-                f"Unsupported project export package: format={shown.get('format', 'invalid')} "
+                f"Unsupported project archive: format={shown.get('format', 'invalid')} "
                 f"version={shown.get('version', 'invalid')}. Build the package again with `botlab build`."
             )
-        project, compiled = manifest.get("project"), manifest.get("compiled")
-        if not (
-            _is_record(project)
-            and project.get("path") == PROJECT_ARCHIVE_ENTRY
-            and _is_record(compiled)
-            and compiled.get("path") == COMPILED_ATTACHMENT_ENTRY
-        ):
-            raise BotLabError(f"{label} export manifest entry paths are invalid.")
+        # v2 classifies by prefix: every assets/ entry is an asset, every other entry a text file.
+        meta: dict[str, dict[str, str]] = {}
+        for item in shown.get("assets") if isinstance(shown.get("assets"), list) else []:
+            asset = _asset_of(item, reader, label)
+            if asset["path"] in meta:
+                raise BotLabError(f'{label} lists asset "{asset["path"]}" twice.')
+            meta[asset["path"]] = asset
+        files: dict[str, str] = {}
+        assets: list[dict[str, str]] = []
+        for name in reader.entries:
+            if name in (WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY):
+                continue
+            if name.startswith(ASSETS_PREFIX):
+                assets.append(meta.get(name) or {"resourceId": f"file:{name}", "source": name, "path": name})
+            else:
+                files[name] = reader.text(name)
+        _require_project_files(files, label)
 
-        # 附件（小）先于归档（大）验收：附件与归档对不上时不白解一次。
-        project_integrity = _integrity_of(project.get("integrity"), label, "project archive", MAX_RELEASE_ZIP_BYTES)
-        compiled_integrity = _integrity_of(compiled.get("integrity"), label, "compiled attachment", MAX_COMPILED_ATTACHMENT_BYTES)
+        if COMPILED_PLAN_ENTRY not in reader.entries:
+            raise BotLabError(
+                f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): this project runs "
+                "live Python (Signal.action(modify=...)), which the standalone site cannot execute. "
+                "Import the archive into the BotLab editor to run it."
+            )
         attachment = _parse_json(
-            _read_verified(reader, COMPILED_ATTACHMENT_ENTRY, compiled_integrity, label, "compiled attachment"),
-            label,
-            COMPILED_ATTACHMENT_ENTRY,
+            reader.read(COMPILED_PLAN_ENTRY, MAX_RELEASE_UNCOMPRESSED_BYTES), label, COMPILED_PLAN_ENTRY
         )
-        revision = attachment.get("revision") if _is_record(attachment) else None
-        if not (
-            _is_record(attachment)
-            and isinstance(revision, str)
-            and _SHA256_HEX.match(revision)
-            and _is_record(attachment.get("manifest"))
-        ):
-            raise BotLabError(f"{label} compiled attachment is missing or invalid.")
-        if revision != project_integrity["digest"]:
-            raise BotLabError(f"{label} compiled attachment revision does not match the project archive.")
+        if not _is_record(attachment) or not _is_record(attachment.get("manifest")):
+            raise BotLabError(f"{label} {COMPILED_PLAN_ENTRY} is missing or invalid.")
         controller = attachment.get("compiledController")
         if not (
             _is_record(controller)
@@ -410,32 +326,31 @@ def read_project_export(package: bytes) -> dict[str, Any]:
             and _is_record(controller.get("plan"))
         ):
             raise BotLabError(
-                "Release package carries no compiled controller plan. The standalone runtime cannot "
+                f"{label} carries no compiled controller plan. The standalone runtime cannot "
                 "execute a live-Python (modify=…) controller."
             )
         project_digest = controller.get("projectDigest")
         if not (isinstance(project_digest, str) and _SHA256_HEX.match(project_digest)):
             raise BotLabError(f"{label} compiled controller projectDigest is invalid.")
-
-        archive = read_project_archive(
-            _read_verified(reader, PROJECT_ARCHIVE_ENTRY, project_integrity, label, "project archive")
-        )
-        if python_release_project_digest(attachment["manifest"], archive["files"]) != project_digest:
-            raise BotLabError("Release package compiled plan was captured from different project sources.")
-        metadata = manifest.get("metadata")
+        if python_release_project_digest(attachment["manifest"], files) != project_digest:
+            raise BotLabError(f"{label} compiled plan was captured from different project sources.")
         return {
-            "revision": revision,
-            "metadata": metadata if _is_record(metadata) else None,
             "config": {
                 "project": {
                     "manifest": attachment["manifest"],
-                    "assetBase": archive["assetBase"],
-                    "assetPaths": archive["assetPaths"],
+                    "assetBase": "project",
+                    "assetPaths": [asset["path"] for asset in assets],
                     "compiledController": controller,
                 },
-                "assets": archive["assets"],
-            },
+                "assets": assets,
+            }
         }
+
+
+def _require_project_files(files: dict[str, str], label: str) -> None:
+    for required in ("main.py", "controller.py"):
+        if required not in files:
+            raise BotLabError(f"{label} is missing {required}.")
 
 
 # ── Site asset roots ───────────────────────────────────────────────────────────────────────────
@@ -664,7 +579,9 @@ def _iter_project_files(root: Path) -> list[str]:
 
 
 def build_site_directory(package: bytes, out_dir: Path) -> dict[str, Any]:
-    """Write the standalone site for one already-built release package."""
+    """Write the standalone site for one already-built project archive
+    (``project.botlab.zip``); the archive lands in the site as ``release.zip``,
+    the URL the embed player fetches."""
     snapshot_dir = ensure_browser_runtime()
     if not (snapshot_dir / "embed.html").is_file():
         raise BotLabError(
@@ -674,14 +591,8 @@ def build_site_directory(package: bytes, out_dir: Path) -> dict[str, Any]:
     if out_dir.exists():
         raise BotLabError(f"Output directory already exists: {out_dir} (remove it or pass another).")
 
-    release = read_project_export(package)
-    config = release["config"]
-    metadata = release["metadata"] or {}
-    project_name = (
-        metadata.get("name")
-        or (config["project"]["manifest"].get("project") or {}).get("name")
-        or "(unnamed)"
-    )
+    config = read_project_archive(package)["config"]
+    project_name = (config["project"]["manifest"].get("project") or {}).get("name") or "(unnamed)"
 
     snapshot_files = _iter_project_files(snapshot_dir)
     file_index = set(snapshot_files)

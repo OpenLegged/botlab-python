@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                             extra_env=steps_env)
         if "completed 30 control steps" not in native_output:
             raise RuntimeError("native MuJoCo run did not report all requested steps")
-        run("build", [str(cli), "build", str(project), "--out", str(out / "release.zip")])
+        run("build", [str(cli), "build", str(project), "--out", str(out / "project.botlab.zip")])
         if (out / "browser-cache").exists():
             raise RuntimeError("compilation or native execution acquired a browser runtime")
         if not args.source_wheel:

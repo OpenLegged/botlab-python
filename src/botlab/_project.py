@@ -160,12 +160,17 @@ class LoadedProject:
 def walk_project_files(project_dir: Path):
     """Yield ``(relative_posix, path)`` for every real file under the project.
 
-    Skips symlinks and local noise — dot entries at any depth, a root
-    ``release.zip``/``tmp``, ``__pycache__``/``node_modules`` anywhere — so
-    VCS metadata, the ``.botlab/`` project identity written between builds,
-    and editor scratch never reach classification. The source collector and
-    the local payload server share this walk. The release source collector
-    additionally excludes marked runtime results from the digest.
+    Skips symlinks and local noise — dot entries at any depth, root build
+    outputs (``release.zip``, ``*.botlab.zip``, ``compiled.json``) and
+    ``tmp``, ``__pycache__``/``node_modules`` anywhere — so VCS metadata, the
+    ``.botlab/`` project identity written between builds, an unpacked archive
+    and editor scratch never reach classification. ``compiled.json`` is the
+    archive format's reserved root entry (the derived plan, not source): a
+    user who unpacks a published ``project.botlab.zip`` and builds again must
+    get the same ``files`` and the same ``project_digest``. The source
+    collector and the local payload server share this walk. The release
+    source collector additionally excludes marked runtime results from the
+    digest.
     """
     for entry in sorted(project_dir.rglob("*")):
         if entry.is_symlink() or not entry.is_file():
@@ -174,8 +179,10 @@ def walk_project_files(project_dir: Path):
         parts = relative.parts
         if any(part.startswith(".") for part in parts):
             continue
-        if parts[0] in ("release.zip", "tmp") or any(
-            part in ("__pycache__", "node_modules") for part in parts
+        if (
+            parts[0] in ("release.zip", "compiled.json", "tmp")
+            or parts[0].endswith(".botlab.zip")
+            or any(part in ("__pycache__", "node_modules") for part in parts)
         ):
             continue
         yield relative.as_posix(), entry
@@ -360,9 +367,9 @@ def _load_project(project_dir: Path) -> LoadedProject:
         )
 
     # A modify() hook needs a live Python runtime: the editor debug loop runs
-    # it in Pyodide and `botlab run --native` runs it locally. The release
-    # package embeds a compiled plan only, so such a project is not packaged
-    # (create_release_package refuses it).
+    # it in Pyodide and `botlab run --native` runs it locally. The project
+    # archive is still written (import-only), but without a compiled plan: the
+    # embed and `--site` have no Python and refuse it by name.
     compiled_plan = None if has_modifier else plan
 
     digest = python_release_project_digest(manifest, source_files)

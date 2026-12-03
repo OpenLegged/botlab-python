@@ -1,8 +1,7 @@
-"""Site assembly tests: closure scan, release verification, runtime trimming, layout."""
+"""Site assembly tests: closure scan, archive verification, runtime trimming, layout."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import zipfile
@@ -12,12 +11,11 @@ from pathlib import Path
 import pytest
 
 from botlab._host import BotLabError
-from botlab._project import load_project, python_release_project_digest
+from botlab._project import load_project
 from botlab._release import (
-    COMPILED_ATTACHMENT_ENTRY,
-    EXPORT_MANIFEST_ENTRY,
-    PROJECT_ARCHIVE_ENTRY,
-    create_release_package,
+    COMPILED_PLAN_ENTRY,
+    WORKSPACE_ARCHIVE_MANIFEST,
+    create_project_archive,
 )
 from botlab._site import (
     SITE_RUNTIME_MANIFEST_FILE,
@@ -26,7 +24,7 @@ from botlab._site import (
     build_site_directory,
     collect_site_asset_roots,
     parse_site_runtime_manifest,
-    read_project_export,
+    read_project_archive,
     site_runtime_facts,
     trim_runtime_closure,
 )
@@ -35,7 +33,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def _config(**overrides):
-    """The release classification input as read_project_export hands it over."""
+    """The release classification input as read_project_archive hands it over."""
     resources = [
         {"id": "robot", "kind": "robot", "source": "assets/robot/scene.xml"},
         {"id": "policy", "kind": "model", "source": "assets/models/policy.onnx"},
@@ -116,26 +114,31 @@ def mini_snapshot(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path
 
 
-def _envelope(archive: bytes, compiled: dict, metadata: dict | None = None) -> bytes:
-    """Hand-build a botlab-export envelope around an arbitrary project archive."""
-    compiled_bytes = json.dumps(compiled, separators=(",", ":")).encode("utf-8")
-
-    def integrity(data: bytes) -> dict:
-        return {"algorithm": "SHA-256", "byteLength": len(data), "digest": hashlib.sha256(data).hexdigest()}
-
-    manifest = {
-        "format": "botlab-export",
-        "version": 1,
-        **({"metadata": metadata} if metadata else {}),
-        "project": {"path": PROJECT_ARCHIVE_ENTRY, "integrity": integrity(archive)},
-        "compiled": {"path": COMPILED_ATTACHMENT_ENTRY, "integrity": integrity(compiled_bytes)},
-    }
+def _rezip(entries: dict[str, bytes]) -> bytes:
+    """Zip ``name → bytes`` in the given order (containers keep their entry order)."""
     buffer = BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as outer:
-        outer.writestr(EXPORT_MANIFEST_ENTRY, json.dumps(manifest, indent=2))
-        outer.writestr(PROJECT_ARCHIVE_ENTRY, archive, compress_type=zipfile.ZIP_STORED)
-        outer.writestr(COMPILED_ATTACHMENT_ENTRY, compiled_bytes)
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
     return buffer.getvalue()
+
+
+def _entries_of(package: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(BytesIO(package)) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def _legacy_envelope(archive: bytes) -> bytes:
+    """The retired botlab-export release envelope around a project archive."""
+    compiled = json.dumps(
+        {
+            "revision": "0" * 64,
+            "manifest": {},
+            "compiledController": {"kind": "policy-controller-plan", "projectDigest": "0" * 64, "plan": {}},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _rezip({"export.json": b"{}", "project.botlab.zip": archive, "compiled.json": compiled})
 
 
 def _v1_archive(files: dict[str, str], assets: list[dict], **extra) -> bytes:
@@ -213,20 +216,39 @@ def test_collect_site_asset_roots_rules():
     assert collect_site_asset_roots(template) == {"d/template", "models/go2"}
 
 
-def test_read_project_export_rejects_a_legacy_release():
-    buffer = BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("release.json", json.dumps({"format": "botlab-release", "version": 3}))
-        archive.writestr("project/main.py", "print('hi')\n")
+def test_read_project_archive_rejects_a_legacy_release():
+    package = _rezip(
+        {
+            "release.json": json.dumps({"format": "botlab-release", "version": 3}).encode("utf-8"),
+            "project/main.py": b"print('hi')\n",
+        }
+    )
     with pytest.raises(BotLabError, match="legacy release.zip"):
-        read_project_export(buffer.getvalue())
+        read_project_archive(package)
+
+
+def test_read_project_archive_rejects_a_legacy_envelope(project_dir: Path):
+    """The botlab-export envelope (export.json + project.botlab.zip + compiled.json)
+    is not accepted as an archive: rebuild, never unwrap silently."""
+    archive = create_project_archive(load_project(project_dir))
+    with pytest.raises(BotLabError, match="legacy botlab-export release envelope") as error:
+        read_project_archive(_legacy_envelope(archive))
+    assert "`botlab build`" in str(error.value)
+
+
+def test_read_project_archive_rejects_a_v1_editor_archive(project_dir: Path):
+    """v1 containers (the editor's save) list their files in the manifest and
+    never carry a compiled plan; the site reads v2 only."""
+    files = {"main.py": "print('hi')\n", "controller.py": "def create_controller(sim):\n    pass\n"}
+    with pytest.raises(BotLabError, match=r"Unsupported project archive: format=botlab-project version=1"):
+        read_project_archive(_v1_archive(files, []))
 
 
 def test_build_site_directory_layout(project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch):
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
-    package = create_release_package(load_project(project_dir), metadata={"name": "Test Duck"})
+    package = create_project_archive(load_project(project_dir))
     out_dir = tmp_path / "site"
     stats = build_site_directory(package, out_dir)
 
@@ -262,122 +284,85 @@ def test_build_site_directory_requires_the_runtime_manifest(
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
     (mini_snapshot / SITE_RUNTIME_MANIFEST_FILE).unlink()
-    package = create_release_package(load_project(project_dir), metadata={"name": "T"})
+    package = create_project_archive(load_project(project_dir))
     with pytest.raises(BotLabError, match="runtime-variants.json"):
         build_site_directory(package, tmp_path / "site")
     assert not (tmp_path / "site").exists()
 
 
-def test_build_site_directory_rejects_shared_site_assets(
-    mini_snapshot: Path, tmp_path: Path, monkeypatch
+def test_build_site_directory_refuses_a_planless_archive(
+    modify_project_dir: Path, mini_snapshot: Path, tmp_path: Path, monkeypatch
 ):
-    """A v1 archive behind a template assetBase needs that tree from the
-    snapshot; without it the site would silently lack the robot."""
+    """A planless archive imports into the editor but cannot be played: the site
+    refuses it before anything is written."""
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: mini_snapshot)
-    files = {"main.py": "print('hi')\n", "controller.py": "def create_controller(sim):\n    pass\n"}
-    manifest = {
-        "botlab": 1,
-        "project": {"name": "Template Duck"},
-        "runtime": {"language": "python"},
-        "resources": [{"id": "robot", "kind": "robot", "source": "assets/robot/scene.xml"}],
-    }
-    archive = _v1_archive(files, [], assetBase="d/template", assetPaths=["assets/robot/scene.xml"])
-    compiled = {
-        "revision": hashlib.sha256(archive).hexdigest(),
-        "manifest": manifest,
-        "compiledController": {
-            "kind": "policy-controller-plan",
-            "projectDigest": python_release_project_digest(manifest, files),
-            "plan": {"version": 1, "nodes": [], "edges": []},
-        },
-    }
-    package = _envelope(archive, compiled)
-    with pytest.raises(BotLabError, match="d/template"):
-        build_site_directory(package, tmp_path / "site")
-    assert not (tmp_path / "site").exists()
+    package = create_project_archive(load_project(modify_project_dir))
+    site = tmp_path / "site"
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        build_site_directory(package, site)
+    assert not site.exists()
 
 
 @pytest.mark.parametrize(
     "tamper",
     [
-        "unexpected-entry",
-        "compiled-bytes",
-        "revision",
-        "sources",
+        "missing-manifest",
         "format",
+        "version",
+        "no-compiled",
+        "compiled-not-json",
         "no-controller",
+        "digest-shape",
+        "sources",
+        "extra-entry",
     ],
 )
-def test_read_project_export_verifies_every_part(project_dir: Path, tamper: str):
-    package = create_release_package(load_project(project_dir), metadata={"name": "T"})
-    with zipfile.ZipFile(BytesIO(package)) as outer:
-        entries = {name: outer.read(name) for name in outer.namelist()}
-    manifest = json.loads(entries[EXPORT_MANIFEST_ENTRY])
-    compiled = json.loads(entries[COMPILED_ATTACHMENT_ENTRY])
+def test_read_project_archive_verifies_every_part(project_dir: Path, tamper: str):
+    package = create_project_archive(load_project(project_dir))
+    entries = _entries_of(package)
+    workspace = json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST])
+    compiled = json.loads(entries[COMPILED_PLAN_ENTRY])
 
-    def reseal() -> bytes:
-        """Re-zip with updated export.json so only the tampered part is wrong."""
-        compiled_bytes = json.dumps(compiled, separators=(",", ":")).encode("utf-8")
-        manifest["compiled"]["integrity"] = {
-            "algorithm": "SHA-256",
-            "byteLength": len(compiled_bytes),
-            "digest": hashlib.sha256(compiled_bytes).hexdigest(),
-        }
-        buffer = BytesIO()
-        with zipfile.ZipFile(buffer, "w") as outer:
-            outer.writestr(EXPORT_MANIFEST_ENTRY, json.dumps(manifest, indent=2), compress_type=zipfile.ZIP_DEFLATED)
-            outer.writestr(PROJECT_ARCHIVE_ENTRY, entries[PROJECT_ARCHIVE_ENTRY], compress_type=zipfile.ZIP_STORED)
-            outer.writestr(COMPILED_ATTACHMENT_ENTRY, compiled_bytes, compress_type=zipfile.ZIP_DEFLATED)
-            if "extra.txt" in entries:
-                outer.writestr("extra.txt", entries["extra.txt"])
-        return buffer.getvalue()
+    def dump(value: dict) -> bytes:
+        return json.dumps(value, separators=(",", ":")).encode("utf-8")
 
-    if tamper == "unexpected-entry":
-        entries["extra.txt"] = b"stowaway"
-        package = reseal()
-        expected = 'unexpected entry "extra.txt"'
-    elif tamper == "compiled-bytes":
-        # Same length, different bytes: the size check passes, the digest does not.
-        tampered = b" " + entries[COMPILED_ATTACHMENT_ENTRY][1:]
-        buffer = BytesIO()
-        with zipfile.ZipFile(buffer, "w") as outer:
-            outer.writestr(EXPORT_MANIFEST_ENTRY, entries[EXPORT_MANIFEST_ENTRY], compress_type=zipfile.ZIP_DEFLATED)
-            outer.writestr(PROJECT_ARCHIVE_ENTRY, entries[PROJECT_ARCHIVE_ENTRY], compress_type=zipfile.ZIP_STORED)
-            outer.writestr(COMPILED_ATTACHMENT_ENTRY, tampered, compress_type=zipfile.ZIP_DEFLATED)
-        package = buffer.getvalue()
-        expected = "failed SHA-256 integrity verification"
-    elif tamper == "revision":
-        compiled["revision"] = "0" * 64
-        package = reseal()
-        expected = "revision does not match the project archive"
-    elif tamper == "sources":
-        with zipfile.ZipFile(BytesIO(entries[PROJECT_ARCHIVE_ENTRY])) as inner:
-            inner_entries = {name: inner.read(name) for name in inner.namelist()}
-        inner_entries["controller.py"] += b"\n# edited after compiling\n"
-        buffer = BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as inner:
-            for name, data in inner_entries.items():
-                inner.writestr(name, data)
-        entries[PROJECT_ARCHIVE_ENTRY] = buffer.getvalue()
-        archive_digest = hashlib.sha256(entries[PROJECT_ARCHIVE_ENTRY]).hexdigest()
-        manifest["project"]["integrity"]["digest"] = archive_digest
-        manifest["project"]["integrity"]["byteLength"] = len(entries[PROJECT_ARCHIVE_ENTRY])
-        compiled["revision"] = archive_digest
-        package = reseal()
-        expected = "captured from different project sources"
+    if tamper == "missing-manifest":
+        del entries[WORKSPACE_ARCHIVE_MANIFEST]
+        expected = "is missing botlab.project.json"
     elif tamper == "format":
-        manifest["format"] = "botlab-release"
-        package = reseal()
-        expected = "Unsupported project export package: format=botlab-release"
-    else:
+        workspace["format"] = "botlab-release"
+        entries[WORKSPACE_ARCHIVE_MANIFEST] = dump(workspace)
+        expected = "Unsupported project archive: format=botlab-release"
+    elif tamper == "version":
+        workspace["version"] = 1
+        entries[WORKSPACE_ARCHIVE_MANIFEST] = dump(workspace)
+        expected = "Unsupported project archive: format=botlab-project version=1"
+    elif tamper == "no-compiled":
+        del entries[COMPILED_PLAN_ENTRY]
+        expected = "carries no compiled plan \\(no compiled.json\\)"
+    elif tamper == "compiled-not-json":
+        entries[COMPILED_PLAN_ENTRY] = b"{"
+        expected = "compiled.json is not valid JSON"
+    elif tamper == "no-controller":
         del compiled["compiledController"]
-        package = reseal()
+        entries[COMPILED_PLAN_ENTRY] = dump(compiled)
         expected = "carries no compiled controller plan"
+    elif tamper == "digest-shape":
+        compiled["compiledController"]["projectDigest"] = "not-a-digest"
+        entries[COMPILED_PLAN_ENTRY] = dump(compiled)
+        expected = "projectDigest is invalid"
+    elif tamper == "sources":
+        # Sources edited after compiling: the plan no longer describes this project.
+        entries["controller.py"] += b"\n# edited after compiling\n"
+        expected = "captured from different project sources"
+    else:
+        entries["notes.txt"] = b"added after compiling\n"
+        expected = "captured from different project sources"
 
     with pytest.raises(BotLabError, match=expected):
-        read_project_export(package)
+        read_project_archive(_rezip(entries))
 
 
 def test_site_runtime_conformance_cases():

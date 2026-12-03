@@ -1,12 +1,13 @@
-"""The ``botlab run`` debug loop: a release built straight from source.
+"""The ``botlab run`` debug loop: a project archive built straight from source.
 
 The browser runtime always fetches ``./release.zip``, so "run from source"
-means the debug server answers that request with a package it builds in
-memory: zip entries STORED (no deflate pass), no file ever written to the
-project, and a rebuild in a fresh subprocess whenever any project file
-changed since the last fetch — reload the browser page after an edit and the
-new code runs, without restarting the CLI. Publishable packages stay the
-domain of ``botlab build`` (DEFLATED, written to disk).
+means the debug server answers that request with the project archive
+(``project.botlab.zip`` with its ``compiled.json``) built in memory: zip
+entries STORED (no deflate pass), no file ever written to the project, and a
+rebuild in a fresh subprocess whenever any project file changed since the
+last fetch — reload the browser page after an edit and the new code runs,
+without restarting the CLI. Publishable archives stay the domain of
+``botlab build`` (DEFLATED, written to disk).
 """
 
 from __future__ import annotations
@@ -20,24 +21,20 @@ from pathlib import Path
 
 from ._errors import BotLabError
 from ._project import LoadedProject, load_project
-from ._release import create_release_package
+from ._release import create_project_archive
 
 # Directories that never describe project source state (caches, VCS, UI
 # snapshot data of other tools).
 _IGNORED_DIRECTORIES = {"__pycache__", "node_modules", "tmp"}
 # Build outputs: writing one must not trigger a debug rebuild.
-_IGNORED_FILES = {"release.zip", ".botlab.zip"}
+_IGNORED_FILES = {"release.zip", "project.botlab.zip", ".botlab.zip"}
 
 Signature = tuple[tuple[str, int, int], ...]
 
 
 def build_debug_release(project: LoadedProject) -> bytes:
     """Package a loaded project for the debug server (STORED, in memory)."""
-    return create_release_package(
-        project,
-        metadata={"name": project.manifest["project"]["name"]},
-        compression="stored",
-    )
+    return create_project_archive(project, compression="stored")
 
 
 def _project_signature(project_dir: Path) -> Signature:

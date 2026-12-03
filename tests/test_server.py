@@ -40,7 +40,7 @@ def _running_server(project_dir: Path, tmp_path: Path):
     handler.directory = str(ui_dir)
     server = _QuietServer(("127.0.0.1", 0), handler)
     server.botlab_ui_dir = ui_dir
-    server.botlab_release_zip = None
+    server.botlab_project_archive = None
     server.botlab_release_provider = None
     server.botlab_project_dir = project_dir
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -68,7 +68,9 @@ def test_local_project_payload_splits_sources_and_assets(project_dir: Path):
 
 def test_local_project_payload_ignores_build_outputs_and_caches(project_dir: Path):
     (project_dir / "release.zip").write_bytes(b"stale")
+    (project_dir / "project.botlab.zip").write_bytes(b"stale")
     (project_dir / ".botlab.zip").write_bytes(b"stale")
+    (project_dir / "compiled.json").write_text("{}", encoding="utf-8")
     (project_dir / ".git").mkdir()
     (project_dir / ".git" / "HEAD").write_text("ref", encoding="utf-8")
     (project_dir / "__pycache__").mkdir()
@@ -146,7 +148,7 @@ def test_startup_banner_omits_network_without_lan(capsys, monkeypatch):
 
 
 def test_serve_project_rejects_two_release_sources(project_dir: Path, tmp_path: Path):
-    """A finished release.zip and a rebuild-on-demand provider cannot both answer /release.zip."""
+    """A finished archive and a rebuild-on-demand provider cannot both answer /release.zip."""
     with pytest.raises(ValueError):
         serve_project(
             project_dir, tmp_path / "a.zip", "127.0.0.1", 0,
@@ -155,7 +157,7 @@ def test_serve_project_rejects_two_release_sources(project_dir: Path, tmp_path: 
 
 
 def test_release_endpoint_answers_404_without_a_release(project_dir: Path, tmp_path: Path):
-    """A modify= project has no package; the editor surface still works."""
+    """A modify= project has no archive for /embed.html; the editor surface still works."""
     with _running_server(project_dir, tmp_path) as base:
         with pytest.raises(HTTPError) as error:
             urlopen(f"{base}/release.zip")

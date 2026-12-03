@@ -20,13 +20,12 @@ from botlab._project import (
     validate_compiled_plan,
 )
 from botlab._release import (
-    COMPILED_ATTACHMENT_ENTRY,
-    EXPORT_MANIFEST_ENTRY,
-    PROJECT_ARCHIVE_ENTRY,
+    COMPILED_PLAN_ENTRY,
     WORKSPACE_ARCHIVE_MANIFEST,
-    create_release_package,
+    create_project_archive,
 )
-from tests.conftest import read_release_package
+from botlab._site import read_project_archive
+from tests.conftest import unpack_project_archive
 
 # Packaging validates model bytes when the optional `onnx` dependency is
 # installed, so fixtures must be a real (minimal) model, not placeholder bytes.
@@ -162,50 +161,41 @@ def test_digest_matches_js_stringify():
     assert digest == hashlib.sha256(expected_js.encode("utf-8")).hexdigest()
 
 
-def test_create_release_package_roundtrip(project_dir: Path):
+def test_create_project_archive_roundtrip(project_dir: Path):
     project = load_project(project_dir)
-    package = create_release_package(project, metadata={"name": "Test Duck", "author": "  ", "note": 7})
-    with zipfile.ZipFile(io.BytesIO(package)) as outer:
-        assert outer.namelist() == [EXPORT_MANIFEST_ENTRY, PROJECT_ARCHIVE_ENTRY, COMPILED_ATTACHMENT_ENTRY]
-        compiled_bytes = outer.read(COMPILED_ATTACHMENT_ENTRY)
-    release = read_release_package(package)
+    package = create_project_archive(project)
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        # compiled.json sits right after the container manifest, before the sorted sources.
+        assert archive.namelist()[:2] == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY]
+        assert archive.testzip() is None
+    release = unpack_project_archive(package)
 
-    # export.json: the two other entries by size and digest; blank or non-string
-    # metadata is dropped rather than shipped as an empty label.
-    export = release["export"]
-    assert export["format"] == "botlab-export"
-    assert export["version"] == 1
-    assert export["metadata"] == {"name": "Test Duck"}
-    archive = release["archive"]
-
-    def integrity(data: bytes) -> dict:
-        return {
-            "algorithm": "SHA-256",
-            "byteLength": len(data),
-            "digest": hashlib.sha256(data).hexdigest(),
-        }
-
-    assert export["project"] == {"path": PROJECT_ARCHIVE_ENTRY, "integrity": integrity(archive)}
-    assert export["compiled"] == {"path": COMPILED_ATTACHMENT_ENTRY, "integrity": integrity(compiled_bytes)}
-
-    # compiled.json: the plan, the manifest it was compiled from and the
-    # revision (= digest of the archive) the player pins it to.
+    # compiled.json: the plan and the manifest it was compiled from, pinned to those
+    # sources by projectDigest. No revision: an archive cannot carry its own digest.
     compiled = release["compiled"]
-    assert compiled["revision"] == export["project"]["integrity"]["digest"]
+    assert set(compiled) == {"manifest", "compiledController"}
     assert compiled["manifest"] == project.manifest
     controller = compiled["compiledController"]
+    assert set(controller) == {"kind", "version", "runtime", "projectDigest", "plan"}
     assert controller["kind"] == "policy-controller-plan"
+    assert controller["version"] == 1
     assert controller["runtime"]["abi"] == 1
     assert controller["projectDigest"] == project.project_digest
+    assert controller["plan"] == project.compiled_plan
 
-    # project.botlab.zip (botlab-project v2): text entries are exactly the
-    # project's text files; assets/ holds the declared resources at their
-    # project-relative paths, listed with source === path.
+    # botlab-project v2: text entries are exactly the project's text files; assets/
+    # holds the declared resources at their project-relative paths, source === path.
     workspace = release["workspace"]
     assert (workspace["format"], workspace["version"]) == ("botlab-project", 2)
     assert (workspace["runtime"], workspace["entry"]) == ("botlab-python", "main.py")
     entries = release["entries"]
-    assert set(entries) == {WORKSPACE_ARCHIVE_MANIFEST, *project.files, "assets/robot/scene.xml", "assets/models/policy.onnx"}
+    assert set(entries) == {
+        WORKSPACE_ARCHIVE_MANIFEST,
+        COMPILED_PLAN_ENTRY,
+        *project.files,
+        "assets/robot/scene.xml",
+        "assets/models/policy.onnx",
+    }
     for path, text in project.files.items():
         assert entries[path].decode("utf-8") == text
     assert entries["assets/models/policy.onnx"] == IDENTITY_ONNX
@@ -219,6 +209,8 @@ def test_create_release_package_roundtrip(project_dir: Path):
         "mimeType": "application/octet-stream",
         "role": "model",
     }
+    # The same bytes pass the standalone site's reader.
+    assert read_project_archive(package)["config"]["project"]["compiledController"] == controller
 
 
 def test_validate_compiled_plan_rejects_unknown_nodes():
@@ -251,35 +243,38 @@ def test_validate_compiled_plan_requires_single_action_hook():
         validate_compiled_plan(plan, manifest)
 
 
-def test_modify_hook_project_has_no_release_package(tmp_path: Path):
-    """modify=... needs a live Python runtime (the editor runs it in Pyodide,
-    `botlab run --native` locally); the release embeds a plan only."""
-    (tmp_path / "controller.py").write_text(
-        CONTROLLER.replace(
-            "action = actor(observation).action()",
-            "def soften(action, frame):\n"
-            "        return [value * 0.5 for value in action]\n"
-            "    action = actor(observation).action(modify=soften)",
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "main.py").write_text(MAIN, encoding="utf-8")
-    (tmp_path / "robot.preset.yaml").write_text(PRESET, encoding="utf-8")
-    robot_dir = tmp_path / "assets" / "robot"
-    robot_dir.mkdir(parents=True)
-    (robot_dir / "scene.xml").write_text("<mujoco/>", encoding="utf-8")
-    model_dir = tmp_path / "assets" / "models"
-    model_dir.mkdir(parents=True)
-    (model_dir / "policy.onnx").write_bytes(IDENTITY_ONNX)
-
-    project = load_project(tmp_path)
+def test_modify_hook_project_archives_without_a_compiled_plan(modify_project_dir: Path):
+    """modify=... keeps the project in Python (the editor runs it in Pyodide,
+    `botlab run --native` locally). Publishing must not depend on compiling:
+    the archive is written for workspace import without compiled.json, and the
+    standalone site reader refuses it by name."""
+    project = load_project(modify_project_dir)
     assert project.plan_has_modifier is True
     assert project.compiled_plan is None
     assert project.manifest["project"]["name"] == "Test Duck"
     assert "controller.py" in project.files
 
-    with pytest.raises(BotLabError, match=r"Signal\.action\(modify=\.\.\.\)"):
-        create_release_package(project)
+    package = create_project_archive(project)
+    assert package == create_project_archive(project)
+    release = unpack_project_archive(package)
+    assert release["compiled"] is None
+    assert COMPILED_PLAN_ENTRY not in release["entries"]
+    assert "modify=soften" in release["entries"]["controller.py"].decode("utf-8")
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
+
+
+def test_root_compiled_json_is_not_a_source_file(project_dir: Path):
+    """``compiled.json`` is the archive format's reserved root entry: unpacking a
+    published archive and building again must yield the same files and digest."""
+    before = load_project(project_dir)
+    (project_dir / "compiled.json").write_text('{"manifest": {}, "compiledController": {}}', encoding="utf-8")
+    (project_dir / "project.botlab.zip").write_bytes(b"stale archive")
+    after = load_project(project_dir)
+    assert "compiled.json" not in after.files
+    assert after.files == before.files
+    assert after.project_digest == before.project_digest
+    assert create_project_archive(after) == create_project_archive(before)
 
 
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
@@ -292,7 +287,7 @@ def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
     assert loaded.compiled_plan['robot'] == 'G1'
     assert 'G1' not in loaded.asset_paths
     assert 'assets/robot/scene.xml' in loaded.asset_paths
-    create_release_package(loaded)
+    create_project_archive(loaded)
 
 
 def test_sensor_requires_robot_reference(project_dir):
@@ -415,7 +410,7 @@ def test_nested_config_project_reads_yaml_declarations(nested_config_project: Pa
     assert "assets/robot/scene.xml" in project.asset_paths
 
     # config/*.yaml travel as text entries under their own project path
-    release = read_release_package(create_release_package(project))
+    release = unpack_project_archive(create_project_archive(project))
     assert release["entries"]["config/runtime.yaml"] == RUNTIME_YAML.encode("utf-8")
     assert release["entries"]["config/parameters.yaml"] == PARAMETERS_YAML.encode("utf-8")
 
@@ -571,7 +566,7 @@ def test_runtime_results_do_not_change_release_sources_or_digest(project_dir):
         assert loaded.files == original.files
         assert loaded.project_digest == original.project_digest
         assert loaded.compiled_plan == original.compiled_plan
-        release = read_release_package(create_release_package(loaded))
+        release = unpack_project_archive(create_project_archive(loaded))
         assert not any(name.startswith("results/") for name in release["entries"])
         assert release["compiled"]["compiledController"]["projectDigest"] == original.project_digest
 
@@ -594,7 +589,7 @@ def test_ordinary_or_invalid_result_json_remains_release_input(project_dir, path
     target.write_text(content)
     loaded = load_project(project_dir)
     assert loaded.files[path] == content
-    release = read_release_package(create_release_package(loaded))
+    release = unpack_project_archive(create_project_archive(loaded))
     assert release["entries"][path] == content.encode("utf-8")
     target.write_text(content + "\n")
     assert load_project(project_dir).project_digest != loaded.project_digest

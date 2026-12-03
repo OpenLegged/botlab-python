@@ -17,9 +17,9 @@ import pytest
 
 from botlab._host import BotLabError
 from botlab._project import load_project
-from botlab._release import _is_npz_motion_source, create_release_package
+from botlab._release import _is_npz_motion_source, create_project_archive
 from botlab._runtime._motion import MOTION_REQUIRED_FILES, load_motion_npz
-from tests.conftest import read_release_package, write_motion_npz
+from tests.conftest import unpack_project_archive, write_motion_npz
 
 IDENTITY_ONNX = (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
 
@@ -65,7 +65,7 @@ def test_npz_motion_packages_as_one_asset(tmp_path: Path):
     write_motion_npz(motion_dir / "demos.npz")
     project = load_project(_motion_project(tmp_path, "assets/motions/demos.npz"))
 
-    release = read_release_package(create_release_package(project))
+    release = unpack_project_archive(create_project_archive(project))
     motion_entries = [a for a in release["workspace"]["assets"] if a["role"] == "motion"]
     assert len(motion_entries) == 1
     entry = motion_entries[0]
@@ -88,7 +88,7 @@ def test_bin_folder_motion_still_packages_seven_files(tmp_path: Path):
     (folder / ".DS_Store").write_bytes(b"finder noise")
     project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
 
-    release = read_release_package(create_release_package(project))
+    release = unpack_project_archive(create_project_archive(project))
     motion_paths = {a["path"] for a in release["workspace"]["assets"] if a["role"] == "motion"}
     assert motion_paths == {f"assets/motions/demos/{name}" for name in MOTION_REQUIRED_FILES}
     # Files that are not part of the layout are neither listed nor archived.
@@ -100,7 +100,7 @@ def test_missing_folder_files_error_mentions_npz(tmp_path: Path):
     project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
 
     with pytest.raises(BotLabError, match=r"single \.npz archive"):
-        create_release_package(project)
+        create_project_archive(project)
 
 
 @pytest.mark.parametrize(
@@ -137,7 +137,7 @@ def test_motion_preview_survives_compile_and_release(tmp_path: Path, keyword: st
         "control = motion.sample(clock(), channel='joint_position', indices=[0, 1, 2]" + keyword + ').action()',
     )
     (project_dir / 'controller.py').write_text(source)
-    release = read_release_package(create_release_package(load_project(project_dir)))
+    release = unpack_project_archive(create_project_archive(load_project(project_dir)))
     plan = release['compiled']['compiledController']['plan']
     samples = [node for node in plan['nodes'] if node['type'] == 'proc-motion-sample']
     assert len(samples) == 1

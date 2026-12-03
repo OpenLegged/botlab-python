@@ -11,8 +11,8 @@ from botlab._cli import main
 from botlab._debug import build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
-from botlab._release import create_release_package
-from tests.conftest import read_release_package
+from botlab._release import create_project_archive
+from tests.conftest import unpack_project_archive
 
 DEFAULT_PANELS = {
     "watch": None,
@@ -75,15 +75,15 @@ def panels_project(project_dir):
 
 
 def _published_manifest(package) -> dict:
-    """The manifest a package carries (compiled.json), read the way the player does."""
-    return read_release_package(package)["compiled"]["manifest"]
+    """The manifest an archive carries (compiled.json), read the way the player does."""
+    return unpack_project_archive(package)["compiled"]["manifest"]
 
 
-def test_declared_panels_are_in_manifest_debug_and_release(panels_project):
+def test_declared_panels_are_in_manifest_debug_and_build(panels_project):
     project = load_project(panels_project)
     assert project.manifest["panels"] == EXPECTED_PANELS
-    for package in (build_debug_release(project), create_release_package(project)):
-        release = read_release_package(package)
+    for package in (build_debug_release(project), create_project_archive(project)):
+        release = unpack_project_archive(package)
         assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
         assert release["compiled"]["compiledController"]["projectDigest"] == (
             python_release_project_digest(project.manifest, project.files)
@@ -120,7 +120,7 @@ def test_cli_commands_accept_declared_panels(panels_project, command):
         args.append("--no-server")
     assert main(args) == 0
     if command == "build":
-        manifest = _published_manifest((panels_project / "release.zip").read_bytes())
+        manifest = _published_manifest((panels_project / "project.botlab.zip").read_bytes())
         assert manifest["panels"] == EXPECTED_PANELS
 
 
@@ -147,4 +147,4 @@ def test_release_rejects_invalid_panels_even_with_valid_digest(panels_project):
     project.manifest["panels"]["metrics"]["phase"]["digits"] = 10
     project = replace(project, project_digest=python_release_project_digest(project.manifest, project.files))
     with pytest.raises(BotLabError, match="digits"):
-        create_release_package(project)
+        create_project_archive(project)
