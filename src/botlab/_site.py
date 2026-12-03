@@ -38,7 +38,6 @@ from ._project import python_release_project_digest
 from ._release import (
     COMPILED_PLAN_ENTRY,
     MAX_PROJECT_ARCHIVE_ENTRIES,
-    PROJECT_ARCHIVE_ENTRY,
     WORKSPACE_ARCHIVE_FORMAT,
     WORKSPACE_ARCHIVE_MANIFEST,
     WORKSPACE_ARCHIVE_VERSION,
@@ -262,19 +261,6 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
         raise BotLabError(f"Project archive must be between 1 and {MAX_RELEASE_ZIP_BYTES} bytes.")
     with _ZipReader(package, label, max_entries=MAX_PROJECT_ARCHIVE_ENTRIES) as reader:
         if WORKSPACE_ARCHIVE_MANIFEST not in reader.entries:
-            # 没有容器清单的 zip 只可能是旧发布格式，按名字点名：带 release.json 的是已退役的
-            # release.zip（v2/v3），带 export.json 的是 botlab-export 信封。都不静默降级。
-            if "release.json" in reader.entries:
-                raise BotLabError(
-                    "Unsupported project archive: a legacy release.zip (with release.json) is no "
-                    "longer supported. Build the package again with `botlab build`."
-                )
-            if "export.json" in reader.entries or PROJECT_ARCHIVE_ENTRY in reader.entries:
-                raise BotLabError(
-                    "Unsupported project archive: a legacy botlab-export release envelope "
-                    "(export.json + project.botlab.zip) is no longer supported. Build the package "
-                    "again with `botlab build`."
-                )
             raise BotLabError(f"{label} is missing {WORKSPACE_ARCHIVE_MANIFEST}.")
         value = _parse_json(
             reader.read(WORKSPACE_ARCHIVE_MANIFEST, MAX_RELEASE_UNCOMPRESSED_BYTES),

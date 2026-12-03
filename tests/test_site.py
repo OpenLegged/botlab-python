@@ -128,19 +128,6 @@ def _entries_of(package: bytes) -> dict[str, bytes]:
         return {name: archive.read(name) for name in archive.namelist()}
 
 
-def _legacy_envelope(archive: bytes) -> bytes:
-    """The retired botlab-export release envelope around a project archive."""
-    compiled = json.dumps(
-        {
-            "revision": "0" * 64,
-            "manifest": {},
-            "compiledController": {"kind": "policy-controller-plan", "projectDigest": "0" * 64, "plan": {}},
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return _rezip({"export.json": b"{}", "project.botlab.zip": archive, "compiled.json": compiled})
-
-
 def _v1_archive(files: dict[str, str], assets: list[dict], **extra) -> bytes:
     """A workspace archive as the editor's save writes it (botlab-project v1)."""
     manifest = {
@@ -214,26 +201,6 @@ def test_collect_site_asset_roots_rules():
         {"id": "shared", "kind": "mesh", "source": "models/go2/body.obj"}
     )
     assert collect_site_asset_roots(template) == {"d/template", "models/go2"}
-
-
-def test_read_project_archive_rejects_a_legacy_release():
-    package = _rezip(
-        {
-            "release.json": json.dumps({"format": "botlab-release", "version": 3}).encode("utf-8"),
-            "project/main.py": b"print('hi')\n",
-        }
-    )
-    with pytest.raises(BotLabError, match="legacy release.zip"):
-        read_project_archive(package)
-
-
-def test_read_project_archive_rejects_a_legacy_envelope(project_dir: Path):
-    """The botlab-export envelope (export.json + project.botlab.zip + compiled.json)
-    is not accepted as an archive: rebuild, never unwrap silently."""
-    archive = create_project_archive(load_project(project_dir))
-    with pytest.raises(BotLabError, match="legacy botlab-export release envelope") as error:
-        read_project_archive(_legacy_envelope(archive))
-    assert "`botlab build`" in str(error.value)
 
 
 def test_read_project_archive_rejects_a_v1_editor_archive(project_dir: Path):
