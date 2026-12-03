@@ -197,6 +197,181 @@ def test_invalid_observation_declarations(session, observation, message):
         session.declare_observation(observation)
 
 
+# The control face (``declare_control``) travels in the manifest like the observation
+# profile: a site built by ``botlab build --site`` pairs with a ``botlab control``
+# middleware only when the declaration sits next to the compiled plan. Same cases as
+# BotLab's controlDescriptor.test.ts: the manifest form is the one the browser bridge
+# writes, so both ends write the same release (and the same projectDigest).
+CLOSED_FEEDBACK = {
+    "policyObservation": False, "position": False, "orientation": False,
+    "baseVelocity": False, "jointPositions": False,
+}
+
+
+def _raw_control(**overrides):
+    """The snake_case shape control_profile() hands to declare_control()."""
+    control = {
+        "schema": "botlab.control.profile.v3",
+        "robot": "assets/robot/scene.xml",
+        "state_node": "policy-state-machine",
+        "motion_parameters": {"vx": "forward_velocity", "yaw_rate": "yaw_rate"},
+        "motion_states": None,
+        "states": {"0": "WALK", "2": "SIT", "4": "SIT_ENTER"},
+        "experience": "# Experience\nWalk needs vx >= 0.15.",
+        "actions": [
+            {"name": "sit", "event_value": 1, "allowed_states": [0], "target_states": [2], "idempotent": False},
+            {"name": "kick_left", "event_value": 2, "allowed_states": [0], "target_states": [0],
+             "capability": "motion.kick_left", "idempotent": True},
+        ],
+    }
+    return {**control, **overrides}
+
+
+def _declare_control_project(session):
+    session.declare_resource(
+        "robot", "Robot", "assets/robot/scene.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    session.declare_project("P", None, None, {
+        "forward_velocity": {"default": 0.0, "range": [-0.5, 0.5]},
+        "yaw_rate": {"default": 0.0, "range": [-1.0, 1.0]},
+    })
+
+
+def test_parse_control_declaration_fills_the_declared_defaults():
+    assert _host._parse_control_declaration(_raw_control()) == {
+        "schema": "botlab.control.profile.v3",
+        "robot": "assets/robot/scene.xml",
+        "stateNode": "policy-state-machine",
+        "motionParameters": {"vx": "forward_velocity", "yawRate": "yaw_rate"},
+        "eventValues": [1, 2],
+        "motionAllowedStates": None,
+        "states": {"0": "WALK", "2": "SIT", "4": "SIT_ENTER"},
+        "actions": [
+            {"name": "sit", "eventValue": 1, "allowedStates": [0], "targetStates": [2],
+             "capability": "action.sit", "idempotent": False, "task": False},
+            {"name": "kick_left", "eventValue": 2, "allowedStates": [0], "targetStates": [0],
+             "capability": "motion.kick_left", "idempotent": True, "task": False},
+        ],
+        "experience": "# Experience\nWalk needs vx >= 0.15.",
+        "budgets": None,
+        "feedback": CLOSED_FEEDBACK,
+    }
+
+
+def test_parse_control_declaration_normalizes_feedback():
+    assert _host._parse_control_declaration(_raw_control())["feedback"] == CLOSED_FEEDBACK
+    opened = _host._parse_control_declaration(_raw_control(feedback={
+        "policy_observation": True, "position": True, "orientation": False, "base_velocity": False,
+    }))
+    assert opened["feedback"] == {**CLOSED_FEEDBACK, "policyObservation": True, "position": True}
+    with pytest.raises(BotLabError, match="feedback"):
+        _host._parse_control_declaration(_raw_control(feedback={"policy_observation": "yes"}))
+    with pytest.raises(BotLabError, match='unknown field "secret_channel"'):
+        _host._parse_control_declaration(_raw_control(feedback={"secret_channel": True}))
+
+
+def test_parse_control_declaration_derives_event_values_in_order():
+    control = _host._parse_control_declaration(_raw_control(
+        states=None,
+        experience=None,
+        actions=[
+            {"name": "sit", "event_value": 1, "allowed_states": [0], "target_states": [2]},
+            {"name": "stand", "event_value": 1, "allowed_states": [2], "target_states": [0]},
+        ],
+    ))
+    assert control["eventValues"] == [1]
+    assert [action["capability"] for action in control["actions"]] == ["action.sit", "action.stand"]
+
+
+def test_parse_control_declaration_accepts_a_motionless_face():
+    motionless = _host._parse_control_declaration(_raw_control(
+        motion_parameters=None,
+        motion_states=None,
+        budgets={"move_ms": 5_000, "task_ms": 120_000},
+        feedback={"joint_positions": True},
+        actions=[{"name": "fetch", "event_value": 1, "allowed_states": [0], "target_states": [0], "task": True}],
+    ))
+    assert motionless["motionParameters"] is None
+    assert motionless["budgets"] == {"moveMs": 5_000, "eventMs": None, "taskMs": 120_000}
+    assert motionless["feedback"] == {**CLOSED_FEEDBACK, "jointPositions": True}
+    assert motionless["actions"][0]["task"] is True
+
+
+def _action(**overrides):
+    return {"name": "sit", "event_value": 1, "allowed_states": [0], "target_states": [0], **overrides}
+
+
+@pytest.mark.parametrize(("control", "message"), [
+    ({**_raw_control(), "schema": "botlab.control.profile.v2"}, "schema must be"),
+    ({**_raw_control(), "stateNode": "policy-state-machine"}, "unknown field"),
+    ({**_raw_control(), "event_parameter": "policy_command"}, 'unknown field "event_parameter"'),
+    (_raw_control(actions=[_action(alias=True)]), "unknown field"),
+    (_raw_control(actions=[]), "at least one action"),
+    (_raw_control(actions=None), "must be an array"),
+    (_raw_control(budgets={"move_ms": 0}), "move_ms"),
+    (_raw_control(budgets={"task_ms": _host.CONTROL_BUDGET_CAPS_MS["task_ms"] + 1}), "task_ms"),
+    (_raw_control(budgets={"sprint_ms": 500}), "unknown field"),
+    (_raw_control(motion_parameters=None, motion_states=[0]), "motion_states requires motion_parameters"),
+    (_raw_control(actions=[_action(name="Sit")]), "must match"),
+    (_raw_control(actions=[_action(), _action(event_value=2)]), "duplicate"),
+    (_raw_control(actions=[_action(event_value=0)]), "non-zero integer"),
+    (_raw_control(actions=[_action(capability="motion.twist")]), "invalid capability id"),
+    (_raw_control(actions=[_action(capability="plain")]), "invalid capability id"),
+    (_raw_control(actions=[_action(allowed_states=[])]), "non-empty integer array"),
+    (_raw_control(actions=[_action(allowed_states=[0, 0])]), "must not repeat"),
+    (_raw_control(motion_states=[-1]), "non-negative"),
+    (_raw_control(states={"00": "WALK"}), "canonical decimal"),
+    (_raw_control(experience="x" * (_host.MAX_EXPERIENCE_BYTES + 1)), "exceeds"),
+    (None, "must be a mapping"),
+])
+def test_invalid_control_declarations(control, message):
+    with pytest.raises(BotLabError, match=message):
+        _host._parse_control_declaration(control)
+
+
+def test_manifest_carries_control_declaration(session):
+    _declare_control_project(session)
+    session.declare_control(_raw_control())
+    assert session.project_manifest("Fallback")["control"] == _host._parse_control_declaration(_raw_control())
+    assert "control" not in _host.project_state().manifest()
+    _host.end_project_declaration()
+
+
+def test_manifest_without_control_declaration_has_no_key(session):
+    _declare_control_project(session)
+    assert "control" not in session.project_manifest("Fallback")
+    _host.end_project_declaration()
+
+
+def test_declare_control_requires_project_first(session):
+    with pytest.raises(BotLabError, match=r"requires project\(\) first"):
+        session.declare_control(_raw_control())
+
+
+def test_declare_control_only_once(session):
+    _declare_control_project(session)
+    session.declare_control(_raw_control())
+    with pytest.raises(BotLabError, match="can only be called once"):
+        session.declare_control(_raw_control())
+
+
+def test_declare_control_after_finish_rejected(session):
+    _declare_control_project(session)
+    session.finish_declaration()
+    with pytest.raises(BotLabError, match="being applied"):
+        session.declare_control(_raw_control())
+    _host.end_project_declaration()
+
+
+def test_declare_control_axis_must_be_a_project_parameter(session):
+    _declare_control_project(session)
+    with pytest.raises(BotLabError, match='control axis "lateral_velocity" is not a declared project parameter'):
+        session.declare_control(_raw_control(
+            motion_parameters={"vx": "forward_velocity", "yaw_rate": "lateral_velocity"},
+        ))
+
+
 def test_json_value_normalizes_integer_floats_and_rejects_nan():
     with pytest.raises(BotLabError, match="finite"):
         _host.json_value(float("nan"), "x")

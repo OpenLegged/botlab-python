@@ -18,6 +18,7 @@ manifest produced here is the same shape the browser produces.
 from __future__ import annotations
 
 import math
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,205 @@ def _parse_observation_declaration(observation: Any) -> dict:
     return {"schema": OBSERVATION_DECLARATION_SCHEMA, "worldBodies": world_bodies}
 
 
+# The control face (``declare_control``): what a site's page uploads to a paired
+# ``botlab control`` middleware. Mirrors parseControlDeclaration (controlDescriptor.ts):
+# the declaration sits in the manifest next to the compiled plan, so the release the
+# CLI writes carries it exactly like the editor's does (projectDigest covers it too).
+CONTROL_DECLARATION_SCHEMA = "botlab.control.profile.v3"
+CONTROL_BUDGET_CAPS_MS = {"move_ms": 60_000, "event_ms": 300_000, "task_ms": 600_000}
+MAX_EXPERIENCE_BYTES = 32768
+_CONTROL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_CONTROL_CAPABILITY = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+_CONTROL_RESERVED_CAPABILITIES = ("motion.twist", "control.stop")
+_CONTROL_DECLARATION_KEYS = (
+    "schema", "robot", "state_node", "motion_parameters", "motion_states", "states",
+    "experience", "feedback", "actions", "budgets",
+)
+_CONTROL_ACTION_KEYS = (
+    "name", "event_value", "allowed_states", "target_states", "capability", "idempotent", "task",
+)
+# Wire keys are snake_case, the manifest form camelCase.
+_CONTROL_FEEDBACK_CHANNELS = (
+    ("policy_observation", "policyObservation"),
+    ("position", "position"),
+    ("orientation", "orientation"),
+    ("base_velocity", "baseVelocity"),
+    ("joint_positions", "jointPositions"),
+)
+
+
+def _mapping(value: Any, label: str) -> dict:
+    if not isinstance(value, dict):
+        raise BotLabError(f"[botlab] project control {label} must be a mapping")
+    return value
+
+
+def _reject_unknown_fields(raw: dict, allowed: tuple, label: str) -> None:
+    for key in raw:
+        if key not in allowed:
+            raise BotLabError(f'[botlab] project control {label} has unknown field "{key}"')
+
+
+def _safe_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and abs(value) <= 2**53 - 1
+
+
+def _state_list(value: Any, label: str) -> list[int]:
+    if not isinstance(value, list) or not value:
+        raise BotLabError(f"[botlab] project control {label} must be a non-empty integer array")
+    states: list[int] = []
+    for item in value:
+        if not _safe_integer(item) or item < 0:
+            raise BotLabError(f"[botlab] project control {label} must contain non-negative integers")
+        states.append(item)
+    if len(set(states)) != len(states):
+        raise BotLabError(f"[botlab] project control {label} must not repeat states")
+    return states
+
+
+def _control_feedback(value: Any) -> dict:
+    """A missing block closes every channel; the full mapping keeps re-declaration equality stable."""
+    raw = {} if value is None else _mapping(value, "feedback")
+    _reject_unknown_fields(raw, tuple(wire for wire, _ in _CONTROL_FEEDBACK_CHANNELS), "feedback")
+    feedback = {}
+    for wire, manifest_key in _CONTROL_FEEDBACK_CHANNELS:
+        enabled = raw.get(wire, False)
+        if not isinstance(enabled, bool):
+            raise BotLabError(f"[botlab] project control feedback {wire} must be a boolean")
+        feedback[manifest_key] = enabled
+    return feedback
+
+
+def _control_budgets(value: Any) -> dict:
+    """Only declared slots survive (null = platform default); the caps are a protocol invariant."""
+    raw = _mapping(value, "budgets")
+    _reject_unknown_fields(raw, tuple(CONTROL_BUDGET_CAPS_MS), "budgets")
+    budgets = {"moveMs": None, "eventMs": None, "taskMs": None}
+    for wire, manifest_key in (("move_ms", "moveMs"), ("event_ms", "eventMs"), ("task_ms", "taskMs")):
+        declared = raw.get(wire)
+        if declared is None:
+            continue
+        cap = CONTROL_BUDGET_CAPS_MS[wire]
+        if not _safe_integer(declared) or declared <= 0 or declared > cap:
+            raise BotLabError(f"[botlab] project control budgets {wire} must be an integer in (0, {cap}]")
+        budgets[manifest_key] = declared
+    return budgets
+
+
+def _parse_control_declaration(control: Any) -> dict:
+    """The wire declaration from ``control_profile(...)`` in its manifest form.
+
+    Defaults are filled in, aliases are not accepted and a malformed declaration
+    fails the load instead of being silently reduced — the same rules the browser
+    bridge applies, so both hosts write the same manifest for one project.
+    """
+    raw = _mapping(control, "declaration")
+    schema = raw.get("schema")
+    if schema != CONTROL_DECLARATION_SCHEMA:
+        raise BotLabError(f'[botlab] project control schema must be "{CONTROL_DECLARATION_SCHEMA}"')
+    _reject_unknown_fields(raw, _CONTROL_DECLARATION_KEYS, "declaration")
+    robot = _text(raw.get("robot"), "project control robot")
+    state_node = _text(raw.get("state_node"), "project control state_node")
+    motion_parameters = None
+    if raw.get("motion_parameters") is not None:
+        motion_raw = _mapping(raw["motion_parameters"], "motion_parameters")
+        _reject_unknown_fields(motion_raw, ("vx", "yaw_rate"), "motion_parameters")
+        motion_parameters = {
+            "vx": _text(motion_raw.get("vx"), "project control motion_parameters.vx"),
+            "yawRate": _text(motion_raw.get("yaw_rate"), "project control motion_parameters.yaw_rate"),
+        }
+        if motion_parameters["vx"] == motion_parameters["yawRate"]:
+            raise BotLabError("[botlab] project control vx and yaw_rate parameters must be distinct")
+    if motion_parameters is None and raw.get("motion_states") is not None:
+        raise BotLabError("[botlab] project control motion_states requires motion_parameters")
+
+    raw_actions = raw.get("actions")
+    if not isinstance(raw_actions, list):
+        raise BotLabError("[botlab] project control actions must be an array")
+    actions: list[dict] = []
+    names: set[str] = set()
+    capabilities: set[str] = set()
+    event_values: list[int] = []
+    for index, raw_action in enumerate(raw_actions):
+        label = f"actions[{index}]"
+        action = _mapping(raw_action, label)
+        _reject_unknown_fields(action, _CONTROL_ACTION_KEYS, label)
+        name = _text(action.get("name"), f"project control {label}.name")
+        if not _CONTROL_NAME.match(name):
+            raise BotLabError(
+                f'[botlab] project control action name "{name}" must match ^[a-z][a-z0-9_]{{0,63}}$'
+            )
+        if name in names:
+            raise BotLabError(f'[botlab] duplicate project control action name "{name}"')
+        names.add(name)
+        event_value = action.get("event_value")
+        if not _safe_integer(event_value) or event_value == 0:
+            raise BotLabError(
+                f'[botlab] project control action "{name}" needs a non-zero integer event_value'
+            )
+        if event_value not in event_values:
+            event_values.append(event_value)
+        # The resolved id is stored, so a defaulting action and an explicit
+        # "action.<name>" normalize to the same declaration.
+        capability = (
+            f"action.{name}" if action.get("capability") is None
+            else _text(action.get("capability"), f"project control {label}.capability")
+        )
+        if not _CONTROL_CAPABILITY.match(capability) or capability in _CONTROL_RESERVED_CAPABILITIES:
+            raise BotLabError(
+                f'[botlab] project control action "{name}" has an invalid capability id "{capability}"'
+            )
+        if capability in capabilities:
+            raise BotLabError(f'[botlab] duplicate project control capability id "{capability}"')
+        capabilities.add(capability)
+        idempotent = action.get("idempotent", False)
+        if not isinstance(idempotent, bool):
+            raise BotLabError(f'[botlab] project control action "{name}" idempotent must be a boolean')
+        task = action.get("task", False)
+        if not isinstance(task, bool):
+            raise BotLabError(f'[botlab] project control action "{name}" task must be a boolean')
+        actions.append({
+            "name": name,
+            "eventValue": event_value,
+            "allowedStates": _state_list(action.get("allowed_states"), f'action "{name}" allowed_states'),
+            "targetStates": _state_list(action.get("target_states"), f'action "{name}" target_states'),
+            "capability": capability,
+            "idempotent": idempotent,
+            "task": task,
+        })
+    if not event_values:
+        raise BotLabError("[botlab] project control needs at least one action")
+
+    motion_allowed_states = None if raw.get("motion_states") is None else _state_list(raw["motion_states"], "motion_states")
+    states = None
+    if raw.get("states") is not None:
+        states = {}
+        for key, value in _mapping(raw["states"], "states").items():
+            if not isinstance(key, str) or not re.match(r"^(0|[1-9][0-9]*)$", key):
+                raise BotLabError(
+                    f'[botlab] project control states key "{key}" must be a canonical decimal state code'
+                )
+            states[key] = _text(value, f"project control states[{key}]")
+    experience = None
+    if raw.get("experience") is not None:
+        experience = _text(raw["experience"], "project control experience")
+        if len(experience.encode("utf-8")) > MAX_EXPERIENCE_BYTES:
+            raise BotLabError(f"[botlab] project control experience exceeds {MAX_EXPERIENCE_BYTES} bytes")
+    return {
+        "schema": schema,
+        "robot": robot,
+        "stateNode": state_node,
+        "motionParameters": motion_parameters,
+        "eventValues": event_values,
+        "motionAllowedStates": motion_allowed_states,
+        "states": states,
+        "actions": actions,
+        "experience": experience,
+        "budgets": None if raw.get("budgets") is None else _control_budgets(raw["budgets"]),
+        "feedback": _control_feedback(raw.get("feedback")),
+    }
+
+
 class HostSession:
     """One Apply: import controller.py, collect declarations, capture the plan."""
 
@@ -229,6 +429,7 @@ class HostSession:
         self._physics_hz: int | None = None
         self._panels: dict | None = None
         self._observation: dict | None = None
+        self._control: dict | None = None
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
         self._has_custom_controller = False
@@ -324,6 +525,22 @@ class HostSession:
         if self._observation is not None:
             raise BotLabError("[botlab] declare_observation() can only be called once")
         self._observation = _parse_observation_declaration(observation)
+
+    def declare_control(self, control):
+        if self._declaration_closed:
+            raise BotLabError(
+                "[botlab] declare_control() can only be called while a project is being applied"
+            )
+        if self._project_name is None:
+            raise BotLabError("[botlab] declare_control() requires project() first")
+        if self._control is not None:
+            raise BotLabError("[botlab] declare_control() can only be called once")
+        parsed = _parse_control_declaration(control)
+        motion = parsed["motionParameters"]
+        for axis in ((motion["vx"], motion["yawRate"]) if motion is not None else ()):
+            if axis not in self._parameters:
+                raise BotLabError(f'[botlab] control axis "{axis}" is not a declared project parameter')
+        self._control = parsed
 
     def register_policy_controller(self, plan, modifier=None):
         self._policy_controller_plan = json_value(plan, "policy controller plan")
@@ -527,6 +744,7 @@ class HostSession:
             },
             "resources": [dict(item, config=dict(item["config"])) for item in self._resources],
             "parameters": {pid: dict(value) for pid, value in self._parameters.items()},
+            **({"control": deepcopy(self._control)} if self._control is not None else {}),
             **({"observation": deepcopy(self._observation)} if self._observation is not None else {}),
             "outputs": {"variables": [], "curves": []},
             **({"panels": deepcopy(self._panels)} if self._panels is not None else {}),
@@ -680,10 +898,10 @@ def declareProject(name, control_hz, physics_hz, parameters, respawn=None, locat
 
 def declareProjectControl(control, location=None):  # noqa: N802
     del location
-    # The control declaration is a browser-pairing concern: the paired page
-    # uploads it to the middleware at connect time. The native collector has
-    # no page to pair with and drops it.
-    del control
+    # The control face travels in the manifest like the observation profile: a
+    # site's page pairs with a `botlab control` middleware only when the
+    # declaration sits next to the compiled plan, and the release digest covers it.
+    _active().declare_control(control)
 
 
 def declareProjectObservation(observation, location=None):  # noqa: N802
