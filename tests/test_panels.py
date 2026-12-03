@@ -117,7 +117,7 @@ def test_missing_panel_file_fails_with_its_path(project_dir):
 
 
 @pytest.mark.parametrize("command", ["run", "build", "validate"])
-def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path, monkeypatch):
+def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path_factory, monkeypatch):
     args = [command, str(panels_project)]
     if command == "run":
         args.append("--no-server")
@@ -128,7 +128,10 @@ def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path, 
     # to it carries the manifest — panels included — in its release.zip.
     package = unpack_project_archive((panels_project / "project.botlab.zip").read_bytes())
     assert {"config/curves.yaml", "config/readouts.yaml"} <= set(package["entries"])
-    snapshot = tmp_path / "snapshot"
+    # Outside the project folder: the second build walks it again, and a site's
+    # binaries outside assets/ are refused like any other.
+    outputs = tmp_path_factory.mktemp("site")
+    snapshot = outputs / "snapshot"
     (snapshot / "wasm" / "obj-parser").mkdir(parents=True)
     (snapshot / "embed.html").write_text("<html></html>", encoding="utf-8")
     (snapshot / "wasm" / "obj-parser" / "objParser.js").write_bytes(b"worker")
@@ -137,7 +140,7 @@ def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path, 
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: snapshot)
-    site = tmp_path / "site"
+    site = outputs / "site"
     assert main(["build", str(panels_project), "--site", str(site)]) == 0
     assert _published_manifest((site / "release.zip").read_bytes())["panels"] == EXPECTED_PANELS
 

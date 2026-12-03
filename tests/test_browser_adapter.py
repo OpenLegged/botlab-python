@@ -32,6 +32,11 @@ def test_adapter_receives_installed_runtime_without_compiling_project(tmp_path, 
         ]) == 7
         assert Path.cwd() == previous_cwd
         assert sys.path == previous_path
+        # An adapter run is outside the compile/release path: no project identity
+        # is minted into a folder that is not a project (only Python's own
+        # __pycache__ appears from importing the adapter).
+        assert sorted(entry.name for entry in project.iterdir() if entry.name != "__pycache__") == [
+            "adapter_example.py"]
     finally:
         sys.modules.pop("adapter_example", None)
 

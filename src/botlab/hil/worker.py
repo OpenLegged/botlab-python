@@ -126,7 +126,7 @@ class WorkerBackend:
     def reset(self):
         # Deliberately does not acquire the request lock: Stop can interrupt a
         # hung native call and unblock an in-flight request in another thread.
-        process, connection = self.process, self.connection
+        process = self.process
         self.process = self.connection = None
         self.generation += 1
         if process is not None and process.pid is not None:
@@ -136,5 +136,7 @@ class WorkerBackend:
             if process.is_alive():
                 process.kill()
                 process.join(timeout=0.3)
-        if connection is not None:
-            connection.close()
+        # The old connection is left to its last reader: a request thread blocked
+        # in poll() must see the worker's EOF, and closing the socket under it can
+        # drop that event (macOS), leaving the thread asleep until its timeout.
+        # It closes when that thread drops it, or at once when nobody holds it.

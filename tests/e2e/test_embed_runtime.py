@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -23,11 +24,15 @@ MICRODUCK_TEMPLATE = BOTLAB_CHECKOUT / "public/templates/microduck"
 
 
 @pytest.fixture(scope="module")
-def cli_server():
+def cli_server(tmp_path_factory):
     import sys
 
     if not MICRODUCK_TEMPLATE.is_dir():
         pytest.skip("set BOTLAB_CHECKOUT to a BotLab checkout with the MicroDuck template")
+    # `botlab run` mints botlab.identity.json in the project folder: copy the
+    # shared checkout's template rather than run it in place.
+    project = tmp_path_factory.mktemp("microduck-project")
+    shutil.copytree(MICRODUCK_TEMPLATE, project)
     output: list[str] = []
     process = subprocess.Popen(
         [
@@ -35,7 +40,7 @@ def cli_server():
             "-m",
             "botlab._cli",
             "run",
-            str(MICRODUCK_TEMPLATE),
+            str(project),
             "--port",
             "0",
             "--no-browser",

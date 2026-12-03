@@ -306,9 +306,14 @@ with `--root`. Do not use a symlink or a general-purpose system directory.
 └── environments/                    # Reserved; per-project environments not implemented
 ```
 
-The first HIL build writes `.botlab/project.json` in the local project to give it
-a stable ID. Preserve this file when updating that project; it distinguishes
-same-name projects. Releases are content-addressed and checked before loading.
+The project's ID is the one in the local project's `botlab.identity.json` —
+the same file every project package carries (see "Runtime model" in the
+README). The first HIL build mints it if the project does not have it yet,
+exactly as `botlab run` / `botlab build` do, so a deployment is grouped under
+the same ID whichever machine builds the project. Preserve this file when
+updating that project; it distinguishes same-name projects, and the browser
+sources sent at start are compared against the project on disk, this file
+included. Releases are content-addressed and checked before loading.
 Deployment stages files, verifies their hashes and embedded weights, then
 atomically creates the release directory. Failed uploads leave previous releases
 available. Project deletion and local target removal are independent.

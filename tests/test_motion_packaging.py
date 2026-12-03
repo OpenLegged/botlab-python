@@ -86,6 +86,7 @@ def test_bin_folder_motion_still_packages_seven_files(tmp_path: Path):
     for name in MOTION_REQUIRED_FILES:
         (folder / name).write_bytes(b"\x00" * 24)
     (folder / ".DS_Store").write_bytes(b"finder noise")
+    (folder / "notes.txt").write_text("not part of the layout")
     project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
 
     release = unpack_project_archive(create_project_archive(project))
@@ -95,8 +96,18 @@ def test_bin_folder_motion_still_packages_seven_files(tmp_path: Path):
     assert {(a["resourceId"], a["source"], a["role"]) for a in motion_entries} == {
         ("assets/motions/demos", "assets/motions/demos", "motion")
     }
-    # Files that are not part of the layout are neither listed nor archived.
+    # OS junk never archives. A file of the folder outside the layout is not part
+    # of the motion, but it is a file of the project tree: it travels as an
+    # inventory entry, the way the editor's folder import lists it.
     assert "assets/motions/demos/.DS_Store" not in release["entries"]
+    assert next(a for a in release["workspace"]["assets"] if a["path"] == "assets/motions/demos/notes.txt") == {
+        "resourceId": "workspace-asset-assets-motions-demos-notes.txt",
+        "source": "assets/motions/demos/notes.txt",
+        "path": "assets/motions/demos/notes.txt",
+        "name": "notes.txt",
+        "mimeType": "application/octet-stream",
+        "role": "mesh",
+    }
 
 
 def test_missing_folder_files_error_mentions_npz(tmp_path: Path):
