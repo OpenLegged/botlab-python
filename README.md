@@ -46,10 +46,13 @@ interaction is the presentation mode's, not a read-only viewer.
 `Ctrl+C` stops the run. Use `--no-browser` to skip auto-opening, or
 `--headless` to run without a browser or HTTP server. In the native flow,
 edits take effect by restarting the run: Recompile in the editor (the
-header's more-actions menu, or ⌘↵) asks the CLI to spawn a fresh runner on
-the files on disk and follows its new socket; the runner never sees unsaved
-editor buffers. Once the project is applied the header's main button is only
-Play / Pause, and refreshing the page rereads the declarations without
+header's more-actions menu, or ⌘↵) sends the editor's current text files —
+unsaved Monaco buffers included — and the CLI spawns a fresh runner on them
+(a scratch copy under `<project>/.botlab/` with the assets linked in; the
+files on disk stay as they are) and the page follows its new socket. Assets
+still come from disk: an asset imported in the editor but not on disk blocks
+Run with a message. Once the project is applied the header's main button is
+only Play / Pause, and refreshing the page rereads the declarations without
 restarting the runner.
 
 Use `--verbose` to show resources, plan size, and archive size. Use
@@ -326,16 +329,21 @@ forwards raw device state; the runner computes each command node's vector
 
 The process belongs to the CLI: `_native.py`'s `NativeRunner` supervises the
 runner subprocess (it is up once it prints `display ready: ws://…` to
-stderr) and `restart()` replaces it on the files currently on disk. Every
-exit of the CLI stops the runner — `Ctrl+C`, `kill` (SIGTERM is handled like
-`Ctrl+C`), or an error — and a runner whose CLI dies without the chance
-exits on its own once it notices the parent is gone. Two
-loopback-only HTTP endpoints exist under `--native` for the editor's Run:
-`GET native/display` answers the current `{ws}` (`null` while the runner is
-starting), `POST native/run` restarts the runner and answers the new `{ws}`;
-both require the session token as `X-Botlab-Native-Token` and 409 while a
-start or restart is in flight, 500 `{error, exitCode, log}` when the
-subprocess fails to come up (the editor shows the reason and the stderr tail).
+stderr); the first child runs the project directory itself, `restart(files)`
+replaces it on the editor's text files — written into a scratch directory
+under `<project>/.botlab/` with the assets hard-linked in, discarded with
+the child — and `Simulation.write_result` output still lands in the real
+directory (`BOTLAB_RESULTS_DIR`). Every exit of the CLI stops the runner —
+`Ctrl+C`, `kill` (SIGTERM is handled like `Ctrl+C`), or an error — and a
+runner whose CLI dies without the chance exits on its own once it notices
+the parent is gone. Two loopback-only HTTP endpoints exist under `--native`
+for the editor's Run: `GET native/display` answers the current `{ws}` (`null`
+while the runner is starting), `POST native/run` takes the page's text files
+as `{"files": {path: text}}`, restarts the runner on them and answers the
+new `{ws}`; both require the session token as `X-Botlab-Native-Token` and
+409 while a start or restart is in flight, 400 for a body that is not the
+editor's file set, 500 `{error, exitCode, log}` when the subprocess fails to
+come up (the editor shows the reason and the stderr tail).
 
 ## Documentation
 

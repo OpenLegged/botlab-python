@@ -7,17 +7,23 @@ display socket into ``index.html``: the page opens in presentation mode and
 drives the native process (parameters, reset, play/pause, input) instead of
 running its browser engine.
 
-The runner executes the files as they are on disk, so the page's Run is a
-restart: ``POST native/run`` (``_server.py``) asks :class:`NativeRunner` for
-a fresh child and answers with its new socket.
+The first child runs the project as it is on disk — what the page loads. The
+page's Run then hands over the editor's current text files (``POST
+native/run`` in ``_server.py``): :meth:`NativeRunner.restart` writes them
+into a scratch directory under ``<project>/.botlab/`` with the project's
+assets linked in and starts a fresh child there. The files on disk stay as
+they are, so unsaved editor buffers run without a save.
 """
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -27,12 +33,17 @@ from pathlib import Path
 
 from ._browser_runtime import ensure_browser_runtime
 from ._errors import BotLabError
+from ._project import is_project_text_file
 from ._server import NativeRunnerBusyError, NativeRunnerStartError, start_project_server
 
 _DISPLAY_READY_MARKER = "display ready: "
 _DISPLAY_STARTUP_TIMEOUT_SECONDS = 30.0
 _STOP_GRACE_SECONDS = 5.0
 _STDERR_TAIL_LINES = 60
+# The scratch directories of the restarts of one run, ignored by the project
+# walkers of both sides (the editor's ignoredDirectories and
+# ``_project.walk_project_files``).
+_OVERLAY_PARENT = ".botlab"
 
 
 def require_native_runtime() -> None:
@@ -55,6 +66,52 @@ def _free_loopback_port() -> int:
         return probe.getsockname()[1]
 
 
+def _link_or_copy(source, target) -> None:
+    """Hard-link one asset into the scratch directory; a filesystem without
+    hard links (exFAT, some network shares) gets a copy — same bytes, slower."""
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        shutil.copyfile(source, target)
+
+
+def _overlay_project(project_dir: Path, files: dict[str, str]) -> Path:
+    """A project directory for the runner with the editor's text files in
+    place of the ones on disk.
+
+    The editor's file set is the project: a text file it does not carry is
+    not there, whatever the disk has. Assets are linked in from the real
+    directory, so the scratch holds no data of its own and the runner reads
+    the bytes the editor serves from ``/project/``. It lives under
+    ``<project>/.botlab/``: on the assets' own filesystem, which hard links
+    need, and out of both project walkers' way.
+    """
+    for relative in files:
+        # What load_project reads as text: project text outside assets/,
+        # never the legacy YAML.
+        if relative.startswith("assets/") or relative == "botlab.yaml" or not is_project_text_file(relative):
+            raise ValueError(f'"{relative}" is not a project text file path.')
+    parent = project_dir / _OVERLAY_PARENT
+    parent.mkdir(exist_ok=True)
+    overlay = Path(tempfile.mkdtemp(prefix="native-", dir=parent))
+    try:
+        for relative, text in sorted(files.items()):
+            target = overlay / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(text.encode("utf-8"))
+        assets = project_dir / "assets"
+        if assets.is_dir():
+            shutil.copytree(assets, overlay / "assets", copy_function=_link_or_copy)
+    except BaseException:
+        # A half-built scratch directory is nobody's: the error that stops
+        # the build here must not be replaced by the cleanup's.
+        shutil.rmtree(overlay, ignore_errors=True)
+        raise
+    return overlay
+
+
 class NativeRunner:
     """The runner subprocess of one ``botlab run --native``.
 
@@ -75,6 +132,9 @@ class NativeRunner:
         # page that polls while a restart holds the lock.
         self._display_url: str | None = None
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        # The scratch directory behind the current child (None for the first,
+        # which runs the project directory itself).
+        self._overlay: Path | None = None
 
     @property
     def display_url(self) -> str | None:
@@ -83,18 +143,24 @@ class NativeRunner:
 
     def start(self) -> str:
         with self._lock:
-            url = self._start_locked()
+            url = self._start_locked(self._project_dir, results_dir=None)
         self._announce(url)
         return url
 
-    def restart(self) -> str:
-        """Stop the current child (if any) and start one on the files as they
-        are on disk now; returns its display socket."""
+    def restart(self, files: dict[str, str]) -> str:
+        """Stop the current child (if any) and start one on the editor's text
+        files laid over the project's assets (``_overlay_project``); returns
+        its display socket."""
         if not self._lock.acquire(blocking=False):
             raise NativeRunnerBusyError("the native runner is already starting or restarting")
         try:
             self._stop_locked()
-            url = self._start_locked()
+            self._discard_overlay_locked()
+            overlay = _overlay_project(self._project_dir, files)
+            # Kept from here on, start failure included: the next restart or
+            # stop discards it.
+            self._overlay = overlay
+            url = self._start_locked(overlay, results_dir=self._project_dir)
         finally:
             self._lock.release()
         self._announce(url)
@@ -117,19 +183,29 @@ class NativeRunner:
 
     def stop(self) -> int | None:
         """Interrupt the child and wait for it; its exit code, None if it had
-        already exited."""
+        already exited. The scratch directory goes with it."""
         with self._lock:
-            return self._stop_locked()
+            code = self._stop_locked()
+            self._discard_overlay_locked()
+            return code
 
-    def _start_locked(self) -> str:
+    def _start_locked(self, run_dir: Path, *, results_dir: Path | None) -> str:
+        # Each child's own output: a failed start reports what it said, not
+        # what the children before it said.
+        tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._stderr_tail = tail
         env = {
             **os.environ,
             "BOTLAB_DISPLAY": "1",
             "BOTLAB_DISPLAY_PORT": str(_free_loopback_port()),
             **self._env,
         }
+        if results_dir is not None:
+            # What the project writes (Simulation.write_result) lands in the
+            # real directory, where the editor lists it on its next read.
+            env["BOTLAB_RESULTS_DIR"] = str(results_dir)
         process = subprocess.Popen(
-            [sys.executable, "-m", "botlab._runtime.run", str(self._project_dir)],
+            [sys.executable, "-m", "botlab._runtime.run", str(run_dir)],
             env=env,
             stderr=subprocess.PIPE,
             text=True,
@@ -145,7 +221,7 @@ class NativeRunner:
                 for line in stream:
                     sys.stderr.write(line)
                     sys.stderr.flush()
-                    self._stderr_tail.append(line)
+                    tail.append(line)
                     marker = line.find(_DISPLAY_READY_MARKER)
                     if marker >= 0 and seen["url"] is None:
                         seen["url"] = line[marker + len(_DISPLAY_READY_MARKER):].strip()
@@ -159,7 +235,7 @@ class NativeRunner:
         url = seen["url"]
         if url is None:
             exit_code = process.poll()  # None: the child stayed silent
-            log = "".join(self._stderr_tail)
+            log = "".join(tail)
             self._stop_locked()
             if exit_code is None:
                 message = (
@@ -171,6 +247,10 @@ class NativeRunner:
                     "the native runner exited with code "
                     f"{exit_code} before opening its display stream"
                 )
+                # The page shows this one line; the child's last word is the error.
+                last = next((line.strip() for line in reversed(tail) if line.strip()), "")
+                if last:
+                    message = f"{message}: {last}"
             raise NativeRunnerStartError(message, exit_code=exit_code, log=log)
         self._display_url = url
         return url
@@ -187,6 +267,11 @@ class NativeRunner:
                 process.kill()
         # The stderr pump ends at EOF on its own; it is a daemon thread.
         return process.wait()
+
+    def _discard_overlay_locked(self) -> None:
+        overlay, self._overlay = self._overlay, None
+        if overlay is not None:
+            shutil.rmtree(overlay)
 
     def _announce(self, url: str) -> None:
         if self.on_display is not None:

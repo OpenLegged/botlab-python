@@ -7,6 +7,9 @@ resource, install the local runtime session (display on when
 registers the controller into the session — and finally drive the control
 loop. ``BOTLAB_STEPS`` caps control steps (headless runs and tests);
 without it the loop runs until the physics adapter stops it.
+``BOTLAB_RESULTS_DIR`` sends ``Simulation.write_result``'s output to another
+directory: ``botlab run --native`` sets it to the real project when this
+runner works on a scratch copy of it (after the editor's Run).
 """
 
 import os
@@ -337,7 +340,7 @@ def main(argv=None):
             control_hz=manifest["control_hz"],
             physics_hz=manifest["physics_hz"],
             path_resolver=resolve,
-            project_directory=directory,
+            project_directory=os.environ.get("BOTLAB_RESULTS_DIR") or directory,
         )
         botlab_host.set_runtime_session(session)
         if report_path is not None:

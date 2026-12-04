@@ -162,6 +162,38 @@ def test_cli_headless_runs_custom_controller_without_viewer(tmp_path: Path):
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
 )
+def test_runner_writes_results_to_the_directory_it_is_given(tmp_path):
+    """On a scratch copy of the project (the editor's Run under --native) the
+    CLI points BOTLAB_RESULTS_DIR at the real one: a result the controller
+    writes lands there, not in the copy that goes away with the child."""
+    project = _assets_pendulum_project(tmp_path)
+    (project / "controller.py").write_text(
+        PENDULUM_CONTROLLER.replace('"robot.xml"', '"assets/robot.xml"')
+        .replace(
+            "def create_controller(sim):\n    return Hold(robot)\n",
+            "def create_controller(sim):\n    hold = Hold(robot)\n    hold.sim = sim\n    return hold\n",
+        )
+        .replace(
+            "    def step(self, observation, frame):\n        return [0.0]\n",
+            "    def step(self, observation, frame):\n"
+            '        self.sim.write_result("results/run.json", '
+            '\'{"format": "botlab.runtime-result", "version": 1, "data": {"step": 1}}\')\n'
+            "        return [0.0]\n",
+        ),
+        encoding="utf-8",
+    )
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    result = _run_native(project, "BOTLAB_STEPS=1", f"BOTLAB_RESULTS_DIR={real}")
+    assert result.returncode == 0, result.stderr
+    assert (real / "results" / "run.json").is_file()
+    assert not (project / "results").exists()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
 def test_cli_native_runs_custom_controller_through_the_editor_path(tmp_path, monkeypatch, capsys):
     """`--native` loads the project through the offline packager before spawning the
     runner. A custom Controller must pass that load (no plan, still loadable) and the
@@ -220,6 +252,32 @@ def test_native_run_rejects_nonexistent_robot_source(tmp_path: Path):
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
 )
+def _assets_pendulum_project(tmp_path: Path) -> Path:
+    """The pendulum with its MJCF under assets/ — the shape the editor loads."""
+    project = tmp_path / "project"
+    (project / "assets").mkdir(parents=True)
+    (project / "assets" / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
+    (project / "controller.py").write_text(
+        PENDULUM_CONTROLLER.replace('"robot.xml"', '"assets/robot.xml"'), encoding="utf-8"
+    )
+    (project / "main.py").write_text(STANDARD_MAIN, encoding="utf-8")
+    return project
+
+
+def _display_meta(url: str) -> dict:
+    """The runner's first frame to a page: its metadata."""
+    import json
+
+    from websockets.sync.client import connect
+
+    with connect(url) as client:
+        return json.loads(client.recv(timeout=10))
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
 def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
     """The editor's Run: a new child on a new display socket, while `wait`
     keeps waiting instead of reporting the exit the restart caused."""
@@ -228,6 +286,7 @@ def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
     from botlab._native import NativeRunner
 
     project = _pendulum_project(tmp_path)
+    sources = {name: (project / name).read_text(encoding="utf-8") for name in ("main.py", "controller.py")}
     announced = []
     runner = NativeRunner(project)
     runner.on_display = announced.append
@@ -237,7 +296,7 @@ def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
         exited = []
         waiter = threading.Thread(target=lambda: exited.append(runner.wait()))
         waiter.start()
-        second = runner.restart()
+        second = runner.restart(sources)
         assert second != first
         assert runner.display_url == second
         assert announced == [first, second]
@@ -256,6 +315,56 @@ def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
 )
+def test_native_runner_restart_runs_the_editor_sources(tmp_path):
+    """Run hands the editor's text files to the new child: written over the
+    project's assets in a scratch directory; the files on disk stay as they
+    are. The scratch goes with the child."""
+    from botlab._native import NativeRunner
+
+    project = _assets_pendulum_project(tmp_path)
+    runner = NativeRunner(project)
+    try:
+        runner.start()
+        sources = {name: (project / name).read_text(encoding="utf-8") for name in ("main.py", "controller.py")}
+        sources["controller.py"] = sources["controller.py"].replace("Pendulum Smoke", "Editor Draft")
+        url = runner.restart(sources)
+        assert _display_meta(url)["project"] == "Editor Draft"
+        assert "Pendulum Smoke" in (project / "controller.py").read_text(encoding="utf-8")
+        (overlay,) = (project / ".botlab").iterdir()
+        assert (overlay / "controller.py").read_text(encoding="utf-8") == sources["controller.py"]
+        assert (overlay / "assets" / "robot.xml").read_text(encoding="utf-8") == PENDULUM_MJCF
+        # Linked, not copied: the asset's own inode.
+        assert (
+            (overlay / "assets" / "robot.xml").stat().st_ino
+            == (project / "assets" / "robot.xml").stat().st_ino
+        )
+    finally:
+        assert runner.stop() == 130
+    assert list((project / ".botlab").iterdir()) == []
+
+
+def test_overlay_project_refuses_files_that_are_not_project_text(tmp_path):
+    """The page's file set is taken as the project only where it says what a
+    project's text files are; nothing is written for a request that isn't."""
+    from botlab._native import _overlay_project
+
+    project = _assets_pendulum_project(tmp_path)
+    for files in (
+        {"../controller.py": ""},
+        {"/controller.py": ""},
+        {"assets/helper.py": ""},
+        {"botlab.yaml": "name: legacy"},
+        {"notes.bin": ""},
+    ):
+        with pytest.raises(ValueError, match="not a project text file path"):
+            _overlay_project(project, files)
+    assert not (project / ".botlab").exists()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
 def test_native_runner_reports_a_child_that_fails_to_start(tmp_path):
     from botlab._native import NativeRunner
     from botlab._server import NativeRunnerStartError
@@ -267,6 +376,8 @@ def test_native_runner_reports_a_child_that_fails_to_start(tmp_path):
         runner.start()
     assert error.value.exit_code not in (0, None)
     assert "SyntaxError" in error.value.log
+    # The page shows the message alone: it names the child's own error line.
+    assert str(error.value).endswith(": SyntaxError: invalid syntax")
     assert runner.display_url is None
 
 

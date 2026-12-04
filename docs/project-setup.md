@@ -193,10 +193,11 @@ botlab build               # 导出 project.botlab.zip（项目包，与编辑�
 botlab build --site <dir>  # 另出静态站点：站点自己的 release.zip = 项目包 + 根级 compiled.json（embed 唯一需要计划的地方）
 ```
 
-`--native` 下改完文件保存后点编辑器的 Recompile（顶栏「更多运行操作」菜单，或 ⌘↵）：CLI
-换一个新 runner 跑磁盘上的文件，页面跟着换 socket 重装工程；Monaco 里未保存的改动到不了
-runner，Recompile 会先问是否丢弃。工程已应用后顶栏主按钮只是 Play / Pause，刷新页面只重读
-声明、不重启 runner。
+`--native` 下点编辑器的 Recompile（顶栏「更多运行操作」菜单，或 ⌘↵）：页面把此刻的源码
+（含 Monaco 里未保存的改动）发给 CLI，CLI 在 `<project>/.botlab/` 下铺一份临时工程（源码 +
+硬链接的资产，磁盘上的文件不动）换一个新 runner，页面跟着换 socket 重新应用同一份源码。
+资产仍读磁盘：编辑器里导入但没落盘的资产会挡住 Recompile 并说明原因。工程已应用后顶栏
+主按钮只是 Play / Pause，刷新页面只重读声明、不重启 runner。
 
 编译失败会点名缺失文件与字段；修完再验。动作导入类资产（NPZ/CSV）先在浏览器编辑器
 走 `prepare_asset` 转换，再回到 CLI 迭代。

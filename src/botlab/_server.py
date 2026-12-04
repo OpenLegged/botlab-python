@@ -13,10 +13,11 @@ loopback display socket (``null`` until the runner reports it) and the
 session token; the page then drives the native process instead of its
 browser engine. The same token opens two session endpoints: ``GET
 native/display`` (the current socket, for a page that loaded before the
-runner was up) and ``POST native/run`` (a fresh runner on the files as they
-are on disk — the editor's Run). The embed player is not part of a local
-run: ``embed.html`` answers 404 (preview published packages with ``botlab
-build --site``).
+runner was up) and ``POST native/run`` (the editor's Run: a fresh runner on
+the page's current text files, sent as ``{"files": {path: text}}`` in the
+request body — see ``_native.NativeRunner.restart``). The embed player is
+not part of a local run: ``embed.html`` answers 404 (preview published
+packages with ``botlab build --site``).
 
 Cross-origin isolation headers (COOP/COEP/CORP) are mandatory: the MuJoCo
 and ONNX runtimes need ``SharedArrayBuffer``.
@@ -49,6 +50,9 @@ CROSS_ORIGIN_ISOLATION_HEADERS = {
     "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "same-origin",
 }
+# The editor's text files of one Run (``POST native/run``): sources and
+# presets, never assets — a project's text is a few hundred KiB at most.
+MAX_NATIVE_SOURCES_BYTES = 16 * 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -226,7 +230,7 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def _serve_native(self, method: str) -> None:
         """The editor's handle on the runner: which socket to draw, and Run =
-        a fresh child on the files as they are on disk now."""
+        a fresh child on the text files the page sends."""
         session = self.server.botlab_native  # type: ignore[attr-defined]
         if not self._local_session_allowed(
             "X-Botlab-Native-Token", session.token, session.hosts, session.origins
@@ -235,11 +239,42 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(403, {"error": "Native runner requests require the local session token and origin."})
             return
         try:
-            ws = session.ws if method == "GET" else session.runner.restart()
+            ws = session.ws if method == "GET" else session.runner.restart(self._native_sources())
         except NativeRunnerError as error:
             self._send_json(error.status, error.payload())
             return
+        except ValueError as error:
+            # A body that is not the editor's file set (or names a file that
+            # is not project text) is the page's bug, said plainly.
+            self.close_connection = True
+            self._send_json(400, {"error": str(error)})
+            return
         self._send_json(200, {"ws": ws})
+
+    def _native_sources(self) -> dict[str, str]:
+        """The body of a ``POST native/run``: ``{"files": {path: text}}``, the
+        editor's text files — no alias keys, no missing body (the files on
+        disk are not what the page is showing)."""
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("Chunked requests are not supported")
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Expected application/json")
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= MAX_NATIVE_SOURCES_BYTES:
+            raise ValueError(
+                f"Expected the editor's files as a JSON body of 1..{MAX_NATIVE_SOURCES_BYTES} bytes"
+            )
+        self.connection.settimeout(15)
+        try:
+            body = json.loads(self.rfile.read(size))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Could not read the native run body: {error}") from error
+        if not isinstance(body, dict) or set(body) != {"files"} or not isinstance(body["files"], dict):
+            raise ValueError('Expected {"files": {path: text}}')
+        files = body["files"]
+        if not all(isinstance(text, str) for text in files.values()):
+            raise ValueError('Expected {"files": {path: text}} with text contents')
+        return files
 
     def _serve_hil(self, method: str, path: str) -> None:
         server = self.server

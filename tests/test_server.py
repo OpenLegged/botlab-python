@@ -157,7 +157,8 @@ def _stand_in_runner(ws="ws://127.0.0.1:41000/display/t0ken_<x>"):
     """A runner with a socket and a restart that moves to a new one."""
     runner = SimpleNamespace(display_url=ws)
 
-    def restart():
+    def restart(files):
+        runner.restarted_with = files
         runner.display_url = "ws://127.0.0.1:41001/display/restarted"
         return runner.display_url
 
@@ -211,12 +212,19 @@ def test_native_display_is_injected_into_index_and_embed_is_refused(project_dir,
         assert b"embed player" in error.value.read()
 
 
-def _native_request(base, path, method="GET", token="nativesessiontoken0123456789", origin=None):
-    """(status, JSON body or None for the HTML error pages)."""
+def _native_request(
+    base, path, method="GET", token="nativesessiontoken0123456789", origin=None, body=None
+):
+    """(status, JSON body or None for the HTML error pages). ``body`` is sent
+    as JSON when given, with no body at all otherwise."""
     headers = {"X-Botlab-Native-Token": token} if token is not None else {}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     if origin is not None:
         headers["Origin"] = origin
-    request = Request(f"{base}/{path}", headers=headers, method=method)
+    request = Request(f"{base}/{path}", headers=headers, data=data, method=method)
     try:
         with urlopen(request) as response:
             status, body = response.status, response.read()
@@ -228,16 +236,38 @@ def _native_request(base, path, method="GET", token="nativesessiontoken012345678
         return status, None
 
 
+EDITOR_FILES = {"files": {"main.py": "print('main')\n", "controller.py": "print('controller')\n"}}
+
+
 def test_native_session_endpoints_serve_the_socket_and_restart_the_runner(project_dir, tmp_path):
-    """The editor's two handles on the runner, both behind the session token."""
+    """The editor's two handles on the runner, both behind the session token;
+    Run carries the page's text files to the new child."""
     with _running_server(project_dir, tmp_path) as (server, base):
         server.botlab_native = _native_session(server.server_address[1], ws=None)
         assert _native_request(base, "native/display") == (200, {"ws": None})
-        assert _native_request(base, "native/run", method="POST") == (
+        assert _native_request(base, "native/run", method="POST", body=EDITOR_FILES) == (
             200,
             {"ws": "ws://127.0.0.1:41001/display/restarted"},
         )
+        assert server.botlab_native.runner.restarted_with == EDITOR_FILES["files"]
         assert _native_request(base, "native/display") == (200, {"ws": "ws://127.0.0.1:41001/display/restarted"})
+
+
+def test_native_run_requires_the_editor_files_as_the_body(project_dir, tmp_path):
+    """No body or another shape: 400 by name, and the runner is left alone —
+    the files on disk are not what the page is showing."""
+    with _running_server(project_dir, tmp_path) as (server, base):
+        restarts = []
+        server.botlab_native = _native_session(
+            server.server_address[1], runner=_stand_in_runner_with_restart(lambda files: restarts.append(files))
+        )
+        for body in ({}, {"sources": {}}, {"files": []}, {"files": {"main.py": 1}}, {"files": {}, "extra": 1}):
+            status, payload = _native_request(base, "native/run", method="POST", body=body)
+            assert status == 400, (body, payload)
+            assert "Expected" in payload["error"]
+        status, payload = _native_request(base, "native/run", method="POST")
+        assert status == 400, payload
+        assert restarts == []
 
 
 @pytest.mark.parametrize(("path", "method"), [("native/display", "GET"), ("native/run", "POST")])
@@ -247,7 +277,7 @@ def test_native_session_endpoints_refuse_foreign_requests(project_dir, tmp_path,
     with _running_server(project_dir, tmp_path) as (server, base):
         restarts = []
         server.botlab_native = _native_session(
-            server.server_address[1], runner=_stand_in_runner_with_restart(lambda: restarts.append(True))
+            server.server_address[1], runner=_stand_in_runner_with_restart(lambda files: restarts.append(files))
         )
         for token, origin in [
             (None, None),
@@ -262,7 +292,7 @@ def test_native_session_endpoints_refuse_foreign_requests(project_dir, tmp_path,
 
 def test_native_run_reports_a_failed_start_with_the_runner_log(project_dir, tmp_path):
     with _running_server(project_dir, tmp_path) as (server, base):
-        def fail():
+        def fail(files):
             raise NativeRunnerStartError(
                 "the native runner exited with code 1 before opening its display stream",
                 exit_code=1,
@@ -270,7 +300,7 @@ def test_native_run_reports_a_failed_start_with_the_runner_log(project_dir, tmp_
             )
 
         server.botlab_native = _native_session(server.server_address[1], runner=_stand_in_runner_with_restart(fail))
-        assert _native_request(base, "native/run", method="POST") == (
+        assert _native_request(base, "native/run", method="POST", body=EDITOR_FILES) == (
             500,
             {
                 "error": "the native runner exited with code 1 before opening its display stream",
@@ -279,13 +309,24 @@ def test_native_run_reports_a_failed_start_with_the_runner_log(project_dir, tmp_
             },
         )
 
-        def busy():
+        def busy(files):
             raise NativeRunnerBusyError("the native runner is already starting or restarting")
 
         server.botlab_native = _native_session(server.server_address[1], runner=_stand_in_runner_with_restart(busy))
-        assert _native_request(base, "native/run", method="POST") == (
+        assert _native_request(base, "native/run", method="POST", body=EDITOR_FILES) == (
             409,
             {"error": "the native runner is already starting or restarting"},
+        )
+
+        def not_project_text(files):
+            raise ValueError('"../controller.py" is not a project text file path.')
+
+        server.botlab_native = _native_session(
+            server.server_address[1], runner=_stand_in_runner_with_restart(not_project_text)
+        )
+        assert _native_request(base, "native/run", method="POST", body=EDITOR_FILES) == (
+            400,
+            {"error": '"../controller.py" is not a project text file path.'},
         )
 
 
