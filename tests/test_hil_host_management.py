@@ -62,7 +62,7 @@ def management(project_dir, tmp_path, monkeypatch):
     ui = state_root / "ui"
     ui.mkdir()
     (ui / "index.html").write_text("<html><head></head><body>test</body></html>")
-    httpd, base = start_project_server(project_dir, None, "127.0.0.1", 0, ui_dir=ui,
+    httpd, base = start_project_server(project_dir, "127.0.0.1", 0, ui_dir=ui,
                                       hil=host)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()

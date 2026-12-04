@@ -231,7 +231,7 @@ def test_native_refuses_a_non_loopback_host(project_dir, capsys):
     would serve a page that can never reach it."""
     from botlab._cli import main
 
-    assert main(["run", str(project_dir), "--native", "--no-server", "--host", "0.0.0.0"]) != 0
+    assert main(["run", str(project_dir), "--native", "--host", "0.0.0.0"]) != 0
     captured = capsys.readouterr()
     assert "--native requires --host 127.0.0.1 or localhost" in captured.err
 
@@ -462,9 +462,9 @@ def test_native_run_rejects_an_observation_body_missing_from_the_model(tmp_path:
 def test_run_execution_flags_parse(project_dir):
     from botlab._cli import build_parser
 
-    args = build_parser().parse_args(["run", str(project_dir), "--browser", "--no-server"])
+    args = build_parser().parse_args(["run", str(project_dir), "--browser"])
     assert args.browser is True
-    args = build_parser().parse_args(["run", str(project_dir), "--native", "--no-server"])
+    args = build_parser().parse_args(["run", str(project_dir), "--native"])
     assert args.native is True
 
 

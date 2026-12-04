@@ -68,7 +68,7 @@ def test_run_and_build_refuse_a_folder_that_is_not_a_project_and_write_nothing(t
     and `build` refuse it with load_project's message and leave it as it was."""
     empty = tmp_path / "empty"
     empty.mkdir()
-    for command in (["run", str(empty), "--no-server"], ["build", str(empty)]):
+    for command in (["run", str(empty)], ["build", str(empty)]):
         assert main(command) == 2
         assert 'A BotLab project requires "main.py".' in capsys.readouterr().err
         assert list(empty.iterdir()) == []
@@ -97,52 +97,11 @@ def test_validate_reports_archive_size(project_dir, capsys):
     assert not (project_dir / "project.botlab.zip").exists()
 
 
-def test_run_no_server_writes_out(project_dir, tmp_path_factory):
-    """--out is the project archive `botlab build` writes, plan or no plan. The
-    outputs go outside the project folder: a zip left inside it is a file the
-    package cannot carry, and the next command refuses it."""
-    out = tmp_path_factory.mktemp("out")
-    target = out / "exported.zip"
-    assert main(["run", str(project_dir), "--no-server", "--out", str(target)]) == 0
-    assert target.is_file()
-    release = unpack_project_archive(target.read_bytes())
-    assert release["compiled"] is None
-    assert (release["workspace"]["format"], release["workspace"]["version"]) == ("botlab-project", 1)
-    assert release["entries"]["controller.py"] == (project_dir / "controller.py").read_bytes()
-    built = out / "built.zip"
-    assert main(["build", str(project_dir), "--out", str(built)]) == 0
-    assert target.read_bytes() == built.read_bytes()
-
-
-def test_run_out_writes_the_archive_without_the_editor_runtime(project_dir, tmp_path, monkeypatch):
-    """--out is packaging, not a run: it needs neither the browser runtime nor
-    the server — a local run has no embed surface to preview the package on
-    (`botlab build --site` builds one for any static server)."""
-    from botlab import _cli
-
-    def unexpected(*_args, **_kwargs):
-        raise AssertionError("--out must not serve")
-
-    monkeypatch.setattr(_cli, "serve_project", unexpected)
-    monkeypatch.setattr(_cli, "ensure_browser_runtime", unexpected)
-    target = tmp_path / "frozen.zip"
-    assert main(["run", str(project_dir), "--out", str(target)]) == 0
-    assert target.is_file()
-    assert "compiled.json" not in unpack_project_archive(target.read_bytes())["entries"]
-
-
 @pytest.mark.parametrize("execution", ["--browser", "--native"])
 def test_run_headless_rejects_other_execution_flags(execution):
     with pytest.raises(SystemExit) as error:
         main(["run", "--headless", execution])
     assert error.value.code == 2
-
-
-@pytest.mark.parametrize("option", [["--out", "release.zip"], ["--no-server"]])
-def test_run_headless_rejects_release_only_options(option, tmp_path, capsys):
-    assert main(["run", str(tmp_path), "--headless", *option]) == 2
-    assert "--headless cannot be combined" in capsys.readouterr().err
-    assert not (tmp_path / "release.zip").exists()
 
 
 def test_docs_prints_bundled_docs_location(capsys):
@@ -153,31 +112,15 @@ def test_docs_prints_bundled_docs_location(capsys):
     assert "error-guide.md" in out
 
 
-@pytest.mark.parametrize(
-    "flags, message",
-    [
-        (["--headless", "--out", "x.zip"], "--headless cannot be combined"),
-        (["--headless", "--no-server"], "--headless cannot be combined"),
-        (["--out", "x.zip", "--report", "r.json"], "not --out"),
-        (["--report", "r.json"], "not the editor debug loop"),
-    ],
-)
-def test_run_rejects_conflicting_options(project_dir, capsys, flags, message):
-    assert main(["run", str(project_dir), *flags]) == 2
-    assert message in capsys.readouterr().err
+def test_run_rejects_a_report_outside_native_runs(project_dir, capsys):
+    assert main(["run", str(project_dir), "--report", "r.json"]) == 2
+    assert "not the editor debug loop" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "flags, message",
-    [
-        (["--out", "x.zip", "--report", "r.json"], "not --out"),
-        (["--report", "r.json"], "not the editor debug loop"),
-    ],
-)
-def test_run_reports_option_conflicts_before_loading_the_project(tmp_path, capsys, flags, message):
+def test_run_reports_option_conflicts_before_loading_the_project(tmp_path, capsys):
     # Not a project: loading it would fail first unless the conflict check runs before load.
-    assert main(["run", str(tmp_path / "missing"), *flags]) == 2
-    assert message in capsys.readouterr().err
+    assert main(["run", str(tmp_path / "missing"), "--report", "r.json"]) == 2
+    assert "not the editor debug loop" in capsys.readouterr().err
 
 
 def test_main_reports_oserror_subclasses_without_traceback(project_dir, capsys, monkeypatch):
@@ -224,36 +167,36 @@ def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, mon
     assert not target.exists()
 
 
-def test_run_out_freezes_the_package_and_serves_nothing(modify_project_dir, tmp_path, capsys):
-    """--out writes the project archive and stops: a local run has no embed
-    surface to preview it on, so a planless project is as freezable as any
-    other — only a site (`botlab build --site`) needs the plan."""
-    target = tmp_path / "planless.zip"
-    assert main(["run", str(modify_project_dir), "--out", str(target)]) == 0
-    assert "compiled.json" not in unpack_project_archive(target.read_bytes())["entries"]
-    out = capsys.readouterr().out
-    assert f"wrote {target}" in out
-    assert "no compiled plan" not in out
+@pytest.fixture
+def editor_run(monkeypatch, tmp_path):
+    """A standard `run` that stops where the server would start: the runtime
+    cache, the HIL host and the server are stubbed; everything before them
+    (identity, load, compile, verbose summary) is real."""
+    from botlab import _cli, hil
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
+    monkeypatch.setattr(_cli, "serve_project", lambda *args, **kwargs: "http://127.0.0.1:0/")
+    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
 
 
-def test_run_no_server_writes_no_zip(project_dir, capsys):
-    assert main(["run", str(project_dir), "--no-server"]) == 0
+def test_run_writes_no_zip(editor_run, project_dir, capsys):
+    assert main(["run", str(project_dir)]) == 0
     assert list(project_dir.glob("*.zip")) == []
     out = capsys.readouterr().out
     assert "plan:" not in out
 
 
-def test_run_verbose_prints_compile_summary(project_dir, capsys, monkeypatch):
+def test_run_verbose_prints_compile_summary(editor_run, project_dir, capsys, monkeypatch):
     monkeypatch.setenv("BOTLAB_VERBOSE", "1")
-    assert main(["run", str(project_dir), "--no-server"]) == 0
+    assert main(["run", str(project_dir)]) == 0
     out = capsys.readouterr().out
     assert "plan:" in out
     assert "project" in out
 
 
-def test_run_verbose_summarizes_a_planless_project(modify_project_dir, capsys, monkeypatch):
+def test_run_verbose_summarizes_a_planless_project(editor_run, modify_project_dir, capsys, monkeypatch):
     monkeypatch.setenv("BOTLAB_VERBOSE", "1")
-    assert main(["run", str(modify_project_dir), "--no-server"]) == 0
+    assert main(["run", str(modify_project_dir)]) == 0
     out = capsys.readouterr().out
     assert "plan:" in out
     assert "project archive is written all the same" in out
