@@ -311,6 +311,41 @@ def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
         runner.wait()
 
 
+def test_native_runner_wait_outlives_a_run_that_failed_to_start(tmp_path):
+    """A Run on sources that do not start stops the old child and starts
+    none: the run is not over (the CLI stays up for the next Run, the page
+    shows the failure), and `wait` still ends with stop()."""
+    import threading
+
+    from botlab._native import NativeRunner, NativeRunnerStartError
+
+    project = _pendulum_project(tmp_path)
+    sources = {name: (project / name).read_text(encoding="utf-8") for name in ("main.py", "controller.py")}
+    announced = []
+    runner = NativeRunner(project)
+    runner.on_display = announced.append
+    try:
+        first = runner.start()
+        exited = []
+        waiter = threading.Thread(target=lambda: exited.append(runner.wait()))
+        waiter.start()
+        with pytest.raises(NativeRunnerStartError) as failed:
+            runner.restart({**sources, "controller.py": "def broken(:\n"})
+        assert failed.value.exit_code == 1
+        assert runner.display_url is None
+        waiter.join(timeout=0.5)
+        assert waiter.is_alive() and exited == []
+        second = runner.restart(sources)
+        assert second != first
+        waiter.join(timeout=0.5)
+        assert waiter.is_alive() and exited == []
+        assert announced == [first, second]
+    finally:
+        assert runner.stop() == 130
+    waiter.join(timeout=5.0)
+    assert exited == [130]
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",

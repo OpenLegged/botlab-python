@@ -127,7 +127,11 @@ class NativeRunner:
         # each restart) from whichever thread started the child.
         self.on_display: Callable[[str], None] | None = None
         self._lock = threading.Lock()
+        # Notified whenever the child changes: wait() blocks on it between a
+        # child stopped for a Run and the child a later Run starts.
+        self._changed = threading.Condition(self._lock)
         self._process: subprocess.Popen | None = None
+        self._stopped = False
         # Written under the lock, read without it: `display_url` answers a
         # page that polls while a restart holds the lock.
         self._display_url: str | None = None
@@ -167,7 +171,8 @@ class NativeRunner:
         return url
 
     def wait(self) -> int:
-        """Block until the runner exits on its own; returns its exit code."""
+        """Block until the runner exits on its own or :meth:`stop` is called;
+        returns the exit code of the child that ran last."""
         with self._lock:
             process = self._process
         if process is None:
@@ -175,6 +180,10 @@ class NativeRunner:
         while True:
             code = process.wait()
             with self._lock:
+                # The child that exited was stopped for a Run whose own child
+                # failed to start: the run is not over, the next Run starts one.
+                while self._process is None and not self._stopped:
+                    self._changed.wait()
                 current = self._process
             if current is None or current is process:
                 return code
@@ -185,8 +194,10 @@ class NativeRunner:
         """Interrupt the child and wait for it; its exit code, None if it had
         already exited. The scratch directory goes with it."""
         with self._lock:
+            self._stopped = True
             code = self._stop_locked()
             self._discard_overlay_locked()
+            self._changed.notify_all()
             return code
 
     def _start_locked(self, run_dir: Path, *, results_dir: Path | None) -> str:
@@ -211,6 +222,7 @@ class NativeRunner:
             text=True,
         )
         self._process = process
+        self._changed.notify_all()
         self._display_url = None
         seen = {"url": None, "eof": False}
 
