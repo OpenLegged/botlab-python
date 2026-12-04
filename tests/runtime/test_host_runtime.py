@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -42,6 +44,7 @@ class SpyPhysics:
 
     def __init__(self, stop_after=3):
         self.calls = []
+        self.resets = []
         self.applied = []
         self.observations = {"robot-1": [1.0, 2.0, 3.0]}
         self.stop_after = stop_after
@@ -63,11 +66,21 @@ class SpyPhysics:
     def qvel(self):
         return [0.0]
 
+    def actuator_force(self):
+        return [0.0]
+
     def should_stop(self):
         return self.control_steps >= self.stop_after
 
-    def reset(self):
+    def reset(self, placement="initial"):
         self.calls.append("reset")
+        self.resets.append(placement)
+
+    def set_drag(self, body_id, force, point):
+        self.calls.append(("drag", body_id, list(force), list(point)))
+
+    def place_body(self, body_id, offset):
+        self.calls.append(("place", body_id, list(offset)))
 
     def robot_observation(self, robot_id):
         self.calls.append(("observe", robot_id))
@@ -96,14 +109,24 @@ class SpyPhysics:
 
 
 class FakeDisplay:
+    """The display surface the session talks to, including the interactive
+    clock's half: queued browser commands, attached clients, JSON messages."""
+
     def __init__(self):
         self.frames = []
+        self.forces = []
         self.metrics = []
         self.overlays = []
         self.controls_hud = []
+        self.intro = []
+        self.messages = []
+        self.commands = []
+        self.replies = []
+        self.clients = 1
 
-    def broadcast(self, time_seconds, qpos, qvel):
+    def broadcast(self, time_seconds, qpos, qvel, actuator_force=None):
         self.frames.append((time_seconds, list(qpos), list(qvel)))
+        self.forces.append(None if actuator_force is None else list(actuator_force))
 
     def update_metrics(self, metrics):
         self.metrics.append(metrics)
@@ -116,6 +139,36 @@ class FakeDisplay:
 
     def update_controls_hud(self, items):
         self.controls_hud.append(items)
+
+    def poll_commands(self):
+        commands, self.commands = self.commands, []
+        return commands
+
+    @property
+    def client_count(self):
+        return self.clients
+
+    def send_json(self, message):
+        self.messages.append(message)
+
+    def publish_intro(self, message):
+        self.intro.append(message)
+
+    def reply(self, request_id, ok, error=None):
+        self.replies.append((request_id, ok, None if error is None else str(error)))
+
+    def send(self, command):
+        # Queued exactly the way the display server queues a browser frame:
+        # through the wire parser (every command gets an id, reset gets its
+        # placement, keys are sorted).
+        import json
+
+        from botlab._runtime import _display
+
+        self.commands.append(_display._parse_command(json.dumps(command)))
+
+    def states(self):
+        return [message for message in self.messages if message["type"] == "state"]
 
 
 def simple_plan(output=None):
@@ -187,6 +240,7 @@ class SessionPlanLoopTest(unittest.TestCase):
 
     def test_plan_loop_fill_step_payload_substeps_broadcast(self):
         display = FakeDisplay()
+        display.send({"type": "play", "playing": True})
         session, physics = self.make_session(display=display, physics_kwargs={"stop_after": 3})
         session.registerPolicyController(simple_plan())
         steps = session.run()
@@ -199,6 +253,8 @@ class SessionPlanLoopTest(unittest.TestCase):
         )
         self.assertEqual(len(display.frames), 3)
         self.assertEqual(display.frames[0], (0.0, [0.0, 0.0, 1.0], [0.0]))
+        # The runner's own actuator forces ride along every frame (the page's torque tiles).
+        self.assertEqual(display.forces, [[0.0], [0.0], [0.0]])
 
     def test_position_pd_output_routes_substep_view(self):
         class PdStub:
@@ -244,6 +300,42 @@ class SessionPlanLoopTest(unittest.TestCase):
         self.assertIsNone(ctrl)
         self.assertEqual(substep_pd["target"], [0.5])
         physics.compose_payloads.assert_called_once_with({"robot-1": ("pd", substep_pd)})
+
+    def test_plan_metrics_publish_scalar_node_outputs_every_step(self):
+        display = FakeDisplay()
+        session, _physics = self.make_session(display=display)
+        output = simple_plan()["output"]
+
+        def plan(metrics):
+            return {
+                "robot": "robot-1",
+                "nodes": [
+                    {"id": "c", "type": "obs-constant", "data": {"values": [1.0, 2.0]}},
+                    {"id": "speed", "type": "obs-constant", "data": {"values": [7.5]}},
+                    {"id": "sink", "type": "out-scope", "data": {}},
+                ],
+                "edges": [{"id": "e1", "source": "c", "target": "sink"}],
+                "output": output,
+                "metrics": metrics,
+            }
+
+        session.registerPolicyController(plan({"speed": {"nodeId": "speed", "outputSlot": 0}}))
+        session.run(max_control_steps=2)
+        self.assertEqual(display.metrics, [{"speed": 7.5}, {"speed": 7.5}])
+
+        # The browser's metric bindings only accept scalar node outputs.
+        for metrics, message in [
+            ({"c0": {"nodeId": "c", "outputSlot": 0}}, "must reference a scalar output"),
+            ({"ghost": {"nodeId": "ghost", "outputSlot": 0}}, 'Observed node "ghost" does not exist'),
+            ({"slot": {"nodeId": "speed", "outputSlot": 1}}, "must reference a scalar output"),
+            ({"bool": {"nodeId": "speed", "outputSlot": True}}, "must reference a scalar output"),
+            ({"extra": {"nodeId": "speed", "outputSlot": 0, "label": "x"}},
+             "only accepts nodeId and outputSlot"),
+        ]:
+            with self.subTest(metrics=metrics):
+                with self.assertRaises(ValueError) as ctx:
+                    session.registerPolicyController(plan(metrics))
+                self.assertIn(message, str(ctx.exception))
 
     def test_missing_policy_output_is_explicit(self):
         class NoOutputSource(ConstantSource):
@@ -438,7 +530,6 @@ class RunnerConfigurationTest(unittest.TestCase):
             ),
             mock.patch("botlab._runtime._host_runtime.PooledModelRuntime"),
             mock.patch("botlab._runtime._display.DisplayServer", return_value=display),
-            mock.patch("botlab._runtime.mujoco_scene.MujocoSceneProvider"),
             mock.patch.dict(os.environ, {"BOTLAB_DISPLAY": "1"}, clear=False),
         ):
             with self.assertRaisesRegex(RuntimeError, "main failed") as raised:
@@ -451,6 +542,346 @@ class RunnerConfigurationTest(unittest.TestCase):
         session.close.assert_called_once_with()
         display.stop.assert_called_once_with()
         self.assertEqual(os.getcwd(), original_directory)
+
+
+class PacerTest(unittest.TestCase):
+    @staticmethod
+    def _busy(seconds):
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            pass
+
+    def test_pacer_keeps_the_control_period_on_short_waits(self):
+        # macOS time.sleep overshoots a 20 ms wait by ~5-7 ms; the spin tail
+        # keeps 50 Hz at 50 Hz (allow 1 ms of slack per step for the scheduler).
+        pacer = _host_runtime._Pacer(50)
+        started = time.perf_counter()
+        for _ in range(20):
+            pacer.wait()
+        elapsed = time.perf_counter() - started
+        self.assertGreaterEqual(elapsed, 20 * 0.020)
+        self.assertLess(elapsed, 20 * 0.020 + 0.020)
+
+    def test_step_work_counts_toward_its_period(self):
+        # 2 ms of work between waits still make a 20 ms step, not 22 ms.
+        pacer = _host_runtime._Pacer(50)
+        started = time.perf_counter()
+        for _ in range(20):
+            self._busy(0.002)
+            pacer.wait()
+        elapsed = time.perf_counter() - started
+        self.assertGreaterEqual(elapsed, 20 * 0.020)
+        self.assertLess(elapsed, 20 * 0.020 + 0.020)
+
+    def test_a_stall_re_anchors_instead_of_catching_up(self):
+        pacer = _host_runtime._Pacer(50)
+        pacer.wait()
+        self._busy(0.100)
+        started = time.perf_counter()
+        pacer.wait()
+        # No burst after the stall: a full period, not the overdue one.
+        self.assertGreaterEqual(time.perf_counter() - started, 0.020 - 0.001)
+
+
+class InteractiveDisplayClockTest(unittest.TestCase):
+    """``botlab run --native`` with a browser attached: the loop waits for the
+    page, paces itself to control_hz and applies browser commands between
+    steps. A step cap marks a batch run that never enters this mode."""
+
+    def tearDown(self):
+        botlab_host.set_runtime_session(None)
+        botlab_host.project_state().reset()
+
+    def _wait_until(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.fail("condition not reached in time")
+
+    def test_clock_waits_for_the_page_and_applies_commands_between_steps(self):
+        botlab_host.project_state().reset("/project")
+        botlab_host.declareProject(
+            "p", 50, 200, {"gain": {"default": 1.0, "range": [0.0, 5.0]}}
+        )
+        display = FakeDisplay()
+        display.clients = 0
+        physics = SpyPhysics(stop_after=6)
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        botlab_host.set_runtime_session(session)
+        session.registerPolicyController(simple_plan())
+        result = []
+        worker = threading.Thread(target=lambda: result.append(session.run()), daemon=True)
+        worker.start()
+        try:
+            # No page yet: the clock holds and nothing steps.
+            time.sleep(0.1)
+            self.assertEqual(physics.control_steps, 0)
+            self.assertEqual(display.frames, [])
+
+            # The page attaches but has not sent play yet: still held.
+            display.clients = 1
+            time.sleep(0.1)
+            self.assertEqual(physics.control_steps, 0)
+            self.assertEqual(display.frames, [])
+
+            # First play: the clock starts and says so.
+            display.send({"type": "play", "id": "start", "playing": True})
+            self._wait_until(lambda: ("start", True, None) in display.replies)
+            self._wait_until(lambda: physics.control_steps >= 1)
+            self.assertEqual(
+                display.states()[0], {"type": "state", "playing": True, "step": 0, "time": 0.0}
+            )
+
+            # Pause: steps stop, the ack arrives, the state flips.
+            display.send({"type": "play", "id": "p1", "playing": False})
+            self._wait_until(lambda: ("p1", True, None) in display.replies)
+            paused_at = physics.control_steps
+            time.sleep(0.1)
+            self.assertEqual(physics.control_steps, paused_at)
+            self.assertEqual(display.states()[-1]["playing"], False)
+
+            # Parameter edits land without a step; range checks still apply.
+            display.send({"type": "parameter", "id": "pa1", "name": "gain", "value": 2.5})
+            self._wait_until(lambda: ("pa1", True, None) in display.replies)
+            self.assertEqual(botlab_host.parameter("gain"), 2.5)
+            display.send({"type": "parameter", "id": "pa2", "name": "gain", "value": 9.0})
+            self._wait_until(lambda: any(reply[0] == "pa2" for reply in display.replies))
+            rejected = [reply for reply in display.replies if reply[0] == "pa2"]
+            self.assertEqual(len(rejected), 1)
+            self.assertFalse(rejected[0][1])
+            self.assertIn("outside its range", rejected[0][2])
+            self.assertEqual(botlab_host.parameter("gain"), 2.5)
+
+            # Forwarded keys reach the custom-controller input surface.
+            display.send({"type": "keys", "pressed": ["KeyW", "Space"]})
+            self._wait_until(lambda: session.key_pressed("KeyW"))
+            self.assertTrue(botlab_host.keyPressed("KeyW"))
+            self.assertTrue(botlab_host.keyPressed("Space"))
+            self.assertFalse(botlab_host.keyPressed("KeyA"))
+
+            # Reset while paused: the reset pose goes out at once, no step.
+            resets_before = physics.calls.count("reset")
+            frames_before = len(display.frames)
+            display.send({"type": "reset", "id": "r1"})
+            self._wait_until(lambda: ("r1", True, None) in display.replies)
+            self._wait_until(
+                lambda: physics.calls.count("reset") > resets_before
+                and len(display.frames) > frames_before
+            )
+            self.assertEqual(display.frames[-1][0], 0.0)
+            self.assertEqual(physics.control_steps, paused_at)
+            self.assertEqual(display.states()[-1], {"type": "state", "playing": False, "step": 0, "time": 0.0})
+
+            # Resume: the run continues from the reset and ends at the cap.
+            display.send({"type": "play", "playing": True})
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result[0] + paused_at, 6)
+            self.assertEqual(display.states()[-1]["playing"], True)
+            stats = [message for message in display.messages if message["type"] == "stats"]
+            self.assertGreater(len(stats), 0)
+            self.assertEqual(set(stats[-1]), {"type", "step", "fps", "realTimeFactor"})
+        finally:
+            display.clients = 1
+            display.send({"type": "play", "playing": True})
+            worker.join(timeout=5)
+
+    def test_clock_holds_again_when_the_viewer_leaves(self):
+        display = FakeDisplay()
+        physics = SpyPhysics(stop_after=4)
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        session.registerPolicyController(simple_plan())
+        display.send({"type": "play", "playing": True})
+        result = []
+        worker = threading.Thread(target=lambda: result.append(session.run()), daemon=True)
+        worker.start()
+        try:
+            self._wait_until(lambda: physics.control_steps >= 1)
+            display.clients = 0
+            self._wait_until(lambda: display.states()[-1]["playing"] is False)
+            left_at = physics.control_steps
+            time.sleep(0.1)
+            self.assertEqual(physics.control_steps, left_at)
+            display.clients = 1
+            self._wait_until(lambda: display.states()[-1]["playing"] is True)
+        finally:
+            display.clients = 1
+            worker.join(timeout=10)
+        self.assertEqual(result, [4])
+
+    def test_a_completed_run_holds_until_the_browser_replays(self):
+        """end_after_steps completes a run: the browser is told the clock
+        stopped and stays in charge — play replays from the initial state."""
+        display = FakeDisplay()
+        physics = SpyPhysics(stop_after=5)
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        session.registerPolicyController(simple_plan())
+        session._run_step_limit = lambda parameters: 3
+        display.send({"type": "play", "playing": True})
+        result = []
+        worker = threading.Thread(target=lambda: result.append(session.run()), daemon=True)
+        worker.start()
+        try:
+            self._wait_until(
+                lambda: display.states()
+                and display.states()[-1]["playing"] is False
+                and physics.control_steps == 3
+            )
+            time.sleep(0.1)
+            self.assertEqual(physics.control_steps, 3)
+
+            resets_before = physics.calls.count("reset")
+            display.send({"type": "play", "id": "replay", "playing": True})
+            self._wait_until(lambda: ("replay", True, None) in display.replies)
+            self._wait_until(lambda: physics.calls.count("reset") > resets_before)
+            self.assertTrue(display.states()[-1]["playing"])
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+            # Two more steps after the replay, then the spy's own stop ends the run.
+            self.assertEqual(result, [2])
+        finally:
+            worker.join(timeout=5)
+
+    def test_step_capped_runs_never_enter_the_interactive_clock(self):
+        display = FakeDisplay()
+        display.clients = 0
+        display.send({"type": "play", "playing": False})
+        physics = SpyPhysics(stop_after=10)
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        session.registerPolicyController(simple_plan())
+        self.assertEqual(session.run(3), 3)
+        self.assertEqual(len(display.frames), 3)
+        self.assertEqual(display.messages, [])
+        self.assertEqual(display.replies, [])
+        self.assertEqual(display.commands, [{"id": None, "type": "play", "playing": False}])
+
+    def test_forwarded_input_reaches_the_physics_and_the_input_snapshot(self):
+        """The presentation page forwards raw device state; the runner owns the
+        semantics: drag/place hit the physics, pads reach the input surface,
+        reset carries its placement."""
+        display = FakeDisplay()
+        physics = SpyPhysics(stop_after=20)
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        botlab_host.set_runtime_session(session)
+        session.registerPolicyController(simple_plan())
+        display.send({"type": "play", "playing": True})
+        worker = threading.Thread(target=lambda: session.run(), daemon=True)
+        worker.start()
+        try:
+            self._wait_until(lambda: physics.control_steps >= 1)
+            # Paused, so the placement lands between steps like the browser's.
+            display.send({"type": "play", "id": "pause", "playing": False})
+            self._wait_until(lambda: ("pause", True, None) in display.replies)
+            pad = {
+                "id": "pad", "index": 0, "connected": True, "axes": [0, -1, 0, 0],
+                "buttons": [{"pressed": True, "value": 1}],
+            }
+            display.send({"type": "gamepad", "pads": [pad]})
+            display.send({"type": "touch", "active": True, "pressed": ["accelerator", "turnLeft"]})
+            display.send({"type": "drag", "bodyID": 1, "force": [0, 0, 5], "point": [0.1, 0.2, 0.3]})
+            frames_before = len(display.frames)
+            display.send({"type": "place", "bodyID": 1, "offset": [0.5, 0, 0]})
+            self._wait_until(lambda: ("place", 1, [0.5, 0.0, 0.0]) in physics.calls)
+            self.assertIn(("drag", 1, [0.0, 0.0, 5.0], [0.1, 0.2, 0.3]), physics.calls)
+            # Held clock: the moved pose reaches the page without a step.
+            self._wait_until(lambda: len(display.frames) == frames_before + 1)
+            self.assertTrue(botlab_host.gamepadPressed(0, 0))
+            self.assertFalse(botlab_host.gamepadPressed(0, 1))
+            self.assertAlmostEqual(botlab_host.gamepadAxis(0, 1), -1.0)
+            self.assertTrue(all(reply[1] for reply in display.replies if reply[0] is not None))
+
+            display.send({"type": "reset", "id": "respawn", "placement": "nearby"})
+            self._wait_until(lambda: ("respawn", True, None) in display.replies)
+            self._wait_until(lambda: "nearby" in physics.resets)
+            # A reset without a placement is the initial pose.
+            display.send({"type": "reset"})
+            self._wait_until(lambda: physics.resets.count("initial") >= 1)
+        finally:
+            display.send({"type": "play", "playing": True})
+            worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+
+    def test_registration_and_steps_publish_what_the_page_renders_from(self):
+        """commandNodes at registration (HUD, claimed keys, touch buttons);
+        readback per step when it changes, as an intro frame so a page attached
+        while the robot idles still learns the current values; claimedKeys as
+        Python queries keys."""
+        botlab_host.project_state().reset("/project")
+        botlab_host.declareProject(
+            "p", 50, 200, {"forward": {"default": 0.5, "range": [-1.0, 1.0]}}
+        )
+        display = FakeDisplay()
+        physics = SpyPhysics(stop_after=12)
+        registry = {**FAKE_REGISTRY, "obs-commands": ConstantSource}
+        session = _host_runtime.LocalRuntimeSession(
+            physics, display=display, registry=registry
+        )
+        self.addCleanup(session.close)
+        botlab_host.set_runtime_session(session)
+        command_node = {
+            "id": "cmd", "type": "obs-commands",
+            "data": {"dim": 1, "values": [0.0], "commandMode": "keyboard",
+                     "parameterNames": ["forward"]},
+        }
+        plan = simple_plan()
+        plan["nodes"].insert(0, command_node)
+        session.registerPolicyController(plan)
+        # The page gets the nodes as registered: imuSensors is resolved once
+        # at plan load (mujocoPolicyController.parseNode), as in the browser.
+        self.assertEqual(display.intro, [{
+            "type": "commandNodes",
+            "plans": [{"owner": None, "nodes": [
+                {**command_node, "data": {**command_node["data"], "imuSensors": False}}
+            ]}],
+        }])
+
+        from botlab._runtime import _command_input
+
+        # The command vector is read before the step counter advances: steps
+        # 1-2 report 0.5, step 3 onward 1.0.
+        physics.fill_observations = lambda executor, last_action=None, parameters=None: (
+            _command_input.report_command_readback(
+                "cmd", command_node["data"], [0.5 if physics.control_steps < 2 else 1.0]
+            )
+        )
+        display.send({"type": "play", "playing": True})
+        worker = threading.Thread(target=lambda: session.run(), daemon=True)
+        worker.start()
+
+        def readbacks():
+            return [message for message in display.intro if message["type"] == "readback"]
+
+        try:
+            self._wait_until(lambda: len(readbacks()) == 2)
+            # Unchanged readback is not resent: the page's reportCommand contract.
+            self.assertEqual(readbacks(), [
+                {"type": "readback", "values": {"forward": 0.5}},
+                {"type": "readback", "values": {"forward": 1.0}},
+            ])
+            display.send({"type": "keys", "pressed": ["KeyW"]})
+            self._wait_until(lambda: botlab_host.keyPressed("w"))
+            self._wait_until(lambda: len(display.intro) == 4)
+            self.assertEqual(display.intro[-1], {"type": "claimedKeys", "codes": ["KeyW"]})
+        finally:
+            worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
 
 
 class PooledModelRuntimePathTest(unittest.TestCase):
@@ -714,6 +1145,38 @@ class SessionGroupLoopTest(unittest.TestCase):
             first_cycle,
             ["fill", "fill", ("step", 4, [1.0, 2.0, 9.0, 8.0], None), "after"],
         )
+
+    def test_group_merges_controller_metrics_and_refuses_duplicate_names(self):
+        _declare_two_robots()
+        display = FakeDisplay()
+        session, _physics = self.make_session(display=display)
+
+        def plan(robot_id, metrics):
+            entry = _group_plan(robot_id, [1.0, 2.0])
+            entry["nodes"].append({"id": "m", "type": "obs-constant", "data": {"values": [len(robot_id)]}})
+            entry["metrics"] = metrics
+            return entry
+
+        session.registerPolicyController({
+            "version": 1,
+            "controllers": [
+                plan("first", {"a": {"nodeId": "m", "outputSlot": 0}}),
+                plan("second", {"b": {"nodeId": "m", "outputSlot": 0}}),
+            ],
+        })
+        session.run(max_control_steps=1)
+        self.assertEqual(display.metrics, [{"a": 5.0, "b": 6.0}])
+
+        # Two robots feeding one project metric would be ambiguous on the wire.
+        with self.assertRaises(ValueError) as ctx:
+            session.registerPolicyController({
+                "version": 1,
+                "controllers": [
+                    plan("first", {"a": {"nodeId": "m", "outputSlot": 0}}),
+                    plan("second", {"a": {"nodeId": "m", "outputSlot": 0}}),
+                ],
+            })
+        self.assertIn('Multiple controllers publish metric "a"', str(ctx.exception))
 
     def test_group_scopes_observation_bindings(self):
         _declare_two_robots()

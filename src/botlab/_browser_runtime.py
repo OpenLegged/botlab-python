@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -16,13 +17,27 @@ from pathlib import Path, PurePosixPath
 
 from . import __version__
 from ._errors import BotLabError
-from ._ui_sync import localize_index_html
 
 MANIFEST = "botlab-browser-runtime.json"
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 10000
 _EXCLUDED = {"d", "models", "templates"}
+_ANALYTICS_BLOCK = re.compile(
+    r"[ \t]*<!-- Analytics: Umami -->[^\n]*\n[ \t]*<script[^>]*></script>\n?"
+    r"|[ \t]*<!-- 百度自动推送[^\n]*-->\n[ \t]*<script>.*?</script>\n?",
+    re.S,
+)
+
+
+def localize_index_html(html: str) -> str:
+    """The editor's local-project mode: strip the hosted analytics and flag
+    ``BOTLAB_LOCAL_PROJECT``; applied when the archive is written, so the
+    cached runtime already carries it and the server reads it as is."""
+    html = _ANALYTICS_BLOCK.sub("", html)
+    if "BOTLAB_LOCAL_PROJECT" not in html:
+        html = html.replace("</head>", "<script>window.BOTLAB_LOCAL_PROJECT=true</script></head>", 1)
+    return html
 
 
 def browser_runtime_url() -> str | None:
@@ -145,7 +160,7 @@ def _validate_manifest(raw: bytes) -> dict[str, dict]:
     return files
 
 
-def _validate_cache(path: Path) -> bool:
+def browser_runtime_cache_valid(path: Path) -> bool:
     try:
         if path.is_symlink() or (path / MANIFEST).is_symlink():
             return False
@@ -267,6 +282,6 @@ def fetch_browser_runtime(*, url: str | None = None, archive: Path | None = None
 
 def ensure_browser_runtime() -> Path:
     target = browser_runtime_cache_dir()
-    if _validate_cache(target):
+    if browser_runtime_cache_valid(target):
         return target
     return fetch_browser_runtime()

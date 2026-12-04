@@ -29,9 +29,8 @@
 ## 2. 安装 / 更新
 
 - 源：PyPI `botlab-python>=0.4.1`（`control` 子命令已随正式版发布）；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
-- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**：UI 快照（`src/botlab/ui`）是
-  生成产物不进 git，否则构建钩子拒绝出包。CLI 控制用不到 UI，此为官方支持用法。
-- 本地 checkout 若含 `src/botlab/ui`，可直接从该目录安装（同一提交、免开关、保留 UI，严格更优）。
+- wheel 不带 UI（编辑器是独立的浏览器 runtime 归档，CLI 控制用不到），git 源与本地 checkout
+  都可直接 `pip install` / `uv build`，无需任何前置产物。
 - 安装带 `serve` extra（中间件需要 aiohttp）：`pip install "botlab-python[serve]"`；
   控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报
   `missing_dependency`（exit 2），按提示补装即可。
@@ -98,8 +97,6 @@ botlab control state --json
 - `serve` 报 `missing_dependency` → 缺 serve extra，按第 2 步补装 aiohttp；
 - 中间件重启后旧命令全部被拒 → 实例身份（instance_id）已更换，属预期；重新配对即可，
   不要重放旧 session / episode / request ID；
-- CLI 安装报 `src/botlab/ui is missing` → git 源缺 UI 快照，安装命令加前缀
-  `BOTLAB_ALLOW_MISSING_UI=1`；
 - 端口相关报错 → 先 `lsof -nP -iTCP:8776` 查占用再决定，不要直接换端口。
 
 协议与托管背景见 [control-protocol.md](control-protocol.md) 与 [control-hosting.md](control-hosting.md)。

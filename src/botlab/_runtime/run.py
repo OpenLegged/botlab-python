@@ -11,7 +11,10 @@ without it the loop runs until the physics adapter stops it.
 
 import os
 import runpy
+import signal
 import sys
+import threading
+import time
 
 
 def _require_runtime():
@@ -19,6 +22,21 @@ def _require_runtime():
 
     probe = probe_runtime_deps()
     require_runtime_deps(probe.available, probe.missing)
+
+
+def _follow_parent(poll_seconds: float = 0.5) -> None:
+    """Under ``botlab run --native`` the CLI owns this runner and interrupts it
+    on Ctrl+C. A CLI that dies without the chance (SIGKILL) would leave the
+    runner holding its display socket: a daemon thread notices the parent is
+    gone and interrupts the main thread the way Ctrl+C would."""
+    parent = os.getppid()
+
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(poll_seconds)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=watch, name="botlab-parent-watch", daemon=True).start()
 
 
 def _parse_args(argv):
@@ -289,8 +307,8 @@ def main(argv=None):
 
         if os.environ.get("BOTLAB_DISPLAY", "").strip() not in ("", "0"):
             from ._display import DisplayServer
-            from .mujoco_scene import MujocoSceneProvider
 
+            _follow_parent()
             display = DisplayServer(
                 metadata={
                     "project": manifest["name"],
@@ -300,9 +318,6 @@ def main(argv=None):
                     "qvelDim": int(physics.data.qvel.shape[0]),
                 },
                 port=_display_port(os.environ),
-                scene_provider=MujocoSceneProvider(
-                    physics.model, physics.data, physics._mujoco, manifest["name"]
-                ),
             )
             display.start()
             print(

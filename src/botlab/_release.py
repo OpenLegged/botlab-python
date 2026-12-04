@@ -19,7 +19,7 @@ outside it.
     release.zip = 项目包 + 根级 compiled.json（{ manifest, compiledController }，由归档自己的文本编译得到）
 
 发布只要求工程能在编辑器里跑：``Signal.action(modify=...)`` 这类逐帧 Python 编译不出计划，
-项目包照样出；需要计划的读取端（独立站点、``/embed.html`` 预览）明确拒绝，不静默降级。
+项目包照样出；需要计划的读取端（独立站点）明确拒绝，不静默降级。
 
 ``compiled.json`` 不在清单的 ``files`` 里：工程目录 walker 在根级跳过它，所以把 release.zip
 解回工程目录再 build 一次，``files`` 与 ``project_digest`` 都不变。没有 ``revision`` 键——
@@ -225,7 +225,7 @@ def _inventory_entry(path: str, data: bytes, used_resource_ids: set[str]) -> dic
 
 
 def _workspace_archive(
-    project: LoadedProject, *, compression: str, compiled_bytes: bytes | None = None
+    project: LoadedProject, *, compiled_bytes: bytes | None = None
 ) -> tuple[bytes, list[dict]]:
     """The ``botlab-project`` v1 archive bytes and the manifest's asset entries.
 
@@ -273,15 +273,15 @@ def _workspace_archive(
         "assetBase": WORKSPACE_ASSET_BASE,
         "assetPaths": sorted(assets),
     }
-    stored = compression == "stored"
-    method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
     entries: list[tuple[str, bytes, int]] = [
-        (WORKSPACE_ARCHIVE_MANIFEST, json.dumps(manifest, indent=2).encode("utf-8"), method)
+        (WORKSPACE_ARCHIVE_MANIFEST, json.dumps(manifest, indent=2).encode("utf-8"), zipfile.ZIP_DEFLATED)
     ]
     if compiled_bytes is not None:
-        entries.append((COMPILED_PLAN_ENTRY, compiled_bytes, method))
-    entries.extend((path, project.files[path].encode("utf-8"), method) for path in sorted(project.files))
-    entries.extend((path, data, method) for path, data in sorted(assets.items()))
+        entries.append((COMPILED_PLAN_ENTRY, compiled_bytes, zipfile.ZIP_DEFLATED))
+    entries.extend(
+        (path, project.files[path].encode("utf-8"), zipfile.ZIP_DEFLATED) for path in sorted(project.files)
+    )
+    entries.extend((path, data, zipfile.ZIP_DEFLATED) for path, data in sorted(assets.items()))
     if len(entries) > MAX_PROJECT_ARCHIVE_ENTRIES:
         raise BotLabError(
             f"Project archive has {len(entries)} entries; the editor accepts at most "
@@ -317,11 +317,7 @@ def _compiled_plan(project: LoadedProject) -> tuple[dict, bytes] | None:
     return compiled, data
 
 
-def _package(
-    project: LoadedProject, *, compression: str, plan: tuple[dict, bytes] | None, compiled_json: bool
-) -> bytes:
-    if compression not in ("deflate", "stored"):
-        raise BotLabError(f"archive compression must be 'deflate' or 'stored', got {compression!r}")
+def _package(project: LoadedProject, *, plan: tuple[dict, bytes] | None, compiled_json: bool) -> bytes:
     if "panels" in project.manifest:
         from ._host import validate_project_panels
 
@@ -330,9 +326,7 @@ def _package(
     # ``plan`` is the project's compiled plan whether or not it is written:
     # the model-call names it declares are validated on every package, so a
     # project archive catches the same faults as its release.zip.
-    archive, listed = _workspace_archive(
-        project, compression=compression, compiled_bytes=plan[1] if compiled_json else None
-    )
+    archive, listed = _workspace_archive(project, compiled_bytes=plan[1] if compiled_json else None)
     _validate_onnx_assets(listed, None if plan is None else plan[0])
     if not 0 < len(archive) <= MAX_PYTHON_RELEASE_PACKAGE_BYTES:
         raise BotLabError(
@@ -342,28 +336,22 @@ def _package(
     return archive
 
 
-def create_project_archive(project: LoadedProject, *, compression: str = "deflate") -> bytes:
+def create_project_archive(project: LoadedProject) -> bytes:
     """Build the ``botlab-project`` v1 project archive for a loaded project.
 
     Sources and assets only — the same package the editor's save and publish
     write, with no compiled plan. A project whose action hook needs a live
     runtime (``modify=...`` or a custom ``Controller``) packages the same way;
-    the readers that need a plan (standalone site, ``/embed.html`` preview)
-    refuse the release, never the package.
-
-    ``compression`` picks the zip method: ``"deflate"`` for archives written
-    to disk (``botlab build``) and ``"stored"`` for the debug server, which
-    rebuilds in memory on every source change and cares about build latency,
-    not package size.
+    the readers that need a plan (standalone site) refuse the release, never
+    the package.
     """
-    return _package(project, compression=compression, plan=_compiled_plan(project), compiled_json=False)
+    return _package(project, plan=_compiled_plan(project), compiled_json=False)
 
 
-def create_release_zip(project: LoadedProject, *, compression: str = "deflate") -> bytes:
+def create_release_zip(project: LoadedProject) -> bytes:
     """Build ``release.zip``: the project archive plus its compiled plan as the
     root ``compiled.json`` — the one thing the embed runtime fetches (the
-    standalone site, the ``/embed.html`` preview, the debug loop's
-    ``/release.zip``), assembled here and never uploaded anywhere.
+    standalone site), assembled here and never uploaded anywhere.
 
     A project without a plan is refused by name: the embed runtime has no
     Python. Its project archive still imports into the editor.
@@ -374,9 +362,9 @@ def create_release_zip(project: LoadedProject, *, compression: str = "deflate") 
             "Project archive carries no compiled plan (no compiled.json): this project runs "
             "live Python (Signal.action(modify=...) or a custom Controller.step()), which the "
             "embed runtime cannot execute. `botlab build` writes its project archive for the "
-            "BotLab editor; a site or an /embed.html preview needs a plan."
+            "BotLab editor; a site needs a plan."
         )
-    return _package(project, compression=compression, plan=plan, compiled_json=True)
+    return _package(project, plan=plan, compiled_json=True)
 
 
 # ── ONNX validation ────────────────────────────────────────────────────────────────────────────
@@ -399,10 +387,9 @@ def _model_graph_facts(onnx, data: bytes, resource_id: str, digest: str | None):
     """Parse the model once per content digest: (input names, output names).
 
     The parse plus the external-weights check are the expensive part of
-    validation (a full protobuf read); the debug server rebuilds packages on
-    every source change, so successful facts are memoized by the digest the
-    package entry already computed. Faults are never memoized — they raise
-    again on the next build until the bytes change.
+    validation (a full protobuf read); successful facts are memoized by the
+    digest the package entry already computed. Faults are never memoized —
+    they raise again on the next build until the bytes change.
     """
     if digest is not None and digest in _GRAPH_FACTS_BY_DIGEST:
         return _GRAPH_FACTS_BY_DIGEST[digest]

@@ -162,7 +162,7 @@ def test_cli_headless_runs_custom_controller_without_viewer(tmp_path: Path):
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
 )
-def test_cli_native_runs_custom_controller_through_the_viewer_path(tmp_path, monkeypatch, capsys):
+def test_cli_native_runs_custom_controller_through_the_editor_path(tmp_path, monkeypatch, capsys):
     """`--native` loads the project through the offline packager before spawning the
     runner. A custom Controller must pass that load (no plan, still loadable) and the
     runner must then execute it live, exactly like `--headless`."""
@@ -173,7 +173,7 @@ def test_cli_native_runs_custom_controller_through_the_viewer_path(tmp_path, mon
     ui_dir = scratch / "ui"
     ui_dir.mkdir(parents=True)
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ui_snapshot_dir", lambda: ui_dir)
+    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
     monkeypatch.setenv("BOTLAB_STEPS", "3")
     monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(scratch / "browser-cache"))
     project = tmp_path / "project"
@@ -188,8 +188,20 @@ def test_cli_native_runs_custom_controller_through_the_viewer_path(tmp_path, mon
                  "--host", "127.0.0.1", "--port", "0"]) == 0
     captured = capsys.readouterr()
     assert "running natively" in captured.out
+    assert "Editor:" in captured.out
+    assert "embed.html" not in captured.out
     assert "completed 3 control steps" in captured.err
     assert not (scratch / "browser-cache").exists()
+
+
+def test_native_refuses_a_non_loopback_host(project_dir, capsys):
+    """The editor drives the runner over a loopback-only socket; a LAN bind
+    would serve a page that can never reach it."""
+    from botlab._cli import main
+
+    assert main(["run", str(project_dir), "--native", "--no-server", "--host", "0.0.0.0"]) != 0
+    captured = capsys.readouterr()
+    assert "--native requires --host 127.0.0.1 or localhost" in captured.err
 
 
 @pytest.mark.skipif(
@@ -202,6 +214,60 @@ def test_native_run_rejects_nonexistent_robot_source(tmp_path: Path):
     result = _run_native(project, "BOTLAB_STEPS=3")
     assert result.returncode != 0
     assert "was not found" in (result.stderr + result.stdout)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
+    """The editor's Run: a new child on a new display socket, while `wait`
+    keeps waiting instead of reporting the exit the restart caused."""
+    import threading
+
+    from botlab._native import NativeRunner
+
+    project = _pendulum_project(tmp_path)
+    announced = []
+    runner = NativeRunner(project)
+    runner.on_display = announced.append
+    try:
+        first = runner.start()
+        assert runner.display_url == first
+        exited = []
+        waiter = threading.Thread(target=lambda: exited.append(runner.wait()))
+        waiter.start()
+        second = runner.restart()
+        assert second != first
+        assert runner.display_url == second
+        assert announced == [first, second]
+        waiter.join(timeout=0.5)
+        assert exited == []
+    finally:
+        assert runner.stop() == 130  # the runner's own SIGINT exit code
+    waiter.join(timeout=5.0)
+    assert exited == [130]
+    assert runner.display_url is None
+    with pytest.raises(RuntimeError, match="not running"):
+        runner.wait()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_native_runner_reports_a_child_that_fails_to_start(tmp_path):
+    from botlab._native import NativeRunner
+    from botlab._server import NativeRunnerStartError
+
+    project = _pendulum_project(tmp_path)
+    (project / "controller.py").write_text("def broken(:\n", encoding="utf-8")
+    runner = NativeRunner(project)
+    with pytest.raises(NativeRunnerStartError) as error:
+        runner.start()
+    assert error.value.exit_code not in (0, None)
+    assert "SyntaxError" in error.value.log
+    assert runner.display_url is None
 
 
 def _declare_observation(project: Path, body: str) -> Path:
@@ -247,12 +313,6 @@ def test_native_run_rejects_an_observation_body_missing_from_the_model(tmp_path:
     assert "completed" not in result.stderr
 
 
-def _ui_snapshot_present() -> bool:
-    from botlab._server import ui_snapshot_dir
-
-    return (ui_snapshot_dir() / "index.html").is_file()
-
-
 def test_run_execution_flags_parse(project_dir):
     from botlab._cli import build_parser
 
@@ -279,38 +339,127 @@ BOTLAB_CHECKOUT = Path(os.environ.get("BOTLAB_CHECKOUT", REPO_ROOT.parent / "Bot
 MICRODUCK_TEMPLATE = BOTLAB_CHECKOUT / "public/templates/microduck"
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("mujoco") is None
-    or not _ui_snapshot_present()
-    or not MICRODUCK_TEMPLATE.is_dir(),
-    reason="runtime extras, UI snapshot, or the botlab checkout missing",
-)
-def test_cli_run_native_flag_serves_viewer(tmp_path):
-    # A PolicyController project: the CLI compile contract (main.py runs
-    # offline to capture the plan) only accepts compilable controllers.
-    # `botlab run` mints botlab.identity.json in the project folder: copy the
-    # shared checkout's template rather than run it in place.
+def _microduck_copy(tmp_path: Path) -> Path:
+    """`botlab run` mints botlab.identity.json in the project folder: copy the
+    shared checkout's template rather than run it in place."""
     project = tmp_path / "microduck"
     shutil.copytree(MICRODUCK_TEMPLATE, project)
-    result = subprocess.run(
+    return project
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None or not MICRODUCK_TEMPLATE.is_dir(),
+    reason="runtime extras or the botlab checkout missing",
+)
+def test_cli_run_native_flag_serves_the_editor(tmp_path, monkeypatch, capsys):
+    """A PolicyController project through the CLI: the native run serves the
+    cached editor runtime, reports the editor and stream links (never an
+    embed URL) and the step-capped runner completes without a browser."""
+    from botlab import _native
+    from botlab._cli import main
+
+    ui_dir = tmp_path / "runtime"
+    ui_dir.mkdir()
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setenv("BOTLAB_STEPS", "30")
+
+    project = _microduck_copy(tmp_path)
+    assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 0
+    captured = capsys.readouterr()
+    assert "is running natively" in captured.out
+    assert "  ➜  Editor: http://127.0.0.1:" in captured.out
+    assert "  ➜  Stream: ws://127.0.0.1:" in captured.out
+    assert "embed.html" not in captured.out + captured.err
+    assert "completed 30 control steps" in captured.err
+
+
+def test_runner_follows_a_cli_that_dies():
+    """A SIGKILLed CLI cannot stop its runner: the runner sees the parent go
+    and exits as on Ctrl+C instead of keeping its display socket."""
+    import signal
+    import time
+
+    child = (
+        "import os, time\n"
+        "from botlab._runtime.run import _follow_parent\n"
+        "_follow_parent(poll_seconds=0.1)\n"
+        "print(os.getpid(), flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    # The throwaway parent exits once the child has armed its watch.
+    parent = subprocess.run(
         [
             sys.executable,
-            "-m",
-            "botlab._cli",
-            "run",
-            str(project),
-            "--native",
-            "--no-browser",
-            "--port",
-            "0",
+            "-c",
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            f"{child!r}], stdout=subprocess.PIPE, text=True)\n"
+            "print(child.stdout.readline(), end='', flush=True)\n",
         ],
         capture_output=True,
         text=True,
-        timeout=180,
-        env={**os.environ, "BOTLAB_STEPS": "30"},
+        timeout=60,
     )
-    combined = result.stdout + result.stderr
-    assert result.returncode == 0, combined
-    assert "is running natively" in combined
-    assert "embed.html?ws=" in combined
-    assert "completed 30 control steps" in combined
+    assert parent.returncode == 0, parent.stderr
+    pid = int(parent.stdout)
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        pytest.fail("the runner outlived its parent")
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None or not MICRODUCK_TEMPLATE.is_dir(),
+    reason="runtime extras or the botlab checkout missing",
+)
+def test_cli_native_stops_the_runner_on_sigterm(tmp_path, monkeypatch, capsys):
+    """`kill <cli>` is Ctrl+C without a terminal: the CLI stops its runner on
+    the way down instead of leaving it holding the display socket."""
+    import re
+    import signal
+    import socket
+    import threading
+
+    from botlab import _native
+    from botlab._cli import main
+
+    ui_dir = tmp_path / "runtime"
+    ui_dir.mkdir()
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    announced = threading.Event()
+    announce = _native.NativeRunner._announce
+
+    def announce_then_signal(self, url):
+        announce(self, url)
+        announced.set()
+
+    monkeypatch.setattr(_native.NativeRunner, "_announce", announce_then_signal)
+
+    def terminate():
+        assert announced.wait(timeout=120)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    threading.Thread(target=terminate, daemon=True).start()
+    try:
+        project = _microduck_copy(tmp_path)
+        assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    captured = capsys.readouterr()
+    assert "stopping the native run" in captured.err
+    port = int(re.search(r"Stream: ws://127\.0\.0\.1:(\d+)/", captured.out).group(1))
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
