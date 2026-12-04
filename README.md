@@ -457,7 +457,8 @@ dropped silently. OS junk (`.DS_Store`, `._*` AppleDouble, `Thumbs.db`,
 directories the editor skips (`.git`, `.hg`, `.svn`, `.botlab`, `__MACOSX`,
 `__pycache__`, `node_modules`, `tmp`, `.venv`) and the root-level files the
 tools leave behind (`release.zip`, `*.botlab.zip`, the unpacked
-`compiled.json` / `botlab.project.json`, a template's gallery `manifest.json`).
+`compiled.json` / `botlab.project.json`, MuJoCo's `MUJOCO_LOG.TXT` from a
+native run, a template's gallery `manifest.json`).
 Other dot directories such as `.github/` are project text like any other.
 `compiled.json` pins the plan to these exact
 sources — `compiledController.projectDigest` covers the manifest plus every

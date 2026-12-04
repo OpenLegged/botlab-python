@@ -95,8 +95,10 @@ IGNORED_DIRECTORIES = frozenset({
 })
 # Root-level files the tools leave next to the sources, never project inputs:
 # ``botlab build`` output, a site's release.zip with the compiled.json and
-# botlab.project.json of its unpacked release.zip (editor isLocalBuildArtifact).
-_LOCAL_BUILD_ARTIFACTS = frozenset({"release.zip", "compiled.json", "botlab.project.json"})
+# botlab.project.json of its unpacked release.zip (editor isLocalBuildArtifact),
+# and the log MuJoCo writes into the working directory of a native run, which
+# is the project directory.
+_LOCAL_BUILD_ARTIFACTS = frozenset({"release.zip", "compiled.json", "botlab.project.json", "MUJOCO_LOG.TXT"})
 # public/templates register their gallery metadata in a root manifest.json. It is
 # platform metadata, not a project file: the editor never loads it from a template
 # and skips it when a template folder is opened directly.
@@ -307,8 +309,8 @@ def walk_project_files(project_dir: Path):
             continue
         # Root-level outputs the CLI / editor write into the folder (botlab build's
         # project.botlab.zip, a site's release.zip, an unpacked one's manifest and
-        # compiled.json) and the template registry's manifest.json are not project
-        # inputs either.
+        # compiled.json), MuJoCo's own log from a native run, and the template
+        # registry's manifest.json are not project inputs either.
         if (
             parts[0] in _LOCAL_BUILD_ARTIFACTS
             or parts[0].endswith(".botlab.zip")
