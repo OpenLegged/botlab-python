@@ -30,8 +30,7 @@ The editor opens at `/`. Its localized `index.html` includes the
 `main.py` in the browser and compiles the `PolicyController` signal
 expressions into a control plan. There is no embed player in a local run:
 `/embed.html` answers 404 (preview a published package with
-`botlab build --site`), and `--out` only writes the project archive
-(the package `botlab build` writes).
+`botlab build --site`).
 
 In the debug loop, edit the source and refresh the page — the editor rereads
 the directory without restarting the command.
@@ -216,7 +215,7 @@ with unused legacy files. Use a browser runtime that supports `project(panels=..
 
 | Command | Description |
 | --- | --- |
-| `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip unless `--out` is provided. `--out <zip>` writes the project archive (the package `botlab build` writes) and exits. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
+| `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
 | `botlab build [DIR]` | Write `project.botlab.zip` to the project directory or a path selected with `--out`: the project archive (`botlab-project` version 1, the same container the BotLab editor saves and uploads — sources and assets, no compiled plan) for the editor's workspace import. `--site <dir>` additionally assembles a self-contained static site around the site's own `release.zip` (see below). |
 | `botlab validate [DIR]` | Collect declarations, compile the plan, and build the archive in memory without starting a server. |
 | `botlab run [DIR] --headless` | Native headless run without the viewer server. Supports custom Python controllers and requires the `runtime` extra. |

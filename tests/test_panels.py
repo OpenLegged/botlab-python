@@ -114,12 +114,9 @@ def test_missing_panel_file_fails_with_its_path(project_dir):
         load_project(project_dir)
 
 
-@pytest.mark.parametrize("command", ["run", "build", "validate"])
+@pytest.mark.parametrize("command", ["build", "validate"])
 def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path_factory, monkeypatch):
-    args = [command, str(panels_project)]
-    if command == "run":
-        args.append("--no-server")
-    assert main(args) == 0
+    assert main([command, str(panels_project)]) == 0
     if command != "build":
         return
     # The package carries the config files the panels read; the site built next

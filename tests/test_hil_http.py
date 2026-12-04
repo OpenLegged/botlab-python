@@ -73,7 +73,7 @@ def test_valid_post_and_stale_token(server):
         urlopen(Request(base + "/hil/start", data=b"{}", headers=headers))
     assert error.value.code == 403
 
-@pytest.mark.parametrize("option", ["--native", "--headless", "--no-server"])
+@pytest.mark.parametrize("option", ["--native", "--headless"])
 def test_hil_requires_live_browser_mode(project_dir, option, capsys):
     from botlab._cli import main
     assert main(["run", str(project_dir), "--hil", "x5", option]) == 2
