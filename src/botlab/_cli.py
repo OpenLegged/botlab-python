@@ -189,7 +189,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise BotLabError(str(error)) from error
     serve_project(
         project_dir,
-        None,
         args.host,
         args.port,
         open_browser=not args.no_browser,
