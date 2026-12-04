@@ -114,30 +114,21 @@ def test_run_no_server_writes_out(project_dir, tmp_path_factory):
     assert target.read_bytes() == built.read_bytes()
 
 
-def test_run_out_serves_a_release_composed_from_the_package(project_dir, tmp_path, monkeypatch):
-    """--out writes the pure package; the /embed.html preview plays a
-    release.zip — that package plus its compiled.json — composed in memory."""
+def test_run_out_writes_the_archive_without_the_editor_runtime(project_dir, tmp_path, monkeypatch):
+    """--out is packaging, not a run: it needs neither the browser runtime nor
+    the server — a local run has no embed surface to preview the package on
+    (`botlab build --site` builds one for any static server)."""
     from botlab import _cli
 
-    seen = {}
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("--out must not serve")
 
-    def fake_serve(project_dir, host, port, **kwargs):
-        seen.update(kwargs)
-        return "http://127.0.0.1:1/embed.html"
-
-    monkeypatch.setattr(_cli, "serve_project", fake_serve)
-    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
+    monkeypatch.setattr(_cli, "serve_project", unexpected)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", unexpected)
     target = tmp_path / "frozen.zip"
     assert main(["run", str(project_dir), "--out", str(target)]) == 0
-    package = unpack_project_archive(target.read_bytes())
-    assert package["compiled"] is None
-    assert seen["entry"] == "/embed.html"
-    served = unpack_project_archive(seen["release_provider"]())
-    assert set(served["compiled"]) == {"manifest", "compiledController"}
-    assert served["compiled"]["manifest"]["project"]["name"] == "Test Duck"
-    assert {name: data for name, data in served["entries"].items() if name != "compiled.json"} == (
-        package["entries"]
-    )
+    assert target.is_file()
+    assert "compiled.json" not in unpack_project_archive(target.read_bytes())["entries"]
 
 
 @pytest.mark.parametrize("execution", ["--browser", "--native"])
@@ -202,7 +193,7 @@ def test_main_reports_oserror_subclasses_without_traceback(project_dir, capsys, 
 def test_build_and_validate_write_a_planless_project_archive(request, project_fixture, tmp_path_factory, capsys):
     """Publishing does not depend on compiling: a modify= or custom-Controller project
     gets the same package as any other — and build/validate need not apologize for
-    it, since the package is the deliverable and only a site / preview is out."""
+    it, since the package is the deliverable and only a site is out."""
     project_dir = request.getfixturevalue(project_fixture)
     target = tmp_path_factory.mktemp("exports") / "planless.zip"
     assert main(["build", str(project_dir), "--out", str(target)]) == 0
@@ -233,17 +224,31 @@ def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, mon
     assert not target.exists()
 
 
-def test_run_out_refuses_to_preview_a_planless_project(modify_project_dir, tmp_path, capsys):
-    """--out reviews the frozen package through /embed.html, which cannot play a
-    project with no plan: the preview is refused before anything is written.
-    --no-server writes the project archive alone."""
+def test_run_out_freezes_the_package_and_serves_nothing(modify_project_dir, tmp_path, capsys):
+    """--out writes the project archive and stops: a local run has no embed
+    surface to preview it on, so a planless project is as freezable as any
+    other — only a site (`botlab build --site`) needs the plan."""
     target = tmp_path / "planless.zip"
-    assert main(["run", str(modify_project_dir), "--out", str(target)]) == 2
-    assert "/embed.html" in capsys.readouterr().err
-    assert not target.exists()
-    assert main(["run", str(modify_project_dir), "--no-server", "--out", str(target)]) == 0
-    assert target.is_file()
+    assert main(["run", str(modify_project_dir), "--out", str(target)]) == 0
     assert "compiled.json" not in unpack_project_archive(target.read_bytes())["entries"]
+    out = capsys.readouterr().out
+    assert f"wrote {target}" in out
+    assert "no compiled plan" not in out
+
+
+def test_run_no_server_writes_no_zip(project_dir, capsys):
+    assert main(["run", str(project_dir), "--no-server"]) == 0
+    assert list(project_dir.glob("*.zip")) == []
+    out = capsys.readouterr().out
+    assert "plan:" not in out
+
+
+def test_run_verbose_prints_compile_summary(project_dir, capsys, monkeypatch):
+    monkeypatch.setenv("BOTLAB_VERBOSE", "1")
+    assert main(["run", str(project_dir), "--no-server"]) == 0
+    out = capsys.readouterr().out
+    assert "plan:" in out
+    assert "project" in out
 
 
 def test_run_verbose_summarizes_a_planless_project(modify_project_dir, capsys, monkeypatch):

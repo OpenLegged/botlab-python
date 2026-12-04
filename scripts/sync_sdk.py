@@ -15,8 +15,8 @@ import time in ``src/botlab/__init__.py``.
 
 The conformance fixtures BotLab's own tests run against are mirrored the same
 way: ``scripts/fixtures/<name>`` → ``tests/fixtures/<name>``. Both repositories
-replay them (project digest, site runtime selection) so the two
-implementations cannot drift apart.
+replay them (project digest, site runtime selection, display socket wire
+format) so the two implementations cannot drift apart.
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ FIXTURES_SUBDIR = Path("scripts/fixtures")
 SHARED_FIXTURES = {
     "site-runtime-cases.json": Path("tests/fixtures/site-runtime-cases.json"),
     "project-digest-vectors.json": Path("tests/fixtures/project-digest-vectors.json"),
+    "display-protocol.json": Path("tests/fixtures/display-protocol.json"),
+    "command-input.json": Path("tests/fixtures/command-input.json"),
 }
 
 

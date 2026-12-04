@@ -10,6 +10,7 @@ Observation filling and contact timing arrive with the observation assembly
 integration; everything here is the physics half only.
 """
 
+import math
 import os
 import re
 
@@ -17,6 +18,30 @@ import numpy as np
 
 from ..sdk._runtime_types import Frame
 from ._physics_ctrl import PreparedSubstepPd, compose_scoped_actions
+
+# mujocoWorkerInitialPose.ts resetSimulationData, ``resetPlacement: 'nearby'``:
+# the respawn placement searches a 0.75 m grid (4 rings -> 81 candidates,
+# nearest first, ties by polar angle) around the robot's current XY.
+RESET_SEARCH_SPACING = 0.75
+RESET_SEARCH_RINGS = 4
+RESET_PENETRATION_TOLERANCE = 1e-3
+
+
+def _reset_candidate_offsets():
+    offsets = [
+        (x * RESET_SEARCH_SPACING, y * RESET_SEARCH_SPACING)
+        for x in range(-RESET_SEARCH_RINGS, RESET_SEARCH_RINGS + 1)
+        for y in range(-RESET_SEARCH_RINGS, RESET_SEARCH_RINGS + 1)
+    ]
+
+    def polar_angle(offset):
+        return (math.atan2(offset[1], offset[0]) + math.pi * 2) % (math.pi * 2)
+
+    offsets.sort(key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, polar_angle(offset)))
+    return offsets
+
+
+RESET_CANDIDATE_OFFSETS = _reset_candidate_offsets()
 
 
 class MujocoPhysics:
@@ -75,6 +100,7 @@ class MujocoPhysics:
                 initial_qvel, data.qvel, "initialQvel"
             )
         self._pending = {}
+        self._drag = None
         self._physics_step_index = 0
         self._sensor_sequences = {}
         if robot_states is None:
@@ -223,6 +249,9 @@ class MujocoPhysics:
     def qvel(self):
         return self.data.qvel
 
+    def actuator_force(self):
+        return self.data.actuator_force
+
     def step_substeps(self, steps, ctrl=None, substep_pd=None, observer=None):
         data = self.data
         if (ctrl is not None or substep_pd is not None) and self._pending:
@@ -243,10 +272,19 @@ class MujocoPhysics:
             if substep_pd is not None else None
         )
         timestep = float(self.model.opt.timestep)
+        # The page's playing drag holds for exactly this control step's
+        # substeps (``dragForce`` in the worker); no new drag means release.
+        drag, self._drag = self._drag, None
         for _ in range(steps):
             if prepared is not None:
                 prepared.apply(data.qpos, data.qvel, data.ctrl)
             data.qfrc_applied[:] = 0
+            if drag is not None:
+                body_id, force, point = drag
+                self._mujoco.mj_applyFT(
+                    self.model, data, np.array(force), np.zeros(3), np.array(point),
+                    body_id, data.qfrc_applied,
+                )
             self._mujoco.mj_step(self.model, data)
             self._physics_step_index += 1
             if observer is not None:
@@ -267,11 +305,112 @@ class MujocoPhysics:
             self.data.ctrl,
         )
 
-    def reset(self):
+    def reset(self, placement="initial"):
+        if placement == "nearby":
+            self._reset_nearby()
+            return
+        if placement != "initial":
+            raise ValueError('[botlab] reset placement must be "initial" or "nearby"')
         self._mujoco.mj_resetData(self.model, self.data)
         self._pending = {}
+        self._drag = None
         self._physics_step_index = 0
         self._apply_initial_state()
+
+    def _has_robot_environment_penetration(self, candidate, robot_root_id):
+        """A contact deeper than the tolerance between a robot geom and a
+        non-robot one (``hasDeepRobotEnvironmentPenetration``)."""
+        geom_bodyid = self.model.geom_bodyid
+        body_rootid = self.model.body_rootid
+        for index in range(candidate.ncon):
+            contact = candidate.contact[index]
+            if contact.dist >= -RESET_PENETRATION_TOLERANCE:
+                continue
+            robot1 = int(body_rootid[int(geom_bodyid[int(contact.geom1)])]) == robot_root_id
+            robot2 = int(body_rootid[int(geom_bodyid[int(contact.geom2)])]) == robot_root_id
+            if robot1 != robot2:
+                return True
+        return False
+
+    def _reset_nearby(self):
+        """``resetSimulationData`` with ``resetPlacement: 'nearby'``: the
+        respawn placement. Keep the robot's current XY, settle on the nearest
+        grid spot where no robot geom penetrates the environment; every
+        candidate failing is an error, not a silent initial reset. No free
+        joint (fixed base) falls back to the initial placement like the worker."""
+        model, mujoco = self.model, self._mujoco
+        free = mujoco.mjtJoint.mjJNT_FREE
+        joint = next((j for j in range(model.njnt) if model.jnt_type[j] == free), -1)
+        if joint < 0:
+            self.reset()
+            return
+        data = self.data
+        qpos_adr = int(model.jnt_qposadr[joint])
+        body_id = int(model.jnt_bodyid[joint])
+        robot_root_id = int(model.body_rootid[body_id])
+        reset_x = float(data.qpos[qpos_adr])
+        reset_y = float(data.qpos[qpos_adr + 1])
+        if not (math.isfinite(reset_x) and math.isfinite(reset_y)):
+            raise RuntimeError("[mujocoWorker] Current freejoint position is invalid")
+        candidate = mujoco.MjData(model)
+        mujoco.mj_resetData(model, candidate)
+        candidate.qpos[:] = self._initial_qpos
+        candidate.qvel[:] = self._initial_qvel
+        configured_qpos = candidate.qpos.copy()
+        configured_qvel = candidate.qvel.copy()
+        for offset_x, offset_y in RESET_CANDIDATE_OFFSETS:
+            mujoco.mj_resetData(model, candidate)
+            candidate.qpos[:] = configured_qpos
+            candidate.qvel[:] = configured_qvel
+            candidate.qpos[qpos_adr] = reset_x + offset_x
+            candidate.qpos[qpos_adr + 1] = reset_y + offset_y
+            mujoco.mj_forward(model, candidate)
+            if self._has_robot_environment_penetration(candidate, robot_root_id):
+                continue
+            mujoco.mj_resetData(model, data)
+            data.qpos[:] = candidate.qpos
+            data.qvel[:] = candidate.qvel
+            data.ctrl[:] = candidate.ctrl
+            mujoco.mj_forward(model, data)
+            self._pending = {}
+            self._drag = None
+            self._physics_step_index = 0
+            return
+        raise RuntimeError(
+            f"[mujocoWorker] Reset could not find a collision-free position near "
+            f"({reset_x}, {reset_y}) after {len(RESET_CANDIDATE_OFFSETS)} candidates"
+        )
+
+    def set_drag(self, body_id, force, point):
+        """The page's playing drag (``dragForce`` in ``stepSimulation``): a
+        world-frame force at a world-frame point on ``body_id``, applied on
+        every substep of the next control step."""
+        if not 0 <= body_id < self.model.nbody:
+            raise ValueError(
+                f"[botlab] drag body {body_id} is outside the model's {self.model.nbody} bodies"
+            )
+        self._drag = (int(body_id), [float(value) for value in force], [float(value) for value in point])
+
+    def place_body(self, body_id, offset):
+        """``applyPausedDrag``: a paused drag shifts a mocap body's position, or
+        the position of the root body's free joint, by ``offset`` (MuJoCo world
+        frame). Bodies with neither are a no-op, like the worker."""
+        model, data = self.model, self.data
+        if not 0 <= body_id < model.nbody:
+            raise ValueError(
+                f"[botlab] place body {body_id} is outside the model's {model.nbody} bodies"
+            )
+        offset = [float(value) for value in offset]
+        mocap_id = int(model.body_mocapid[body_id])
+        if mocap_id >= 0:
+            data.mocap_pos[mocap_id] += offset
+        else:
+            root = int(model.body_rootid[body_id])
+            joint = int(model.body_jntadr[root])
+            if joint >= 0 and model.jnt_type[joint] == self._mujoco.mjtJoint.mjJNT_FREE:
+                address = int(model.jnt_qposadr[joint])
+                data.qpos[address : address + 3] += offset
+        self._mujoco.mj_forward(model, data)
 
     def should_stop(self):
         return False

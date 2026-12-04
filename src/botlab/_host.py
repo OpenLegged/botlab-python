@@ -1151,21 +1151,26 @@ def registerSubstepObserver(callback):  # noqa: N802
 
 
 # Interactive input queries. The browser bridge owns keyboard and gamepad
-# capture; the native runner has no input devices, so a held key/button reads
-# False and an axis reads neutral. The SDK has already validated the argument
-# shapes (key code, button/axis indices, gamepad slot) before calling here.
+# capture; the native runner only knows what the presentation page forwards
+# over the display socket (``botlab run --native``), so without a live
+# session — or without a browser attached — a held key reads False and an
+# axis reads neutral. The SDK has already validated the argument shapes (key
+# code, button/axis indices, gamepad slot) before calling here.
 def keyPressed(code):  # noqa: N802
-    del code
+    if _runtime_session is not None:
+        return _runtime_session.key_pressed(code)
     return False
 
 
 def gamepadPressed(slot, button):  # noqa: N802
-    del slot, button
+    if _runtime_session is not None:
+        return _runtime_session.gamepad_pressed(slot, button)
     return False
 
 
 def gamepadAxis(slot, axis):  # noqa: N802
-    del slot, axis
+    if _runtime_session is not None:
+        return _runtime_session.gamepad_axis(slot, axis)
     return 0.0
 
 

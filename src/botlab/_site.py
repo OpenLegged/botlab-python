@@ -4,7 +4,7 @@
 pushed to any static host (GitHub Pages included) with zero configuration:
 
     <dir>/
-    ├── index.html            ← the UI snapshot's embed.html, renamed
+    ├── index.html            ← the browser runtime's embed.html, renamed
     ├── assets/…              ← the embed runtime closure this release can request
     ├── wasm/obj-parser/…     ← the module-string referenced terrain runtime
     └── release.zip           ← the project archive + compiled.json, fetched by './release.zip'
@@ -141,7 +141,7 @@ def _collect_runtime_closure(snapshot_dir: Path, file_index: set[str]) -> set[st
         file = queue.pop()
         path = snapshot_dir / file
         if not path.is_file():
-            raise BotLabError(f'UI snapshot closure references missing file "{file}".')
+            raise BotLabError(f'Browser runtime closure references missing file "{file}".')
         for reference in _scan_chunk_references(
             path.read_text(encoding="utf-8"), file, file_index
         ):
@@ -152,9 +152,9 @@ def _collect_runtime_closure(snapshot_dir: Path, file_index: set[str]) -> set[st
                 queue.append(reference)
     # The obj-parser worker is referenced by a module string constant
     # ('wasm/obj-parser/objParser.js'), not by the chunk closure; carry it
-    # explicitly and fail loudly when the snapshot lacks it.
+    # explicitly and fail loudly when the runtime lacks it.
     if not (snapshot_dir / "wasm/obj-parser/objParser.js").is_file():
-        raise BotLabError("UI snapshot is missing wasm/obj-parser/objParser.js (terrain runtime).")
+        raise BotLabError("Browser runtime is missing wasm/obj-parser/objParser.js (terrain runtime).")
     closure.add("wasm/obj-parser/objParser.js")
     closure.add("wasm/obj-parser/objParser.wasm")
     return closure
@@ -332,8 +332,8 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
                 f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): a project archive "
                 "alone cannot be played here. Either the project runs live Python "
                 "(Signal.action(modify=...) or a custom Controller.step()), which the standalone "
-                "site cannot execute, or the plan was never attached (`botlab build --site` and "
-                "`botlab run --out` attach it for projects with a plan). Import the archive into "
+                "site cannot execute, or the plan was never attached (`botlab build --site` "
+                "attaches it for projects with a plan). Import the archive into "
                 "the BotLab editor to run it."
             )
         attachment = _parse_json(
@@ -640,7 +640,7 @@ def build_site_directory(release: bytes, out_dir: Path) -> dict[str, Any]:
         copies.append((source, target))
 
     for file in sorted(closure):
-        add_copy(_contained_file(snapshot_dir, file, "UI snapshot input"), file)
+        add_copy(_contained_file(snapshot_dir, file, "browser runtime input"), file)
     for root in sorted(collect_site_asset_roots(config)):
         matches = [root] if root in file_index else [file for file in snapshot_files if file.startswith(f"{root}/")]
         if not matches:
@@ -649,7 +649,7 @@ def build_site_directory(release: bytes, out_dir: Path) -> dict[str, Any]:
                 "snapshot. Move the asset into the project (assets/…) or update the runtime."
             )
         for file in matches:
-            add_copy(_contained_file(snapshot_dir, file, "UI snapshot input"), file)
+            add_copy(_contained_file(snapshot_dir, file, "browser runtime input"), file)
 
     written: list[Path] = []
     for source, target in copies:

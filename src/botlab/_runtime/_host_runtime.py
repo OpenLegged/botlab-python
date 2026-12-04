@@ -12,9 +12,60 @@ then physics substeps run for the rest of the control period.
 import asyncio
 import inspect
 import os
+import select
+import time
 from collections.abc import Mapping
 
 from ..sdk._runtime_types import Frame
+
+_DISPLAY_POLL_SECONDS = 0.005
+_STATS_INTERVAL_SECONDS = 1.0
+# macOS coalesces timer wakeups: time.sleep(15 ms) returns after 15-22 ms,
+# a kqueue timeout after ~16 ms. Linux nanosleep is already exact and Windows
+# has no kqueue. One empty queue per process; it only ever times out.
+_KQUEUE = select.kqueue() if hasattr(select, "kqueue") else None
+
+
+def _sleep(seconds):
+    if _KQUEUE is not None:
+        _KQUEUE.control([], 1, seconds)
+    else:
+        time.sleep(seconds)
+
+
+
+class _Pacer:
+    """Real-time clock for interactive runs: one control period per step.
+
+    The step's own work counts toward its period; a stall longer than one
+    period re-anchors instead of catching up with a burst the browser could
+    not render. The wait uses the platform's most accurate sleeper and spins
+    its last stretch: a plain ``time.sleep`` oversleeps short waits by
+    several milliseconds on macOS (a 20 ms period landed at ~33 Hz).
+    """
+
+    _SPIN_SECONDS = 0.002
+
+    def __init__(self, control_hz):
+        self._period = 1.0 / control_hz
+        self._deadline = None
+
+    def reset(self):
+        self._deadline = None
+
+    def wait(self):
+        now = time.monotonic()
+        # Behind by more than one period means a stall, not the step's own
+        # work: re-anchor instead of catching up with a burst.
+        if self._deadline is None or now - self._deadline > self._period:
+            self._deadline = now
+        self._deadline += self._period
+        target = time.perf_counter() + max(0.0, self._deadline - time.monotonic())
+        sleep = target - time.perf_counter() - self._SPIN_SECONDS
+        if sleep > 0.0:
+            _sleep(sleep)
+        while time.perf_counter() < target:
+            pass
 
 
 def _observation_robot_reference(data):
@@ -123,6 +174,7 @@ class LocalRuntimeSession:
         self._in_plan_step = False
         self._pending_plan_reset = None
         self._plan_step_offset = 0
+        self._metric_bindings = []
         self._completed_steps = 0
         self.completed = False
         self._active_step_limit = None
@@ -136,6 +188,19 @@ class LocalRuntimeSession:
         self._physics_hz = physics_hz
         self._loop = asyncio.new_event_loop()
         self._closed = False
+        # Interactive clock (``botlab run --native`` with a browser attached
+        # and no step cap): the loop paces itself to control_hz and applies
+        # browser commands at every step boundary. It starts held: the browser
+        # attaches long before its scene is loaded, so the clock waits for its
+        # first play instead of starting an episode nobody is watching.
+        self._paused = True
+        self._pending_user_reset = False
+        self._pending_reset_placement = "initial"
+        self._display_running = False
+        self._stats_mark = None
+        self._published_readback = None
+        self._queried_keys = set()
+        self._published_claimed = None
 
     def _call_maybe_async(self, result):
         if inspect.isawaitable(result):
@@ -188,6 +253,7 @@ class LocalRuntimeSession:
             registry = build_registry()
 
         controllers = plan.get("controllers") if isinstance(plan, dict) else None
+        self._metric_bindings = []
         if controllers is not None:
             if any(node.get("data", {}).get("resetOnChange") is not None
                    for entry in controllers for node in entry.get("nodes", [])):
@@ -204,7 +270,9 @@ class LocalRuntimeSession:
         nodes = _with_imu_sensors(nodes, plan.get("robot"))
         nodes = self._inject_motion_data(nodes)
         self._resolve_model_paths(nodes)
-        executor.compile(nodes, edges)
+        metrics = plan.get("metrics")
+        executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
+        self._bind_plan_metrics(executor, metrics)
         self._executor = executor
         self._plan_nodes = nodes
         self._plan_output = plan.get("output") or {}
@@ -231,6 +299,96 @@ class LocalRuntimeSession:
             )
         if modifier is not None:
             self._attach_action_hook(modifier)
+        self._publish_command_nodes()
+
+    @staticmethod
+    def _metric_node_ids(metrics):
+        """Validate the ``metrics=`` wiring and name the nodes it reads, so
+        compile keeps them in the plan."""
+        node_ids = []
+        for name, spec in (metrics or {}).items():
+            if not isinstance(spec, dict) or set(spec) != {"nodeId", "outputSlot"}:
+                raise ValueError(
+                    f'[botlab] PolicyController metric "{name}" only accepts nodeId and outputSlot'
+                )
+            node_ids.append(spec["nodeId"])
+        return node_ids
+
+    def _bind_plan_metrics(self, executor, metrics):
+        """Controller ``metrics=`` signals: scalar node outputs published every
+        step, the same contract as the browser's policy controller."""
+        for name, spec in (metrics or {}).items():
+            label = f'PolicyController metric "{name}"'
+            processor = executor.get_processor(spec["nodeId"])
+            slot = spec["outputSlot"]
+            buffers = processor.output_buffers if processor is not None else None
+            if (buffers is None or not isinstance(slot, int) or isinstance(slot, bool)
+                    or slot < 0 or slot >= len(buffers) or len(buffers[slot]) != 1):
+                raise ValueError(f"[botlab] {label} must reference a scalar output")
+            if any(binding[0] == name for binding in self._metric_bindings):
+                raise ValueError(
+                    f'[botlab] Multiple controllers publish metric "{name}"; '
+                    "use distinct project metric names"
+                )
+            self._metric_bindings.append((name, processor, slot))
+
+    def _publish_plan_metrics(self):
+        if not self._metric_bindings:
+            return
+        self.updateMetrics({
+            name: float(processor.output_buffers[slot][0])
+            for name, processor, slot in self._metric_bindings
+        })
+
+    def _publish_command_nodes(self):
+        """Hand the page the registered plans' obs-commands nodes: it derives
+        the controls HUD, claimed keys, touch buttons and parameter rows from
+        them exactly as the browser bridge does for a local run."""
+        if self._display is None:
+            return
+
+        def command_nodes(nodes):
+            return [
+                {"id": node.get("id"), "type": node["type"], "data": node.get("data") or {}}
+                for node in nodes
+                if node.get("type") == "obs-commands"
+            ]
+
+        if self._groups:
+            plans = [
+                {"owner": entry["robot_id"], "nodes": command_nodes(entry["nodes"])}
+                for entry in self._groups
+            ]
+        elif self._plan_nodes is not None:
+            plans = [{"owner": None, "nodes": command_nodes(self._plan_nodes)}]
+        else:
+            return
+        self._display.publish_intro({"type": "commandNodes", "plans": plans})
+
+    def _publish_readback(self):
+        """The command vector the policies just saw, by parameter name, when it
+        changed (the page's ``reportCommand``). No command node, no frame. An
+        intro frame: the values only change with input, so a page attached
+        while the robot idles would otherwise never learn them."""
+        if self._display is None:
+            return
+        from ._command_input import command_readback
+
+        values = command_readback()
+        if values != self._published_readback:
+            self._published_readback = values
+            if values:
+                self._display.publish_intro({"type": "readback", "values": values})
+
+    def _publish_claimed_keys(self):
+        """Keys Python controllers asked ``key_pressed`` about: the page claims
+        them (preventDefault) and forwards them; published when the set grows."""
+        if self._display is None:
+            return
+        codes = sorted(self._queried_keys)
+        if codes and codes != self._published_claimed:
+            self._published_claimed = codes
+            self._display.publish_intro({"type": "claimedKeys", "codes": codes})
 
     def _compile_sub_plan(self, registry, sub_plan):
         from ._executor import PlanExecutor
@@ -241,7 +399,13 @@ class LocalRuntimeSession:
         nodes = _with_imu_sensors(nodes, sub_plan.get("robot"))
         nodes = self._inject_motion_data(nodes)
         self._resolve_model_paths(nodes)
-        executor.compile(nodes, edges)
+        metrics = sub_plan.get("metrics")
+        executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
+        try:
+            self._bind_plan_metrics(executor, metrics)
+        except Exception:
+            executor.dispose()
+            raise
         return executor, nodes
 
     def _register_controller_group(self, controllers, registry):
@@ -318,6 +482,7 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._publish_command_nodes()
 
     def _inject_motion_data(self, nodes):
         """Motion bytes load host-side (browser: asset registry); inject locally.
@@ -566,7 +731,7 @@ class LocalRuntimeSession:
         # Presentation-only channels: validate the payload so a bad update
         # still fails hard, then hand it to a display adapter that supports
         # scene overlays. The bundled local display does not (yet), so a
-        # headless or plain viewer run simply drops the value.
+        # headless or native run simply drops the value.
         if not isinstance(overlay, Mapping):
             raise TypeError("overlay.update() expects a mapping of {id: item}")
         if self._display is not None:
@@ -601,6 +766,181 @@ class LocalRuntimeSession:
 
     def set_recorder(self, recorder):
         self._recorder = recorder
+
+    # -- interactive display (browser presentation mode) -------------------------
+
+    def key_pressed(self, code):
+        from ._command_input import normalize_command_key_code, pressed_keys
+
+        raw = "" if code is None else str(code).strip()
+        if not raw:
+            raise RuntimeError("[botlab] key_pressed requires a key code")
+        normalized = normalize_command_key_code(raw, "key_pressed code")
+        # Queried keys are claimed on the page (preventDefault + forwarded);
+        # the set is published to it on change, like the browser's
+        # addPythonQueriedCommandKeyCode.
+        self._queried_keys.add(normalized)
+        return normalized in pressed_keys()
+
+    def gamepad_pressed(self, slot, button):
+        """``Robot.gamepad_pressed``: the Nth connected pad (ascending index)."""
+        from ._command_input import _pad_button_pressed, resolve_gamepad_slot
+
+        pad = resolve_gamepad_slot(slot)
+        if pad is None:
+            return False
+        return _pad_button_pressed(pad["buttons"], button)
+
+    def gamepad_axis(self, slot, axis):
+        """``Robot.gamepad_axis``: raw axis of the Nth connected pad, clamped;
+        a pad that is there but has no such axis is a hard failure."""
+        from ._command_input import resolve_gamepad_slot
+
+        pad = resolve_gamepad_slot(slot)
+        if pad is None:
+            return 0.0
+        if axis >= len(pad["axes"]):
+            raise RuntimeError(
+                f"[botlab] gamepad_axis axis {axis} is unreadable on gamepad slot {slot}"
+            )
+        return max(-1.0, min(1.0, float(pad["axes"][axis])))
+
+    def _interactive_display(self, max_control_steps):
+        """The browser is the clock's audience only for open-ended runs.
+
+        A step cap (``BOTLAB_STEPS``, tests, ``--report`` batches) marks a batch
+        run: it steps through as fast as it can and the display is a plain
+        stream sink, exactly like before the browser could talk back.
+        """
+        return max_control_steps is None and self._display is not None
+
+    def _apply_display_commands(self, commands):
+        display = self._display
+        for command in commands:
+            try:
+                self._apply_display_command(command)
+            except Exception as error:
+                display.reply(command["id"], False, error)
+            else:
+                display.reply(command["id"], True)
+
+    def _apply_display_command(self, command):
+        from . import _command_input
+
+        kind = command["type"]
+        if kind == "parameter":
+            import botlab_host
+
+            botlab_host.project_state().set_parameter(command["name"], command["value"])
+        elif kind == "reset":
+            self._pending_user_reset = True
+            self._pending_reset_placement = command["placement"]
+        elif kind == "play":
+            if command["playing"] and self.completed:
+                # The browser replays a completed run from the initial state.
+                self._paused = False
+                self._pending_user_reset = True
+                self._pending_reset_placement = "initial"
+            elif self._paused == command["playing"]:
+                self._paused = not command["playing"]
+        elif kind == "keys":
+            _command_input.set_pressed_keys(command["pressed"])
+        elif kind == "gamepad":
+            _command_input.set_gamepads(command["pads"])
+        elif kind == "touch":
+            _command_input.set_touch(command["active"], command["pressed"])
+        elif kind == "drag":
+            self._physics.set_drag(command["bodyID"], command["force"], command["point"])
+        elif kind == "place":
+            self._physics.place_body(command["bodyID"], command["offset"])
+            # The page measures its next offset from the pose it sees, and
+            # the clock is held: show the moved body now, no step will.
+            frame = self._current_frame
+            if self._display is not None:
+                self._display.broadcast(
+                    frame.time if frame is not None else 0.0,
+                    self._physics.qpos(),
+                    self._physics.qvel(),
+                )
+        else:
+            raise RuntimeError(f"[botlab] unsupported display command: {kind!r}")
+
+    def _hold_display_clock(self, pacer):
+        """Block while paused, completed or no browser is attached; returns the
+        placement of a requested reset (``"initial"`` / ``"nearby"``), else None.
+
+        Commands keep draining during the hold so resume, reset and parameter
+        edits land without waiting for a step. Every change of the running
+        state is published here, so the browser's play/pause mirror never
+        drifts from the clock's.
+        """
+        display = self._display
+        held = False
+        while True:
+            self._apply_display_commands(display.poll_commands())
+            if self._pending_user_reset:
+                self._pending_user_reset = False
+                placement, self._pending_reset_placement = self._pending_reset_placement, "initial"
+                return placement
+            running = display.client_count > 0 and not self._paused and not self.completed
+            if running != self._display_running:
+                self._display_running = running
+                self._publish_state()
+            if running:
+                return None
+            if not held:
+                held = True
+                pacer.reset()
+                self._publish_stats()
+            time.sleep(_DISPLAY_POLL_SECONDS)
+
+    def _publish_state(self):
+        frame = self._current_frame
+        self._display.send_json({
+            "type": "state",
+            "playing": self._display_running,
+            "step": frame.index if frame is not None else 0,
+            "time": frame.time if frame is not None else 0.0,
+        })
+
+    def _publish_stats(self):
+        """Wall-clock rate report, at most once per second."""
+        now = time.monotonic()
+        frame = self._current_frame
+        step = frame.index if frame is not None else 0
+        sim_time = frame.time if frame is not None else 0.0
+        if self._stats_mark is not None:
+            elapsed = now - self._stats_mark[0]
+            if elapsed < _STATS_INTERVAL_SECONDS:
+                return
+            fps = (step - self._stats_mark[1]) / elapsed
+            real_time = (sim_time - self._stats_mark[2]) / elapsed
+        else:
+            fps = 0.0
+            real_time = 0.0
+        self._stats_mark = (now, step, sim_time)
+        self._display.send_json({
+            "type": "stats", "step": step, "fps": fps, "realTimeFactor": real_time,
+        })
+
+    def _reset_group_rollout(self, placement="initial"):
+        from ._command_input import reset_input_state
+        from ._observations import clear_pose_velocity_states
+
+        self._run_revision += 1
+        if self._reset_callback is not None:
+            self._call_maybe_async(self._reset_callback())
+        clear_pose_velocity_states()
+        reset_input_state()
+        for entry in self._groups:
+            entry["executor"].reset()
+        self._physics.reset(placement)
+
+    def _broadcast_reset_pose(self):
+        """Show the reset state immediately, even while the clock is held."""
+        self._current_frame = Frame(1.0 / self._control_hz, 0.0, 0)
+        self._broadcast_display(self._current_frame)
+        self._publish_state()
 
     # -- control loop -------------------------------------------------------------
 
@@ -714,24 +1054,34 @@ class LocalRuntimeSession:
 
     def _run_plan(self, max_control_steps):
         import os
-        import time
 
+        interactive = self._interactive_display(max_control_steps)
+        pacer = _Pacer(self._control_hz) if interactive else None
         loop_steps = round(float(os.environ.get("BOTLAB_LOOP_SECONDS", "0")) * self._control_hz)
         loop_from_motion = loop_steps < 0
-        deadline = time.monotonic()
         self.reset_for_run()
         last_action = None
 
         step_index = 0
         while max_control_steps is None or step_index < max_control_steps:
+            if interactive:
+                placement = self._hold_display_clock(pacer)
+                if placement is not None:
+                    self.reset_for_run(placement)
+                    last_action = None
+                    step_index = 0
+                    self._broadcast_reset_pose()
+                    continue
             frame, last_action, _ctrl, _substep_pd = self.plan_step(
                 step_index, last_action
             )
             self._broadcast_display(frame)
             step_index += 1
-            if self._display is not None and loop_steps:
-                deadline += 1.0 / self._control_hz
-                time.sleep(max(0.0, deadline - time.monotonic()))
+            if interactive:
+                pacer.wait()
+                self._publish_stats()
+                self._publish_readback()
+                self._publish_claimed_keys()
             if loop_from_motion and self._active_step_limit:
                 loop_steps = self._active_step_limit
             if loop_steps > 0 and step_index >= loop_steps:
@@ -739,7 +1089,9 @@ class LocalRuntimeSession:
                 last_action = None
                 step_index = 0
                 print("[botlab] loop reset", flush=True)
-            if self.completed or self._physics.should_stop():
+            # A completed run (end_after_steps) keeps the browser: the hold
+            # publishes the stop and waits for the browser's replay or reset.
+            if self._physics.should_stop() or (self.completed and not interactive):
                 break
         return step_index
 
@@ -747,19 +1099,22 @@ class LocalRuntimeSession:
         """Drive a native controller group: one compiled plan per robot."""
         import numpy as np
 
-        from ._observations import clear_pose_velocity_states
-
+        interactive = self._interactive_display(max_control_steps)
+        pacer = _Pacer(self._control_hz) if interactive else None
         dt = 1.0 / self._control_hz
-        if self._reset_callback is not None:
-            self._call_maybe_async(self._reset_callback())
-        clear_pose_velocity_states()
-        for entry in self._groups:
-            entry["executor"].reset()
-        self._physics.reset()
+        self._reset_group_rollout()
         last_actions = {entry["robot_id"]: None for entry in self._groups}
 
         step_index = 0
         while max_control_steps is None or step_index < max_control_steps:
+            if interactive:
+                placement = self._hold_display_clock(pacer)
+                if placement is not None:
+                    self._reset_group_rollout(placement)
+                    last_actions = {entry["robot_id"]: None for entry in self._groups}
+                    step_index = 0
+                    self._broadcast_reset_pose()
+                    continue
             frame = Frame(dt, step_index * dt, step_index)
             self._current_frame = frame
             for entry in self._groups:
@@ -774,6 +1129,7 @@ class LocalRuntimeSession:
                     entry["executor"].step(frame=frame)
             finally:
                 self._in_plan_step = False
+            self._publish_plan_metrics()
             for entry in self._groups:
                 node_id = entry["output"].get("policyActionNodeId")
                 processor = (
@@ -792,27 +1148,40 @@ class LocalRuntimeSession:
                 observer=self._substep_observer,
             )
             self._physics.after_control_step()
-            if self._display is not None:
-                self._display.broadcast(
-                    frame.time,
-                    self._physics.qpos(),
-                    self._physics.qvel(),
-                )
+            self._broadcast_display(frame)
             if self._recorder is not None:
                 self._recorder.record_step(self._physics)
             step_index += 1
+            if interactive:
+                pacer.wait()
+                self._publish_stats()
+                self._publish_readback()
+                self._publish_claimed_keys()
             if self._physics.should_stop():
                 break
         return step_index
 
     def _run_custom(self, max_control_steps):
+        interactive = self._interactive_display(max_control_steps)
+        pacer = _Pacer(self._control_hz) if interactive else None
         self.reset_for_run()
 
         step_index = 0
         while max_control_steps is None or step_index < max_control_steps:
+            if interactive:
+                placement = self._hold_display_clock(pacer)
+                if placement is not None:
+                    self.reset_for_run(placement)
+                    step_index = 0
+                    self._broadcast_reset_pose()
+                    continue
             frame = self.custom_step(step_index)
             self._broadcast_display(frame)
             step_index += 1
+            if interactive:
+                pacer.wait()
+                self._publish_stats()
+                self._publish_claimed_keys()
             if self._physics.should_stop():
                 break
         return step_index
@@ -822,8 +1191,9 @@ class LocalRuntimeSession:
     # primitives below, so a phase added here cannot silently skip the
     # headless verification path (or vice versa).
 
-    def reset_for_run(self):
+    def reset_for_run(self, placement="initial"):
         """The reset preamble every rollout performs before its first step."""
+        from ._command_input import reset_input_state
         from ._observations import clear_pose_velocity_states
 
         self._pending_plan_reset = None
@@ -835,9 +1205,10 @@ class LocalRuntimeSession:
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
+        reset_input_state()
         if self._executor is not None:
             self._executor.reset()
-        self._physics.reset()
+        self._physics.reset(placement)
 
     def plan_step(self, step_index, last_action):
         """Advance one compiled-plan control step.
@@ -874,14 +1245,17 @@ class LocalRuntimeSession:
             if attempt:
                 raise RuntimeError("[botlab] controller requested reset again on its first reset frame")
             start_time = self.requestReset(reason, spec)
+            from ._command_input import reset_input_state
             from ._observations import clear_pose_velocity_states
 
             clear_pose_velocity_states()
+            reset_input_state()
             self._executor.reset()
             self._plan_step_offset = step_index - round(float(start_time or 0) / dt)
             self._completed_steps = 0
             self._active_step_limit = None
             last_action = None
+        self._publish_plan_metrics()
         action = np.array(self._policy_action(), dtype=np.float32)
         ctrl, substep_pd = self._control_payload()
         self._physics.step_substeps(
@@ -928,4 +1302,5 @@ class LocalRuntimeSession:
                 frame.time,
                 self._physics.qpos(),
                 self._physics.qvel(),
+                actuator_force=self._physics.actuator_force(),
             )
