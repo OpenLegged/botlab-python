@@ -21,10 +21,10 @@
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   the browser runtime cache tools, and the bundled docs location.
 
-``run`` (except ``--headless`` and ``--browser-adapter``) and ``build`` mint the
-project identity (``botlab.identity.json``, the file the editor mints when it
-installs a workspace and every package carries) into the project directory when
-it is missing; ``validate``, ``--headless`` and adapter runs never write.
+``run`` (except ``--headless``) and ``build`` mint the project identity
+(``botlab.identity.json``, the file the editor mints when it installs a
+workspace and every package carries) into the project directory when it is
+missing; ``validate`` and ``--headless`` never write.
 
 Any standard two-file BotLab project works; nothing here knows about a specific
 robot or policy.
@@ -33,7 +33,6 @@ robot or policy.
 from __future__ import annotations
 
 import argparse
-import importlib
 import os
 import sys
 import tempfile
@@ -103,52 +102,11 @@ def _check_run_options(args: argparse.Namespace) -> None:
             raise BotLabError(message)
 
 
-def _run_browser_adapter(args: argparse.Namespace, project_dir: Path) -> int:
-    from .browser import BrowserRunContext
-
-    if args.native or args.headless or args.out or args.no_server or args.report:
-        raise BotLabError(
-            "--browser-adapter requires a live browser run; it cannot be combined "
-            "with --native, --headless, --out, --no-server, or --report."
-        )
-    module_name, separator, function_name = args.browser_adapter.partition(":")
-    if (not separator or not function_name.isidentifier()
-            or not all(part.isidentifier() for part in module_name.split("."))):
-        raise BotLabError("--browser-adapter must be MODULE:FUNCTION.")
-    if not project_dir.is_dir():
-        raise BotLabError(f"project directory does not exist: {project_dir}")
-    previous_directory = Path.cwd()
-    previous_path = sys.path[:]
-    try:
-        os.chdir(project_dir)
-        sys.path.insert(0, str(project_dir))
-        try:
-            module = importlib.import_module(module_name)
-            adapter = getattr(module, function_name)
-        except (ImportError, AttributeError) as error:
-            raise BotLabError(f"Cannot load browser adapter {args.browser_adapter}: {error}") from error
-        if not callable(adapter):
-            raise BotLabError(f"Browser adapter {args.browser_adapter} is not callable.")
-        context = BrowserRunContext(
-            project_dir=project_dir,
-            ui_dir=ensure_browser_runtime(),
-            host=args.host,
-            port=args.port,
-            open_browser=not args.no_browser,
-            inference_endpoint=args.inference_endpoint,
-        )
-        return adapter(context)
-    finally:
-        sys.path[:] = previous_path
-        os.chdir(previous_directory)
-
-
 def _cmd_run(args: argparse.Namespace) -> int:
     _set_verbose(args)
     project_dir = Path(args.project_dir or ".").resolve()
-    adapter = getattr(args, "browser_adapter", None)
     target = getattr(args, "hil", None)
-    if target is not None and (adapter or args.native or args.headless or args.out or args.no_server):
+    if target is not None and (args.native or args.headless or args.out or args.no_server):
         raise BotLabError("--hil requires the standard live browser run.")
     args.host = args.host or "127.0.0.1"
     if target is not None and args.host not in ("127.0.0.1", "localhost"):
@@ -158,12 +116,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "--native requires --host 127.0.0.1 or localhost: the browser drives the "
             "runner over a loopback-only socket."
         )
-    if adapter:
-        return _run_browser_adapter(args, project_dir)
-    if getattr(args, "inference_endpoint", None):
-        raise BotLabError("--inference-endpoint requires --browser-adapter.")
-    # The mode-specific checks above win for --hil/--browser-adapter runs; the
-    # table covers the standard paths, before the project is loaded.
+    # The mode-specific checks above win for --hil runs; the table covers the
+    # standard paths, before the project is loaded.
     _check_run_options(args)
     if args.headless:
         from ._runtime.run import main as run_headless
@@ -551,14 +505,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--hil", metavar="TARGET",
         help="select a registered HIL target or tcp://host:port in the browser toolbar",
-    )
-    run.add_argument(
-        "--browser-adapter", metavar="MODULE:FUNCTION",
-        help="run a project browser adapter with the SDK-managed web runtime",
-    )
-    run.add_argument(
-        "--inference-endpoint", metavar="HOST:PORT",
-        help="remote inference address passed to the selected browser adapter",
     )
     run.add_argument("--port", type=int, default=0, help="bind port (default: random free port)")
     run.add_argument(

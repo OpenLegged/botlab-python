@@ -473,8 +473,7 @@ ordinary project text. The editor mints it when it installs a workspace and
 every package it saves carries it, so `botlab run` and `botlab build` mint it
 into the project folder the same way — once, before the project is loaded —
 and two builds of one project yield the same bytes. `botlab validate` never
-writes it; `botlab run --headless` does not need it, and browser adapter runs
-(below) neither load nor write the project folder.
+writes it; `botlab run --headless` does not need it.
 
 A release with a compiled controller does not need Pyodide in the browser. The
 TypeScript simulation engine—MuJoCo worker plus ONNX Runtime Web—executes the
@@ -585,41 +584,3 @@ verification command does not upload an sdist or any other artifact.
 ## License
 
 Proprietary — same as the main BotLab repository.
-
-## Browser adapters for hardware-in-the-loop projects
-
-Projects that provide a browser controller and a hardware bridge can use the
-standard launcher with an explicit project adapter:
-
-```bash
-botlab run /path/to/project --browser-adapter hardware.web:run \
-  --inference-endpoint 192.168.128.10:50051
-```
-
-The selected callable receives `botlab.browser.BrowserRunContext` and returns an
-exit code. The context contains `project_dir`, `ui_dir`, `host`, `port`,
-`open_browser`, and optional `inference_endpoint`. The adapter runs with the
-project on the Python import path and as the working directory. Selecting an
-adapter executes its Python code; it is an explicit alternative to the usual
-controller compilation/release path: the launcher neither loads the project
-(the folder need not hold `main.py` / `controller.py`) nor writes into it. It
-cannot be combined with native, headless, release export, `--no-server`, or
-native report options.
-
-The SDK supplies its versioned, integrity-checked browser runtime in `ui_dir`;
-the project serves its own controller, assets, and inference transport. Adapter
-runs default to loopback and port 0 (choose an available port); adapters must use
-the actual bound port in URLs. Physics still runs in the browser. The SDK has no
-robot models, board addresses, or robot-specific protocol implementation.
-
-Browser-only fixes belong in BotLab's frontend source. Rebuild and distribute
-the browser runtime archive alongside the compatible SDK release; Python SDK
-source does not duplicate TypeScript fixes. For local/offline verification:
-
-```bash
-botlab ui export --botlab /path/to/fixed/BotLab --out /tmp/runtime.zip
-botlab ui fetch --archive /tmp/runtime.zip
-```
-
-These commands use a local build; they do not publish a release. Existing users
-must install the corrected runtime as well as any required CLI changes.
