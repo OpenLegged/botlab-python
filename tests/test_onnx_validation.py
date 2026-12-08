@@ -4,7 +4,7 @@ A torch 2.x dynamo export writes weights to a sibling ``.data`` file; the
 model loads fine next to where it was exported and then breaks every runtime
 that reads the packaged bytes alone — the GMTrack CASBOT02 export hit this
 and the failure surfaced deep inside onnxruntime, far from the asset.
-``create_release_package`` now parses model assets (when the ``onnx`` package
+``create_project_archive`` now parses model assets (when the ``onnx`` package
 is installed) and rejects, with actionable messages: unparseable files,
 externalized weights, and plan-declared input/output names the graph does
 not define.
@@ -18,7 +18,7 @@ import pytest
 
 from botlab._host import BotLabError
 from botlab._project import load_project
-from botlab._release import _validate_onnx_model, create_release_package
+from botlab._release import _validate_onnx_model, create_project_archive, create_release_zip
 
 TESTS_DIR = Path(__file__).resolve().parent
 IDENTITY_ONNX = (TESTS_DIR / "assets" / "identity.onnx").read_bytes()
@@ -41,12 +41,22 @@ def create_controller(sim):
     return PolicyController(robot, control=control)
 '''
 
+# The same controller with a ``modify=`` hook: no compiled plan, still packaged.
+PLANLESS_CONTROLLER = CONTROLLER.replace(
+    "action = actor(observation, {call_args}).action()",
+    "def soften(action, frame):\n"
+    "        return [value * 0.5 for value in action]\n"
+    "    action = actor(observation, {call_args}).action(modify=soften)",
+)
 
-def _project(tmp_path: Path, model_bytes: bytes, call_args: str = "") -> Path:
+
+def _project(
+    tmp_path: Path, model_bytes: bytes, call_args: str = "", controller: str = CONTROLLER
+) -> Path:
     from tests.conftest import MAIN, PRESET
 
     (tmp_path / "controller.py").write_text(
-        CONTROLLER.format(call_args=call_args), encoding="utf-8"
+        controller.format(call_args=call_args), encoding="utf-8"
     )
     (tmp_path / "main.py").write_text(MAIN, encoding="utf-8")
     (tmp_path / "robot.preset.yaml").write_text(PRESET, encoding="utf-8")
@@ -66,14 +76,26 @@ def onnx_module():
 
 def test_valid_model_packages(tmp_path: Path, onnx_module):
     project = load_project(_project(tmp_path, IDENTITY_ONNX))
-    package = create_release_package(project)
+    package = create_project_archive(project)
     assert package[:2] == b"PK"  # zip magic: packaging succeeded
 
 
 def test_garbage_bytes_are_rejected_with_an_actionable_error(tmp_path: Path, onnx_module):
     project = load_project(_project(tmp_path, b"not-an-onnx-model"))
     with pytest.raises(BotLabError, match="not a valid ONNX model"):
-        create_release_package(project)
+        create_project_archive(project)
+
+
+def test_a_planless_project_still_rejects_a_garbage_model(tmp_path: Path, onnx_module):
+    """No plan (a ``modify=`` hook) means no call names to check, not no check:
+    the model is still parsed, so a corrupt file fails the archive here rather
+    than inside the editor that imports it."""
+    project = load_project(
+        _project(tmp_path, b"not-an-onnx-model", controller=PLANLESS_CONTROLLER)
+    )
+    assert project.compiled_plan is None
+    with pytest.raises(BotLabError, match="not a valid ONNX model"):
+        create_project_archive(project)
 
 
 def test_external_data_weights_are_rejected(tmp_path: Path, onnx_module):
@@ -82,7 +104,7 @@ def test_external_data_weights_are_rejected(tmp_path: Path, onnx_module):
     with pytest.raises(
         BotLabError, match=r"(?s)external file.*convert_model_from_external_data"
     ):
-        create_release_package(project)
+        create_project_archive(project)
 
 
 def test_declared_input_name_must_exist_in_the_graph(tmp_path: Path, onnx_module):
@@ -90,7 +112,7 @@ def test_declared_input_name_must_exist_in_the_graph(tmp_path: Path, onnx_module
         _project(tmp_path, IDENTITY_ONNX, call_args='input_name="wrong"')
     )
     with pytest.raises(BotLabError, match=r'input_name "wrong".*inputs are \[.obs.\]'):
-        create_release_package(project)
+        create_project_archive(project)
 
 
 def test_declared_output_name_must_exist_in_the_graph(tmp_path: Path, onnx_module):
@@ -98,14 +120,28 @@ def test_declared_output_name_must_exist_in_the_graph(tmp_path: Path, onnx_modul
         _project(tmp_path, IDENTITY_ONNX, call_args='output_name="wrong"')
     )
     with pytest.raises(BotLabError, match=r'output_name "wrong".*outputs are \[.action.\]'):
-        create_release_package(project)
+        create_project_archive(project)
+
+
+@pytest.mark.parametrize("build", [create_project_archive, create_release_zip])
+def test_declared_names_are_validated_whether_or_not_the_plan_is_written(
+    tmp_path: Path, onnx_module, build
+):
+    """The project archive carries no compiled.json, but the plan still
+    declares the model-call names: `botlab build` must catch them, not only
+    the release.zip builders (`--site`, `run --out`, the debug loop)."""
+    project = load_project(
+        _project(tmp_path, IDENTITY_ONNX, call_args='input_name="wrong"')
+    )
+    with pytest.raises(BotLabError, match=r'input_name "wrong".*inputs are \[.obs.\]'):
+        build(project)
 
 
 def test_matching_names_pass(tmp_path: Path, onnx_module):
     project = load_project(
         _project(tmp_path, IDENTITY_ONNX, call_args='input_name="obs", output_name="action"')
     )
-    assert create_release_package(project)[:2] == b"PK"
+    assert create_project_archive(project)[:2] == b"PK"
 
 
 def test_validation_is_skipped_without_the_onnx_package(
@@ -116,7 +152,7 @@ def test_validation_is_skipped_without_the_onnx_package(
     monkeypatch.setattr(release, "_optional_onnx_module", lambda: None)
     project = load_project(_project(tmp_path, b"not-an-onnx-model"))
     # Without onnx installed, packaging trusts the bytes (today's behavior).
-    assert create_release_package(project)[:2] == b"PK"
+    assert create_project_archive(project)[:2] == b"PK"
 
 
 def test_validator_reports_the_external_file_name(onnx_module):
