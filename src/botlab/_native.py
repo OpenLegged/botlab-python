@@ -314,7 +314,7 @@ def run_native(
     env = {} if report_path is None else {"BOTLAB_REPORT": report_path}
     runner = NativeRunner(project_dir, env=env)
     httpd, base_url = start_project_server(
-        project_dir, None, host, port, ui_dir=ensure_browser_runtime(), native_runner=runner
+        project_dir, host, port, ui_dir=ensure_browser_runtime(), native_runner=runner
     )
     opened = []
 

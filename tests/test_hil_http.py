@@ -17,7 +17,7 @@ class Host:
 @pytest.fixture
 def server(tmp_path):
     (tmp_path / "index.html").write_text("<html><head></head><body>editor</body></html>")
-    httpd, base = start_project_server(tmp_path, None, "127.0.0.1", 0,
+    httpd, base = start_project_server(tmp_path, "127.0.0.1", 0,
                                       ui_dir=tmp_path, hil=Host())
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -73,7 +73,7 @@ def test_valid_post_and_stale_token(server):
         urlopen(Request(base + "/hil/start", data=b"{}", headers=headers))
     assert error.value.code == 403
 
-@pytest.mark.parametrize("option", ["--native", "--headless", "--no-server"])
+@pytest.mark.parametrize("option", ["--native", "--headless"])
 def test_hil_requires_live_browser_mode(project_dir, option, capsys):
     from botlab._cli import main
     assert main(["run", str(project_dir), "--hil", "x5", option]) == 2
@@ -96,7 +96,7 @@ def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatc
     def serve(*args, **kwargs):
         state = kwargs["hil"].state()
         calls.append(state)
-        assert args[2] == "127.0.0.1"
+        assert args[1] == "127.0.0.1"
         assert state["selectedTarget"] == "command-line"
         assert not state["connected"] and state["session"] is None
         kwargs["hil"].close()

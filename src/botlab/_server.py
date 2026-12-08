@@ -21,10 +21,6 @@ packages with ``botlab build --site``).
 
 Cross-origin isolation headers (COOP/COEP/CORP) are mandatory: the MuJoCo
 and ONNX runtimes need ``SharedArrayBuffer``.
-
-The release endpoint stays for callers that mount a finished
-``release.zip`` on disk (``botlab build`` output, passed as
-``release_zip``).
 """
 
 from __future__ import annotations
@@ -165,9 +161,6 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             getattr(server, "botlab_hil", None) is not None or native is not None
         ):
             self._serve_index()
-            return
-        if request_path == "release.zip" and getattr(server, "botlab_release_zip", None) is None:
-            self.send_error(404, "This project has no release package (no compiled controller plan)")
             return
         if request_path == "local-project.json":
             self._serve_local_project()
@@ -332,14 +325,12 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
     def translate_path(self, path: str) -> str:
         # The UI directory is the site root; the project directory is grafted
         # onto it at project/ so manifest sources resolve like a workspace
-        # project, and release.zip is injected as an extra root file.
+        # project.
         from urllib.parse import unquote, urlparse
 
         url_path = unquote(urlparse(path).path)
         while url_path.startswith("/"):
             url_path = url_path[1:]
-        if url_path == "release.zip":
-            return str(self.server.botlab_release_zip)  # type: ignore[attr-defined]
         if url_path.startswith("project/"):
             relative = url_path[len("project/"):]
             root = Path(self.server.botlab_project_dir)  # type: ignore[attr-defined]
@@ -408,17 +399,17 @@ def _lan_ip() -> str | None:
         return None
 
 
-def print_startup_banner(project_name: str, base_url: str, entry: str, host: str = "") -> None:
+def print_startup_banner(project_name: str, base_url: str, host: str = "") -> None:
     """Vite-style banner: Local link always, Network link when reachable."""
     lines = [
         f"[botlab] {project_name} ready",
-        f"  ➜  Local:   {_terminal_link(f'{base_url}{entry}')}",
+        f"  ➜  Local:   {_terminal_link(f'{base_url}/')}",
     ]
     if host in ("0.0.0.0", "::"):
         lan = _lan_ip()
         if lan:
             port = base_url.rsplit(":", 1)[1]
-            lines.append(f"  ➜  Network: {_terminal_link(f'http://{lan}:{port}{entry}')}")
+            lines.append(f"  ➜  Network: {_terminal_link(f'http://{lan}:{port}/')}")
     # flush: stdout is block-buffered when redirected, and the banner must be
     # visible immediately (Vite-style) even under `botlab run | tee`.
     for line in lines:
@@ -427,7 +418,6 @@ def print_startup_banner(project_name: str, base_url: str, entry: str, host: str
 
 def start_project_server(
     project_dir: Path,
-    release_zip: Path | None,
     host: str,
     port: int,
     *,
@@ -452,7 +442,6 @@ def start_project_server(
     handler.directory = str(ui_dir)
     httpd = _run_server(host, port, handler)
     httpd.botlab_ui_dir = ui_dir  # type: ignore[attr-defined]
-    httpd.botlab_release_zip = release_zip  # type: ignore[attr-defined]
     httpd.botlab_project_dir = project_dir.resolve()  # type: ignore[attr-defined]
     bound_host, bound_port = httpd.socket.getsockname()
     hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
@@ -473,25 +462,22 @@ def start_project_server(
 
 def serve_project(
     project_dir: Path,
-    release_zip: Path | None,
     host: str,
     port: int,
     *,
     open_browser: bool = True,
     ui_dir: Path,
-    entry: str = "/",
     hil=None,
 ) -> str:
     httpd, base_url = start_project_server(
         project_dir,
-        release_zip,
         host,
         port,
         ui_dir=ui_dir,
         hil=hil,
     )
-    editor_url = f"{base_url}{entry}"
-    print_startup_banner(project_dir.name, base_url, entry, host=host)
+    editor_url = f"{base_url}/"
+    print_startup_banner(project_dir.name, base_url, host=host)
     with httpd:
         if open_browser:
             webbrowser.open(editor_url)

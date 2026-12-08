@@ -46,7 +46,6 @@ def _running_server(project_dir: Path, tmp_path: Path):
     handler.directory = str(ui_dir)
     server = _QuietServer(("127.0.0.1", 0), handler)
     server.botlab_ui_dir = ui_dir
-    server.botlab_release_zip = None
     server.botlab_native = None
     server.botlab_project_dir = project_dir
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -126,7 +125,7 @@ def test_quiet_access_log(project_dir: Path, tmp_path: Path, capsys):
 
 
 def test_startup_banner_prints_local_link(capsys):
-    print_startup_banner("microduck-project", "http://localhost:40501", "/")
+    print_startup_banner("microduck-project", "http://localhost:40501")
     captured = capsys.readouterr()
     assert "[botlab] microduck-project ready" in captured.out
     assert "  ➜  Local:   " in captured.out
@@ -138,7 +137,7 @@ def test_startup_banner_prints_network_link_when_lan_host(capsys, monkeypatch):
     from botlab import _server
 
     monkeypatch.setattr(_server, "_lan_ip", lambda: "192.168.1.42")
-    print_startup_banner("duck", "http://localhost:40501", "/", host="0.0.0.0")
+    print_startup_banner("duck", "http://localhost:40501", host="0.0.0.0")
     captured = capsys.readouterr()
     assert "http://localhost:40501/" in captured.out
     assert "http://192.168.1.42:40501/" in captured.out
@@ -148,7 +147,7 @@ def test_startup_banner_omits_network_without_lan(capsys, monkeypatch):
     from botlab import _server
 
     monkeypatch.setattr(_server, "_lan_ip", lambda: None)
-    print_startup_banner("duck", "http://localhost:40501", "/", host="0.0.0.0")
+    print_startup_banner("duck", "http://localhost:40501", host="0.0.0.0")
     captured = capsys.readouterr()
     assert "Network" not in captured.out
 
@@ -335,18 +334,6 @@ def test_native_session_endpoints_are_absent_outside_a_native_run(project_dir, t
         assert _native_request(base, "native/display")[0] == 404
         assert _native_request(base, "native/run", method="POST")[0] == 404
         assert "BOTLAB_NATIVE_DISPLAY" not in urlopen(f"{base}/").read().decode("utf-8")
-
-
-def test_release_endpoint_answers_404_without_a_release(project_dir: Path, tmp_path: Path):
-    """A local run never serves a release.zip (no embed player): the editor
-    surface still works."""
-    with _running_server(project_dir, tmp_path) as (_server, base):
-        with pytest.raises(HTTPError) as error:
-            urlopen(f"{base}/release.zip")
-        assert error.value.code == 404
-        assert b"no compiled controller plan" in error.value.read()
-        with urlopen(f"{base}/local-project.json") as response:
-            assert json.loads(response.read())["name"] == project_dir.name
 
 
 def test_local_project_endpoint_keeps_results_as_text(project_dir, tmp_path):
