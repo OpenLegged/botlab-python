@@ -28,14 +28,11 @@
 
 ## 2. 安装 / 更新
 
-- 源：PyPI `botlab-python>=0.4.1`（`control` 子命令已随正式版发布）；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
-- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**：UI 快照（`src/botlab/ui`）是
-  生成产物不进 git，否则构建钩子拒绝出包。CLI 控制用不到 UI，此为官方支持用法。
+- 源：GitHub `main` 源码 `git+https://github.com/OpenLegged/botlab-python.git@main`（不从 PyPI 安装；本机需 Python ≥3.11 与 git）。
+- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**（PowerShell 用 `$env:BOTLAB_ALLOW_MISSING_UI='1';`）：UI 快照（`src/botlab/ui`）是生成产物不进 git，否则构建钩子拒绝出包。CLI 控制用不到 UI，此为官方支持用法。
 - 本地 checkout 若含 `src/botlab/ui`，可直接从该目录安装（同一提交、免开关、保留 UI，严格更优）。
-- 安装带 `serve` extra（中间件需要 aiohttp）：`pip install "botlab-python[serve]"`；
-  控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报
-  `missing_dependency`（exit 2），按提示补装即可。
-- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`。
+- 安装带 `serve` extra（中间件需要 aiohttp）：`BOTLAB_ALLOW_MISSING_UI=1 python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`；控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报 `missing_dependency`（exit 2），按提示补装即可。
+- 系统 pip 受限先建 venv；Windows PowerShell 用 `$env:BOTLAB_ALLOW_MISSING_UI='1'; py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`。
 
 ## 3. 启动中间件并配对
 

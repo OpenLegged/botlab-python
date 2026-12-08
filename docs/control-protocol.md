@@ -182,7 +182,7 @@ bounded execution. Pause/reset/disconnection never implicitly replay old command
 
 ## Generic middleware: `botlab control serve`
 
-`pip install "botlab-python[serve]"` adds the generic middleware. The client CLI stays
+`BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"` adds the generic middleware. The client CLI stays
 standard-library-only: `serve` imports its server module lazily, and without the extra
 reports `missing_dependency` (exit 2) instead of crashing.
 
