@@ -49,7 +49,13 @@ my-robot-project/
 | `assets/models/` | 单文件 ONNX 平铺；一组模型带附属文件时按模型组一个文件夹 |
 | 其他资产 | 场景 XML 连同贴图放同目录；`motions/`、`meshes/`、`data/` 沿用惯例目录 |
 | `import_tools/` | 仅动作导入类项目放 `file_rules.json` 等处理器声明 |
-| 不要建 | `manifest.json`（平台模板专属）、根级 `*.preset.yaml`、`botlab.yaml`（旧形态） |
+| `botlab.identity.json` | 工程身份（`{"id": "<uuid>"}`）：`botlab run` / `botlab build` 首次运行时在工程根写一次，随项目包走，与编辑器保存的工程同形；别删、别手改（`botlab validate` 与 `--headless` 不写） |
+| 不要建 | `manifest.json`（平台模板专属，工程根出现即跳过）、根级 `*.preset.yaml`、`botlab.yaml`（旧形态） |
+
+`assets/` 之外只放文本文件：二进制或未知类型的文件放在外面，`botlab run` / `build` /
+`validate` 与编辑器打开文件夹一样直接拒绝，不静默丢掉。目录 `.git`、`.hg`、`.svn`、
+`.botlab`、`__MACOSX`、`__pycache__`、`node_modules`、`tmp`、`.venv` 在任意层级都跳过
+（与编辑器一致）；`.github/` 这类其他点目录是工程文本，照常进包。
 
 ## 搭建步骤
 
@@ -181,11 +187,17 @@ yaml）；**设备文件是纯绑定表**（只说哪个键驱动哪一维，互
 ```bash
 botlab validate            # 收集声明、编译 plan、内存打包，不起服务
 botlab run                 # 浏览器调试环：本地目录实时装载，刷新生效
-botlab run --native        # 原生 CPython 执行（mujoco + onnxruntime），浏览器只读显示
+botlab run --native        # 原生 CPython 执行（mujoco + onnxruntime），编辑器演示模式负责显示与输入
 botlab run --headless      # 无头跑（CI/冒烟），BOTLAB_STEPS=<n> 限定步数
 botlab build               # 导出 project.botlab.zip（项目包，与编辑器「保存项目」「发布」同形：源码 + assets/，不带编译计划）
 botlab build --site <dir>  # 另出静态站点：站点自己的 release.zip = 项目包 + 根级 compiled.json（embed 唯一需要计划的地方）
 ```
+
+`--native` 下点编辑器的 Recompile（顶栏「更多运行操作」菜单，或 ⌘↵）：页面把此刻的源码
+（含 Monaco 里未保存的改动）发给 CLI，CLI 在 `<project>/.botlab/` 下铺一份临时工程（源码 +
+硬链接的资产，磁盘上的文件不动）换一个新 runner，页面跟着换 socket 重新应用同一份源码。
+资产仍读磁盘：编辑器里导入但没落盘的资产会挡住 Recompile 并说明原因。工程已应用后顶栏
+主按钮只是 Play / Pause，刷新页面只重读声明、不重启 runner。
 
 编译失败会点名缺失文件与字段；修完再验。动作导入类资产（NPZ/CSV）先在浏览器编辑器
 走 `prepare_asset` 转换，再回到 CLI 迭代。

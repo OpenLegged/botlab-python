@@ -17,8 +17,8 @@ class Host:
 @pytest.fixture
 def server(tmp_path):
     (tmp_path / "index.html").write_text("<html><head></head><body>editor</body></html>")
-    httpd, base = start_project_server(tmp_path, "127.0.0.1", 0,
-                                      ui_dir=tmp_path, release_provider=lambda: b"zip", hil=Host())
+    httpd, base = start_project_server(tmp_path, None, "127.0.0.1", 0,
+                                      ui_dir=tmp_path, hil=Host())
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -96,7 +96,7 @@ def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatc
     def serve(*args, **kwargs):
         state = kwargs["hil"].state()
         calls.append(state)
-        assert args[1] == "127.0.0.1"
+        assert args[2] == "127.0.0.1"
         assert state["selectedTarget"] == "command-line"
         assert not state["connected"] and state["session"] is None
         kwargs["hil"].close()

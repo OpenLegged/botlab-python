@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from botlab._project import PROJECT_IDENTITY_FILE
 from botlab._server import start_project_server
 from botlab.hil.agent import AgentServer, AgentState
 from botlab.hil.host import HilHost
@@ -61,8 +62,8 @@ def management(project_dir, tmp_path, monkeypatch):
     ui = state_root / "ui"
     ui.mkdir()
     (ui / "index.html").write_text("<html><head></head><body>test</body></html>")
-    httpd, base = start_project_server(project_dir, "127.0.0.1", 0, ui_dir=ui,
-                                      release_provider=lambda: b"zip", hil=host)
+    httpd, base = start_project_server(project_dir, None, "127.0.0.1", 0, ui_dir=ui,
+                                      hil=host)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
 
@@ -123,8 +124,10 @@ def test_full_build_deploy_load_run_stop_unload_management(management):
 
 
 def browser_sources(host):
+    """What the browser sends back: the project text it was served — the
+    identity file included, as `botlab run` mints it before serving."""
     return {name: (host.project_dir / name).read_text()
-            for name in ("main.py", "controller.py", "robot.preset.yaml")}
+            for name in ("main.py", "controller.py", "robot.preset.yaml", PROJECT_IDENTITY_FILE)}
 
 
 def prepare_loaded_project(api):
@@ -152,7 +155,8 @@ def test_deploy_requires_existing_build_without_remote_changes(management, monke
     assert host.artifact is None
     assert host.application["built"] is None
     assert agent.store.list() == []
-    assert not (host.project_dir / ".botlab").exists()
+    # Nothing was built, so the project folder was not touched either.
+    assert not (host.project_dir / PROJECT_IDENTITY_FILE).exists()
 
 
 def test_deploy_keeps_built_artifact_after_local_sources_and_model_change(management, monkeypatch):
@@ -240,7 +244,7 @@ def test_stepwise_run_rejects_unmatched_local_project_without_changing_selection
     selected = prepare_loaded_project(api)
     body = loaded_start_body(host, selected)
     before = copy.deepcopy(host.application)
-    identity_file = host.project_dir / ".botlab/project.json"
+    identity_file = host.project_dir / PROJECT_IDENTITY_FILE
     if change == "browser":
         body["sources"]["controller.py"] += "\n# Unsaved edit\n"
     elif change == "disk":
@@ -251,7 +255,7 @@ def test_stepwise_run_rejects_unmatched_local_project_without_changing_selection
         model = host.project_dir / "assets/models/policy.onnx"
         model.write_bytes(model.read_bytes() + b"\x12\x07changed")
     elif change == "identity":
-        identity_file.write_text(json.dumps({"schema": 1, "id": "another-project"}))
+        identity_file.write_text(json.dumps({"id": "another-project"}))
     elif change == "missing_identity":
         identity_file.unlink()
     else:
@@ -434,8 +438,7 @@ def test_browser_source_mismatch_does_not_deploy_or_start(management):
     assert agent.store.list() == []
     assert agent.session is None
     assert agent.loaded is None
-    assert not (host.project_dir / ".botlab/project.json").exists()
-    started = completed(api, api("POST", "/hil/start", {"sources": sources}))
+    started = completed(api, api("POST", "/hil/start", {"sources": browser_sources(host)}))
     assert started["session"]
     assert len(agent.store.list()) == 1
     api("POST", "/hil/stop")
@@ -589,7 +592,7 @@ def test_cancel_before_start_request_arrives_never_builds_or_leases(management):
     assert result["operation"]["phase"] == "cancelled"
     assert agent.store.list() == []
     assert agent.session is agent.loaded is None
-    assert not (host.project_dir / ".botlab/project.json").exists()
+    assert not (host.project_dir / PROJECT_IDENTITY_FILE).exists()
 
 
 def test_cancel_pending_build_is_responsive_and_does_not_deploy(management, monkeypatch):
@@ -1009,10 +1012,13 @@ def test_scoped_scan_disconnected_does_not_select_or_connect_main(management):
     assert "Choose a configured target" in missing["operation"]["error"]
 
 
-def test_scoped_other_target_inventory_and_delete_preserve_main(management, tmp_path):
+def test_scoped_other_target_inventory_and_delete_preserve_main(management, tmp_path_factory):
     from tests.test_hil_projects import Backend
     host, main_agent, api = management
-    other_state = AgentState(tmp_path / "other-cache", Backend(), root=tmp_path / "other-target")
+    # The other target's store lives outside the project folder, like the
+    # management state: a binary in the project tree outside assets/ is refused.
+    other_root = tmp_path_factory.mktemp("other-target")
+    other_state = AgentState(other_root / "cache", Backend(), root=other_root / "target")
     other_agent = AgentServer(("127.0.0.1", 0), other_state)
     thread = threading.Thread(target=other_agent.serve_forever, daemon=True)
     thread.start()

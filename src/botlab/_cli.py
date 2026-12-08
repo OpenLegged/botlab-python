@@ -5,9 +5,10 @@
   tree, editor, Console/Watch/Metrics panels — from live sources and assets
   straight from the directory, so edits land on reload. No zip file is
   written. ``--native`` executes the project locally instead (local MuJoCo +
-  ONNX Runtime, needs the ``runtime`` extra) and opens the browser as a
-  read-only ``?ws=`` viewer of the running simulation. ``--headless`` runs
-  natively without a viewer or HTTP server.
+  ONNX Runtime, needs the ``runtime`` extra): the same editor opens in
+  presentation mode and drives the native process — parameters, reset,
+  play/pause and input all work, physics and inference just run in CPython.
+  ``--headless`` runs natively without a browser or HTTP server.
 - ``botlab build [PROJECT_DIR]`` — write ``project.botlab.zip`` locally (no
   server, no upload): the project archive, the same ``botlab-project`` v1
   container the BotLab editor saves and uploads — sources and assets, no
@@ -18,7 +19,12 @@
   a project with no compiled plan (``Signal.action(modify=...)``) still gets
   its archive; ``--site`` refuses it.
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
-  UI snapshot tools, and the bundled docs location.
+  the browser runtime cache tools, and the bundled docs location.
+
+``run`` (except ``--headless`` and ``--browser-adapter``) and ``build`` mint the
+project identity (``botlab.identity.json``, the file the editor mints when it
+installs a workspace and every package carries) into the project directory when
+it is missing; ``validate``, ``--headless`` and adapter runs never write.
 
 Any standard two-file BotLab project works; nothing here knows about a specific
 robot or policy.
@@ -36,16 +42,16 @@ from pathlib import Path
 from . import __version__
 from ._browser_runtime import (
     browser_runtime_cache_dir,
+    browser_runtime_cache_valid,
     ensure_browser_runtime,
     export_browser_runtime,
     fetch_browser_runtime,
 )
-from ._debug import DebugReleaseProvider, _project_signature, build_debug_release
 from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
-from ._project import load_project
+from ._project import ensure_project_identity, load_project
 from ._release import PROJECT_ARCHIVE_ENTRY, create_project_archive, create_release_zip
-from ._server import serve_project, ui_snapshot_dir
+from ._server import serve_project
 
 
 def _print_project_summary(project) -> None:
@@ -62,7 +68,7 @@ def _print_project_summary(project) -> None:
         print(
             "[botlab] plan: Signal.action(modify=...) or a custom Controller.step() keeps the "
             "project in Python — the editor runs it in Pyodide, `--native` locally; the project "
-            "archive is written all the same, only a site / embed preview is out"
+            "archive is written all the same, only a site is out"
         )
 
 
@@ -144,9 +150,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     target = getattr(args, "hil", None)
     if target is not None and (adapter or args.native or args.headless or args.out or args.no_server):
         raise BotLabError("--hil requires the standard live browser run.")
-    args.host = args.host or ("0.0.0.0" if args.native or args.headless else "127.0.0.1")
+    args.host = args.host or "127.0.0.1"
     if target is not None and args.host not in ("127.0.0.1", "localhost"):
         raise BotLabError("HIL requires --host 127.0.0.1 or localhost.")
+    if args.native and args.host not in ("127.0.0.1", "localhost"):
+        raise BotLabError(
+            "--native requires --host 127.0.0.1 or localhost: the browser drives the "
+            "runner over a loopback-only socket."
+        )
     if adapter:
         return _run_browser_adapter(args, project_dir)
     if getattr(args, "inference_endpoint", None):
@@ -166,47 +177,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print("[botlab.run] interrupted", file=sys.stderr)
             return 130
 
+    # The editor mints the project identity when it installs a workspace; the
+    # CLI does the same before the project is loaded, so the sources it serves
+    # (and the HIL host compares against the browser's) carry the same file.
+    ensure_project_identity(project_dir)
     project = load_project(project_dir)
     if os.environ.get("BOTLAB_VERBOSE"):
         _print_project_summary(project)
 
     if args.out:
         # --out writes the project archive — the same package `botlab build`
-        # writes — and, unless --no-server, reviews the frozen artifact through
-        # /embed.html, which only plays a compiled plan: refuse before writing
-        # rather than serve a page that cannot run.
-        if project.compiled_plan is None and not args.no_server:
-            raise BotLabError(
-                "--out previews the frozen archive through /embed.html, which cannot play a "
-                "project with no compiled plan (Signal.action(modify=...) or a custom "
-                "Controller.step()). Add --no-server to write the project archive alone, or "
-                "run without --out for the editor debug loop."
-            )
+        # writes — and stops: a local run has no embed surface to preview it
+        # on (`botlab build --site` builds one for any static server).
         package = create_project_archive(project)
         project_archive = Path(args.out).resolve()
         project_archive.write_bytes(package)
         print(f"[botlab] wrote {project_archive} ({len(package)} bytes) — the project archive")
-        if args.no_server:
-            return 0
-        # The embed only plays a release.zip (the archive plus its compiled
-        # plan): compose it in memory from the same project — the package is
-        # deterministic, so its archive half is exactly the file just written
-        # — and serve that frozen release, rebuild-on-change off.
-        release = create_release_zip(project)
-        serve_project(
-            project_dir,
-            args.host,
-            args.port,
-            open_browser=not args.no_browser,
-            release_provider=lambda: release,
-            entry="/embed.html",
-            ui_dir=ensure_browser_runtime(),
-        )
         return 0
 
     if args.native:
         # Native execution: physics and inference run in a local CPython
-        # subprocess; the browser only renders the loopback display stream.
+        # subprocess; the editor in presentation mode drives it over the
+        # loopback display socket.
         if args.no_server:
             return 0
         require_native_runtime()
@@ -221,20 +213,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     # Default: the browser editor debug loop (the full web UI). The editor
     # itself executes the project (MuJoCo WASM + ONNX Runtime Web); this
-    # server only feeds it sources and assets, rebuilding on change so edits
-    # land on reload. `--browser` spells the default out explicitly.
-    # A modify= project has no compiled plan, so there is no release.zip for
-    # /embed.html to play (the embed only runs compiled plans); the editor
-    # still executes it in Pyodide, so the loop serves on without one.
-    provider = None
-    if project.compiled_plan is not None:
-        package = build_debug_release(project)
-        provider = DebugReleaseProvider(project_dir, package, _project_signature(project_dir))
-        if os.environ.get("BOTLAB_VERBOSE"):
-            print(
-                f"[botlab] debug release.zip: {len(package)} bytes in memory (no zip written) — "
-                "edit the project, reload the page, the release rebuilds"
-            )
+    # server only feeds it sources and assets so edits land on reload.
+    # `--browser` spells the default out explicitly.
     if args.no_server:
         return 0
     from .hil import HilHost
@@ -255,10 +235,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise BotLabError(str(error)) from error
     serve_project(
         project_dir,
+        None,
         args.host,
         args.port,
         open_browser=not args.no_browser,
-        release_provider=provider,
         ui_dir=runtime,
         hil=hil,
     )
@@ -270,9 +250,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     ``--site`` additionally assembles the static site around the site's own
     ``release.zip`` — the project archive plus its ``compiled.json``, the only
-    artifact that carries the plan.
+    artifact that carries the plan. Like the editor's save, the archive carries
+    the project identity file; it is minted here when the project has none.
     """
     project_dir = Path(args.project_dir or ".").resolve()
+    ensure_project_identity(project_dir)
     project = load_project(project_dir)
     package = create_project_archive(project)
     if args.site:
@@ -312,19 +294,15 @@ def _botlab_checkout(args: argparse.Namespace) -> Path:
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
-    from ._ui_sync import sync_ui_snapshot
-
     if args.action == "status":
-        target = ui_snapshot_dir()
-        print(f"UI snapshot: {target}")
-        print(f"native viewer index.html present: {(target / 'index.html').is_file()}")
-        print(f"embed.html present: {(target / 'embed.html').is_file()}")
-        print(f"browser runtime cache: {browser_runtime_cache_dir()}")
+        target = browser_runtime_cache_dir()
+        print(f"browser runtime cache: {target}")
+        print(f"installed: {browser_runtime_cache_valid(target)}")
         return 0
     if args.action == "sync":
+        # A BotLab checkout's `dist/` into the version cache in one step: the
+        # same archive `ui export` writes and `ui fetch --archive` installs.
         checkout = _botlab_checkout(args)
-        synced = sync_ui_snapshot(checkout, ui_snapshot_dir())
-        print(f"synced {synced} files into {ui_snapshot_dir()}")
         cache_root = browser_runtime_cache_dir().parent
         cache_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".sync-", dir=cache_root) as temporary:
@@ -546,7 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser(
         "run",
         help="run a project in the browser editor (the full web UI); "
-        "--native executes locally with a read-only viewer",
+        "--native executes locally, driven from the editor's presentation mode",
     )
     run.add_argument("project_dir", nargs="?", default=".", help="project directory (default: cwd)")
     execution = run.add_mutually_exclusive_group()
@@ -559,16 +537,16 @@ def build_parser() -> argparse.ArgumentParser:
     execution.add_argument(
         "--native",
         action="store_true",
-        help="execute natively in CPython (local MuJoCo + ONNX Runtime); the "
-        "browser only renders a read-only ``?ws=`` viewer of the simulation",
+        help="execute natively in CPython (local MuJoCo + ONNX Runtime) while the "
+        "editor's presentation mode drives it over a loopback socket",
     )
     execution.add_argument(
         "--headless",
         action="store_true",
-        help="run natively without a viewer or HTTP server (supports custom Python controllers)",
+        help="run natively without a browser or HTTP server (supports custom Python controllers)",
     )
     run.add_argument(
-        "--host", help="bind address (browser default: 127.0.0.1; native: 0.0.0.0)",
+        "--host", help="bind address (default: 127.0.0.1; --native and --hil refuse others)",
     )
     run.add_argument(
         "--hil", metavar="TARGET",
@@ -586,14 +564,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--out",
         help="write the project archive to this path (the package `botlab build` writes, no "
-        "compiled plan) and serve /embed.html on it instead of the editor debug loop "
-        "(disables rebuild-on-change; add --no-server to write it alone)",
+        "compiled plan) and exit instead of serving the editor",
     )
     run.add_argument(
         "--no-server",
         action="store_true",
-        help="build the archive and exit without serving (smoke test; no file written "
-        "unless --out is given)",
+        help="load the project and exit without serving (smoke test; no archive written)",
     )
     run.add_argument("--no-browser", action="store_true", help="do not auto-open the browser")
     run.add_argument(
@@ -631,7 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("project_dir", nargs="?", default=".", help="project directory (default: cwd)")
     validate.set_defaults(func=_cmd_validate)
 
-    ui = subparsers.add_parser("ui", help="manage the bundled BotLab UI snapshot")
+    ui = subparsers.add_parser("ui", help="manage the cached BotLab browser runtime (the editor is not part of the wheel)")
     ui.add_argument("action", choices=["sync", "status", "export", "fetch"])
     ui.add_argument(
         "--botlab",

@@ -90,18 +90,15 @@ def test_project_archive_carries_no_compiled_plan(project_dir: Path):
         read_project_archive(package)
 
 
-@pytest.mark.parametrize("compression", ["deflate", "stored"])
-def test_release_zip_is_the_package_plus_compiled_json(project_dir: Path, compression: str):
+def test_release_zip_is_the_package_plus_compiled_json(project_dir: Path):
     """release.zip = the project archive byte for byte, plus its compiled.json
     right after the container manifest, compressed like every other entry."""
     project = load_project(project_dir)
-    package = create_project_archive(project, compression=compression)
-    release = create_release_zip(project, compression=compression)
+    package = create_project_archive(project)
+    release = create_release_zip(project)
     assert _names(release) == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY, *_names(package)[1:]]
     with zipfile.ZipFile(io.BytesIO(release)) as archive:
-        assert set(info.compress_type for info in archive.infolist()) == {
-            zipfile.ZIP_STORED if compression == "stored" else zipfile.ZIP_DEFLATED
-        }
+        assert {info.compress_type for info in archive.infolist()} == {zipfile.ZIP_DEFLATED}
     packed = unpack_project_archive(package)
     shipped = unpack_project_archive(release)
     assert {name: data for name, data in shipped["entries"].items() if name != COMPILED_PLAN_ENTRY} == (
@@ -119,11 +116,6 @@ def test_release_zip_refuses_a_project_without_a_plan(modify_project_dir: Path):
     with pytest.raises(BotLabError, match="carries no compiled plan"):
         create_release_zip(project)
     assert COMPILED_PLAN_ENTRY not in _names(create_project_archive(project))
-
-
-def test_archive_rejects_an_unknown_compression(project_dir: Path):
-    with pytest.raises(BotLabError, match="archive compression must be 'deflate' or 'stored'"):
-        create_project_archive(load_project(project_dir), compression="lzma")
 
 
 def test_binary_resource_outside_assets_is_rejected(project_dir: Path):
@@ -265,6 +257,34 @@ def test_inventory_ids_mirror_the_editor_synthetic_ids(project_dir: Path):
     ]
     assert "workspace-asset-assets-a-b-c.obj" not in [a["resourceId"] for a in manifest["assets"]]
     read_project_archive(create_release_zip(project))
+
+
+def test_undeclared_files_under_assets_travel_as_inventory_entries(project_dir: Path):
+    """The whole assets/ tree travels, the way the editor lists the folder it
+    opens: an undeclared model and a note next to it are inventory entries, so
+    a package saved in the editor and one built here carry the same files. The
+    project walker's skips apply (ignored directories, OS junk)."""
+    models = project_dir / "assets" / "models"
+    (models / "unrelated.onnx").write_bytes(b"not declared")
+    (models / "notes.md").write_text("# notes\n")
+    (models / "__pycache__").mkdir()
+    (models / "__pycache__" / "policy.cpython-312.pyc").write_bytes(b"cache")
+    (models / ".DS_Store").write_bytes(b"junk")
+    project = load_project(project_dir)
+    release = unpack_project_archive(create_project_archive(project))
+    inventory = [a for a in release["workspace"]["assets"] if a["resourceId"].startswith("workspace-asset-")]
+    assert [(a["path"], a["role"]) for a in inventory] == [
+        ("assets/models/notes.md", "mesh"),
+        ("assets/models/unrelated.onnx", "mesh"),
+    ]
+    assert release["workspace"]["assetPaths"] == [
+        "assets/models/notes.md",
+        "assets/models/policy.onnx",
+        "assets/models/unrelated.onnx",
+        "assets/robot/scene.xml",
+    ]
+    assert release["entries"]["assets/models/unrelated.onnx"] == b"not declared"
+    assert not any("__pycache__" in name or name.endswith(".DS_Store") for name in release["entries"])
 
 
 def test_declared_file_removed_after_load_is_an_error(project_dir: Path):

@@ -12,13 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
-    env:
-      # Fresh clones have no src/botlab/ui display frontend (gitignored,
-      # regenerated with `botlab ui sync`); tests must pass without it. The
-      # CI builds an explicitly incomplete source wheel for install-contract
-      # tests only. A real candidate wheel must pass scripts/verify_wheel.py
-      # without --source-wheel and separate browser acceptance before upload.
-      BOTLAB_ALLOW_MISSING_UI: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -50,7 +43,7 @@ jobs:
       - name: Verify native processor parity with frozen browser traces
         run: uv run python -m botlab._runtime.golden_check tests/fixtures/processors.json
 
-      - name: Verify non-editable source wheel contract (no UI; not a release gate)
+      - name: Verify non-editable source wheel contract (not a release gate)
         run: |
           uv build --wheel --out-dir tmp/source-wheel
           uv run --no-sync python scripts/verify_wheel.py tmp/source-wheel/*.whl --source-wheel --out tmp/source-wheel-check

@@ -48,11 +48,9 @@ Follow the user's token choice:
 
 - Source: PyPI `botlab-python>=0.4.1`; fall back to the git source
   `git+https://github.com/OpenLegged/botlab-python.git@main` only when an unreleased fix is needed.
-- ⚠️ **git-source builds must be prefixed with `BOTLAB_ALLOW_MISSING_UI=1`**: the UI snapshot
-  (`src/botlab/ui`) is a generated artifact that never enters git; without the prefix the build
-  hook refuses to produce a package. HIL never touches the UI — this is a supported mode.
-- A local checkout that contains `src/botlab/ui` can be installed from that directory directly
-  (same commit, no toggle, keeps the UI — strictly better).
+- The wheel ships no UI (the editor is a separate browser-runtime archive; the HIL gateway,
+  agent and target never need it), so both the git source and a local checkout `pip install` /
+  `uv build` directly with no prerequisite artifacts.
 - Extras: `[gateway]` = websockets (gateway machine); `[target]` = numpy + onnxruntime +
   websockets (required for on-device inference; without it the agent registers but cannot run
   models); `[runtime]` = local MuJoCo simulation, not needed for HIL.
@@ -104,7 +102,7 @@ one back per `skills/README.md`.
 ```bash
 # Assistant machine (internet + a checkout of this repo): build this package's wheel + download dependency wheels for the board's tags
 # --python-version/--abi must equal the Python the board venv will use (example: 3.12/aarch64)
-uv build --wheel   # the local checkout contains src/botlab/ui, so no BOTLAB_ALLOW_MISSING_UI needed
+uv build --wheel
 python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
@@ -176,8 +174,6 @@ and is never stored.
 Paste the full error, analyze the root cause, then act — never blindly switch ports or reinstall.
 Known-trap quick reference:
 
-- `src/botlab/ui is missing` → the git source lacks the UI snapshot; prefix the install command
-  with `BOTLAB_ALLOW_MISSING_UI=1`;
 - Port-related errors → check occupancy with `lsof -iTCP:<port>` before deciding; don't just
   switch ports;
 - The agent registers but inference errors → missing `[target]` extras (numpy/onnxruntime);
