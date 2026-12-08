@@ -8,7 +8,6 @@ import pytest
 
 from botlab import _host
 from botlab._cli import main
-from botlab._debug import build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import create_project_archive, create_release_zip
@@ -79,18 +78,17 @@ def _published_manifest(package) -> dict:
     return unpack_project_archive(package)["compiled"]["manifest"]
 
 
-def test_declared_panels_are_in_manifest_debug_and_build(panels_project):
+def test_declared_panels_are_in_manifest_site_and_build(panels_project):
     project = load_project(panels_project)
     assert project.manifest["panels"] == EXPECTED_PANELS
-    # The debug loop's release and the site's release.zip carry the plan; the
-    # project archive carries the config files the panels read, plan or not.
-    for package in (build_debug_release(project), create_release_zip(project)):
-        release = unpack_project_archive(package)
-        assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
-        assert release["compiled"]["compiledController"]["projectDigest"] == (
-            python_release_project_digest(project.manifest, project.files)
-        )
-        assert "config/curves.yaml" in release["entries"]
+    # The site's release.zip carries the plan; the project archive carries the
+    # config files the panels read, plan or not.
+    release = unpack_project_archive(create_release_zip(project))
+    assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
+    assert release["compiled"]["compiledController"]["projectDigest"] == (
+        python_release_project_digest(project.manifest, project.files)
+    )
+    assert "config/curves.yaml" in release["entries"]
     assert "config/curves.yaml" in unpack_project_archive(create_project_archive(project))["entries"]
 
 

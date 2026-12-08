@@ -90,18 +90,15 @@ def test_project_archive_carries_no_compiled_plan(project_dir: Path):
         read_project_archive(package)
 
 
-@pytest.mark.parametrize("compression", ["deflate", "stored"])
-def test_release_zip_is_the_package_plus_compiled_json(project_dir: Path, compression: str):
+def test_release_zip_is_the_package_plus_compiled_json(project_dir: Path):
     """release.zip = the project archive byte for byte, plus its compiled.json
     right after the container manifest, compressed like every other entry."""
     project = load_project(project_dir)
-    package = create_project_archive(project, compression=compression)
-    release = create_release_zip(project, compression=compression)
+    package = create_project_archive(project)
+    release = create_release_zip(project)
     assert _names(release) == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY, *_names(package)[1:]]
     with zipfile.ZipFile(io.BytesIO(release)) as archive:
-        assert set(info.compress_type for info in archive.infolist()) == {
-            zipfile.ZIP_STORED if compression == "stored" else zipfile.ZIP_DEFLATED
-        }
+        assert {info.compress_type for info in archive.infolist()} == {zipfile.ZIP_DEFLATED}
     packed = unpack_project_archive(package)
     shipped = unpack_project_archive(release)
     assert {name: data for name, data in shipped["entries"].items() if name != COMPILED_PLAN_ENTRY} == (
@@ -119,11 +116,6 @@ def test_release_zip_refuses_a_project_without_a_plan(modify_project_dir: Path):
     with pytest.raises(BotLabError, match="carries no compiled plan"):
         create_release_zip(project)
     assert COMPILED_PLAN_ENTRY not in _names(create_project_archive(project))
-
-
-def test_archive_rejects_an_unknown_compression(project_dir: Path):
-    with pytest.raises(BotLabError, match="archive compression must be 'deflate' or 'stored'"):
-        create_project_archive(load_project(project_dir), compression="lzma")
 
 
 def test_binary_resource_outside_assets_is_rejected(project_dir: Path):

@@ -1,8 +1,12 @@
 """Install and exercise an immutable candidate wheel in a new isolated environment.
 
-Requires uv on PATH. This gate produces a real site for separate browser acceptance;
-it neither builds the input wheel nor uploads anything. --source-wheel is the CI
-contract check for a source checkout without the private BotLab UI build.
+Requires uv on PATH. The wheel ships no UI: `botlab run --native` serves the
+editor from the separately distributed browser runtime, which candidate
+acceptance installs from --browser-runtime before driving the native flow and
+assembling a real site for separate browser acceptance. --source-wheel is the
+CI contract check for a source checkout: docs, CLI, compilation and native
+MuJoCo only, no runtime import, native run or site. The gate neither builds
+the input wheel nor uploads anything.
 """
 
 from __future__ import annotations
@@ -11,9 +15,16 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -84,41 +95,110 @@ assert scripts == {
 for name in ("component-reference.md", "decision-table.md", "error-guide.md"):
     assert (root / "docs" / name).is_file(), name
 assert not any(root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
-if sys.argv[2] == "release":
-    for name in ("index.html", "embed.html"):
-        assert (root / "ui" / name).is_file(), name
-else:
-    assert not (root / "ui").exists(), "source-wheel check expects no UI"
+assert not (root / "ui").exists(), "the package ships no UI; the browser runtime is a separate cache"
 print(json.dumps({"package": str(root), "version": dist.version,
                   "mujoco": mujoco.__version__, "direct_url": direct}, indent=2))
 '''
 
 
-def verify_archive(wheel: Path, *, source_wheel: bool) -> None:
+def verify_archive(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         required = {f"botlab/docs/{name}" for name in DOCS}
         required.update({"botlab/_cli.py", "botlab/_runtime/run.py"})
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
-        if source_wheel:
-            if any(name.startswith("botlab/ui/") for name in names):
-                raise ValueError("--source-wheel expects a CI wheel without the UI snapshot")
-        else:
-            required.update({"botlab/ui/index.html", "botlab/ui/embed.html"})
+        if any(name.startswith("botlab/ui/") for name in names):
+            raise ValueError("the wheel ships no UI snapshot; the browser runtime is a separate archive")
         missing = required - names
         if missing:
             raise ValueError(f"wheel is missing required files: {', '.join(sorted(missing))}")
+
+
+def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]) -> dict:
+    """``botlab run --native`` from the installed wheel: the page it serves is
+    the editor carrying the runner's socket, ``embed.html`` is not part of a
+    local run, and Ctrl+C stops the runner (exit 130). Windows has no SIGINT
+    to send a child: the CLI's process tree is ended there instead and the
+    exit code is not checked."""
+    command = [str(cli), "run", str(project), "--native", "--no-browser",
+               "--host", "127.0.0.1", "--port", "0"]
+    print(f"[native-editor] {' '.join(command)}", flush=True)
+    process = subprocess.Popen(command, cwd=out, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    output: list[str] = []
+    reader = threading.Thread(target=lambda: output.extend(process.stdout), daemon=True)
+    reader.start()
+    editor_url = None
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        editor_url = next((match.group(1) for line in output
+                           if (match := re.search(r"Editor: (http://127\.0\.0\.1:\d+)/", line))), None)
+        if editor_url and any("Stream: ws://" in line for line in output):
+            break
+        time.sleep(0.2)
+    try:
+        if editor_url is None or not any("Stream: ws://" in line for line in output):
+            raise RuntimeError("`botlab run --native` did not report its editor and stream; see native-editor.log")
+        with urllib.request.urlopen(f"{editor_url}/", timeout=10) as response:
+            page = response.read().decode("utf-8")
+        if "window.BOTLAB_NATIVE_DISPLAY=" not in page or "ws://127.0.0.1:" not in page:
+            raise RuntimeError("the served editor page does not carry the runner's display socket")
+        try:
+            urllib.request.urlopen(f"{editor_url}/embed.html", timeout=10)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            raise RuntimeError("embed.html must not be part of a local run")
+    finally:
+        if process.poll() is None:
+            if os.name == "nt":
+                # A CLI ended outright cannot stop its runner there: take the
+                # whole tree, runner included.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False)
+            else:
+                process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        reader.join(timeout=1)
+        (out / "native-editor.log").write_text("".join(output), encoding="utf-8")
+        print("".join(output), end="", flush=True)
+    # The runner's display socket went with the CLI: Ctrl+C makes the CLI stop
+    # the runner on its way out, the Windows tree kill takes it along.
+    stream_port = int(re.search(r"Stream: ws://127\.0\.0\.1:(\d+)/", "".join(output)).group(1))
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", stream_port), timeout=1):
+                pass
+        except OSError:
+            break
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the native runner still holds its display socket (port {stream_port}) after the CLI stopped")
+        time.sleep(0.1)
+    if os.name != "nt" and (
+        process.returncode != 130 or not any("stopping the native run" in line for line in output)
+    ):
+        raise RuntimeError(f"`botlab run --native` did not stop on Ctrl+C (exit {process.returncode}); see native-editor.log")
+    return {"label": "native-editor", "argv": command, "exit_code": process.returncode}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--out", required=True, type=Path, help="new directory for evidence and venv")
-    parser.add_argument("--source-wheel", action="store_true", help="CI contract only: no UI/site")
+    parser.add_argument("--source-wheel", action="store_true", help="CI contract only: no runtime import, native run or site")
     parser.add_argument("--browser-runtime", type=Path,
-                        help="separate version-matched runtime archive for offline site acceptance")
+                        help="separate version-matched runtime archive; required without --source-wheel")
     args = parser.parse_args(argv)
+    if not args.source_wheel and args.browser_runtime is None:
+        parser.error("--browser-runtime is required for candidate acceptance: `botlab run --native` serves the cached runtime")
     wheel, out = args.wheel.resolve(), args.out.resolve()
     if not wheel.is_file() or wheel.suffix != ".whl":
         parser.error("wheel must be an existing .whl file")
@@ -127,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     uv = shutil.which("uv")
     if uv is None:
         parser.error("uv must be installed and available on PATH")
-    verify_archive(wheel, source_wheel=args.source_wheel)
+    verify_archive(wheel)
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     runtime = args.browser_runtime.resolve() if args.browser_runtime else None
     if runtime is not None and not runtime.is_file():
@@ -167,14 +247,13 @@ def main(argv: list[str] | None = None) -> int:
         python = bin_dir / ("python.exe" if os.name == "nt" else "python")
         cli = bin_dir / ("botlab.exe" if os.name == "nt" else "botlab")
         run("install", [uv, "pip", "install", "--python", str(python), f"{wheel}[runtime]"])
-        run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel), report["mode"]])
+        run("installed", [str(python), "-I", "-c", CHECK_INSTALL, str(wheel)])
         run("version", [str(cli), "--version"])
         docs_output = run("docs", [str(cli), "docs"])
         if not all(name in docs_output for name in DOCS):
             raise RuntimeError("botlab docs did not list every bundled reference")
-        ui_output = run("ui-status", [str(cli), "ui", "status"])
-        if not args.source_wheel and ui_output.count("present: True") != 2:
-            raise RuntimeError("botlab ui status did not report both real entrypoints")
+        if "installed: False" not in run("ui-status", [str(cli), "ui", "status"]):
+            raise RuntimeError("botlab ui status reported a runtime before any was imported")
         project = out / "project"
         project.mkdir()
         # The release archive classifies by prefix: binary resources (the robot
@@ -193,12 +272,11 @@ def main(argv: list[str] | None = None) -> int:
         if (out / "browser-cache").exists():
             raise RuntimeError("compilation or native execution acquired a browser runtime")
         if not args.source_wheel:
-            run("native-viewer", [str(cli), "run", str(project), "--native", "--no-browser",
-                                  "--host", "127.0.0.1", "--port", "0"], extra_env=steps_env)
-            if (out / "browser-cache").exists():
-                raise RuntimeError("the native viewer acquired a browser runtime")
-            if runtime is not None:
-                run("runtime-import", [str(cli), "ui", "fetch", "--archive", str(runtime)])
+            assert runtime is not None
+            run("runtime-import", [str(cli), "ui", "fetch", "--archive", str(runtime)])
+            if "installed: True" not in run("ui-status-imported", [str(cli), "ui", "status"]):
+                raise RuntimeError("botlab ui status did not report the imported runtime")
+            commands.append(native_editor_smoke(out, cli, project, env))
             site = out / "site"
             run("site", [str(cli), "build", str(project), "--site", str(site)])
             if not (site / "index.html").is_file() or not any(site.rglob("*.wasm")):
@@ -209,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         if runtime is not None and hashlib.sha256(runtime.read_bytes()).hexdigest() != runtime_digest:
             raise RuntimeError("input browser runtime changed during acceptance")
         report["exit_code"] = 0
-        print("PASS: " + ("source wheel contract (no UI/site; not a release gate)"
+        print("PASS: " + ("source wheel contract (no runtime import, native run or site; not a release gate)"
                           if args.source_wheel else "candidate wheel; browser acceptance still required"))
         return 0
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:

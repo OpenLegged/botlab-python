@@ -8,10 +8,6 @@ dist/
 # Environments
 .venv/
 
-# Generated Three.js display frontend; the full browser runtime lives in the
-# versioned external cache, never in the Python package or git.
-src/botlab/ui/
-
 # Tooling
 .pytest_cache/
 .ruff_cache/

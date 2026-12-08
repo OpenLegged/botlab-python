@@ -495,8 +495,9 @@ def test_nested_python_package_is_collected_and_evicted(tmp_path: Path):
 def test_walk_skips_entries_written_between_builds(nested_config_project: Path):
     first = load_project(nested_config_project)
     # older CLI versions left .botlab/project.json in a project, a built folder
-    # carries project.botlab.zip / an unpacked botlab.project.json, and macOS
-    # drops .DS_Store anywhere — none of them may change the collected file set
+    # carries project.botlab.zip / an unpacked botlab.project.json, macOS
+    # drops .DS_Store anywhere, and a native run leaves MuJoCo's own log in the
+    # project directory — none of them may change the collected file set
     # or the digest
     legacy_identity = nested_config_project / ".botlab"
     legacy_identity.mkdir()
@@ -504,6 +505,7 @@ def test_walk_skips_entries_written_between_builds(nested_config_project: Path):
     (nested_config_project / ".DS_Store").write_bytes(b"\x00\x01")
     (nested_config_project / "project.botlab.zip").write_bytes(b"PK\x05\x06")
     (nested_config_project / "botlab.project.json").write_text('{"format": "botlab-project"}\n', encoding="utf-8")
+    (nested_config_project / "MUJOCO_LOG.TXT").write_text("WARNING: Nan in QACC\n", encoding="utf-8")
     second = load_project(nested_config_project)
     assert second.files == first.files
     assert second.project_digest == first.project_digest
