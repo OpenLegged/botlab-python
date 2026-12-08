@@ -11,7 +11,10 @@ import importlib
 
 RUNTIME_REQUIREMENTS = ("numpy", "mujoco", "onnxruntime", "websockets")
 
-_INSTALL_COMMAND = 'pip install "botlab-python[runtime]"'
+_INSTALL_COMMAND = (
+    'BOTLAB_ALLOW_MISSING_UI=1 pip install '
+    '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"'
+)
 
 
 class RuntimeDependenciesError(RuntimeError):

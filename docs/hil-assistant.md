@@ -28,13 +28,13 @@
 
 ## 2. 安装 / 更新
 
-- 源：PyPI `botlab-python>=0.4.1`；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
-- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**：UI 快照（`src/botlab/ui`）是生成产物不进 git，否则构建钩子拒绝出包。HIL 场景用不到 UI，此为官方支持用法。
+- 源：GitHub `main` 源码 `git+https://github.com/OpenLegged/botlab-python.git@main`（不从 PyPI 安装）。
+- ⚠️ **git 源构建必须前缀 `BOTLAB_ALLOW_MISSING_UI=1`**（PowerShell 用 `$env:BOTLAB_ALLOW_MISSING_UI='1';`）：UI 快照（`src/botlab/ui`）是生成产物不进 git，否则构建钩子拒绝出包。HIL 场景用不到 UI，此为官方支持用法。
 - 本地 checkout 若含 `src/botlab/ui`，可直接从该目录安装（同一提交、免开关、保留 UI，严格更优）。
 - extras：`[gateway]` = websockets（网关机）；`[target]` = numpy + onnxruntime + websockets（设备端推理必需，缺了 agent 能注册但跑不了模型）；`[runtime]` = 本地 MuJoCo 仿真，HIL 不需要。
 - **板卡等无外网机器一律离线装**：助手机构建本包 wheel + 按目标机标签下载依赖 wheel，scp 后 `pip install --no-index --find-links`（完整命令见第 4 步）。不要靠临时共享网络或蹭 Wi-Fi 在线装。
-- **HIL 硬门槛 Python ≥3.11**：`websockets>=17.1` 的 Requires-Python 是 ≥3.11，且拨号代码（`hil/wsstream.py`）传 17.1 才有的 `legacy=True`，降到 16.x 会直接 TypeError。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
-- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`；uv 工具化环境用 `uv tool install --reinstall "botlab-python[...] @ <源>"`。
+- **HIL 硬门槛 Python ≥3.11**：`websockets>=17.1` 与本包的 Requires-Python 均为 ≥3.11（助手机从 GitHub 源码构建 wheel 同样需要 Python ≥3.11 与 git），且拨号代码（`hil/wsstream.py`）传 17.1 才有的 `legacy=True`，降到 16.x 会直接 TypeError。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
+- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`；uv 工具化环境用 `BOTLAB_ALLOW_MISSING_UI=1 uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`。
 
 ## 3. 场景 A 命令（本机试跑）
 
@@ -63,15 +63,16 @@ frontmatter 的 `metadata.hardware` / `metadata.os` 与识别结果匹配，命�
 未命中则按本节通用命令走，跑通后欢迎按 `skills/README.md` 回来贡献一个。
 
 ```bash
-# 助手机（有外网 + 本仓库 checkout）：构建本包 wheel + 按板卡标签下载依赖 wheel
+# 助手机（有外网、Python ≥3.11 与 git）：从 GitHub main 构建本包 wheel + 按板卡标签下载依赖 wheel
 # --python-version/--abi 必须等于板卡 venv 将使用的 Python 版本（示例 3.12/aarch64）
-uv build --wheel   # 本地 checkout 含 src/botlab/ui，免 BOTLAB_ALLOW_MISSING_UI
+# 若本机已有含 src/botlab/ui 的本仓库 checkout，也可用 `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` 替代第一条
+BOTLAB_ALLOW_MISSING_UI=1 python3 -m pip wheel --no-deps -w botlab-pkgs \
+  "git+https://github.com/OpenLegged/botlab-python.git@main"
 python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0"
-cp dist/botlab_python-*.whl botlab-pkgs/
+  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
 scp -r botlab-pkgs <用户>@<板卡地址>:~/
 
 # 板卡建 venv：系统 Python ≥3.11 时直接

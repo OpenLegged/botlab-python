@@ -34,17 +34,20 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 
 ## 2. Install / update
 
-- Source: prefer PyPI `botlab-python>=0.4.1`; use `git+https://github.com/OpenLegged/botlab-python.git@main` only when you need the latest unreleased fixes from main.
-- ⚠️ **Building from a git source requires the `BOTLAB_ALLOW_MISSING_UI=1` prefix**: the UI snapshot
-  (`src/botlab/ui`) is a generated artifact kept out of git, otherwise the build hook refuses to
-  produce a package. CLI control never touches the UI; this is an officially supported usage. PyPI
-  installs are unaffected.
+- Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main` (do not
+  install from PyPI; requires Python ≥3.11 and git).
+- ⚠️ **Building from a git source requires the `BOTLAB_ALLOW_MISSING_UI=1` prefix** (in PowerShell:
+  `$env:BOTLAB_ALLOW_MISSING_UI='1';`): the UI snapshot (`src/botlab/ui`) is a generated artifact
+  kept out of git, otherwise the build hook refuses to produce a package. CLI control never touches
+  the UI; this is an officially supported usage.
 - If a local checkout contains `src/botlab/ui`, install straight from that directory instead (same
   commit, no flag needed, keeps the UI — strictly better).
-- Install with the `serve` extra (the middleware needs aiohttp): `pip install "botlab-python[serve]"`;
+- Install with the `serve` extra (the middleware needs aiohttp):
+  `BOTLAB_ALLOW_MISSING_UI=1 python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`;
   the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
   `missing_dependency` (exit 2) — install it as the message says.
-- If the system pip is restricted, create a venv first; on Windows use `py -3 -m pip`.
+- If the system pip is restricted, create a venv first; in Windows PowerShell use
+  `$env:BOTLAB_ALLOW_MISSING_UI='1'; py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Start the middleware and pair
 

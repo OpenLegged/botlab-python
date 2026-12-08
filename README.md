@@ -7,7 +7,8 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-pip install botlab-python
+# Install from GitHub main (or download a prebuilt wheel with the bundled display UI from GitHub Releases)
+BOTLAB_ALLOW_MISSING_UI=1 pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
 cd my-robot-project
 botlab run
 ```
@@ -274,7 +275,7 @@ math. `botlab run --native` serves the viewer page and opens it for you;
 snapshot needed).
 
 ```bash
-pip install "botlab-python[runtime]"
+BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -498,7 +499,7 @@ its real synchronized display frontend. Verify the separate browser runtime
 archive used for website assembly too. From this checkout, with `uv` on PATH:
 
 ```bash
-python scripts/verify_wheel.py dist/pypi-<version>/botlab_python-<version>-py3-none-any.whl \
+python scripts/verify_wheel.py dist/release-<version>/botlab_python-<version>-py3-none-any.whl \
   --browser-runtime tmp/botlab-browser-runtime-<version>.zip \
   --out tmp/wheel-acceptance-<version>
 ```

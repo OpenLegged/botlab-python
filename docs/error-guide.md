@@ -33,7 +33,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `compiled plan was captured from different project sources` | `--site` 读到的 `release.zip` 里源码与 `compiled.json` 对不上（编译后改过包） | 重新 `botlab build --site`，不要手工改包 |
 | `entry "…" is not listed in botlab.project.json` | `--site` 读到的 zip 里有清单没列的条目：手工往 release.zip / 项目包里塞了文件 | 重新 `botlab build --site`；项目包只由 `botlab build` / 编辑器产出 |
 | `UI snapshot is missing embed.html` | 包内无 UI 快照 | `botlab ui sync --botlab <BotLab 路径>` |
-| `UI snapshot is missing index.html under …/botlab/ui` | 源码 editable 安装：`ui/` 是 gitignore 的生成产物，新 clone 里没有 | 改用 `pip install botlab-python`（wheel 自带快照）；源码开发则先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>` |
+| `UI snapshot is missing index.html under …/botlab/ui` | 源码安装或 editable 安装：`ui/` 是 gitignore 的生成产物，git 源码里没有 | 改用从 [GitHub Releases](https://github.com/OpenLegged/botlab-python/releases) 下载的预构建 wheel（自带快照）；源码开发则先在 BotLab 仓 `npm run build`，再 `botlab ui sync --botlab <BotLab 路径>` |
 
 ## SDK 构图期（import controller 时）
 
