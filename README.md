@@ -336,7 +336,10 @@ the child — and `Simulation.write_result` output still lands in the real
 directory (`BOTLAB_RESULTS_DIR`). Every exit of the CLI stops the runner —
 `Ctrl+C`, `kill` (SIGTERM is handled like `Ctrl+C`), or an error — and a
 runner whose CLI dies without the chance exits on its own once it notices
-the parent is gone. Two loopback-only HTTP endpoints exist under `--native`
+the parent is gone. On Windows the runner is terminated rather than
+interrupted (a child cannot be sent SIGINT there), and it does not notice
+a CLI that is ended outright.
+Two loopback-only HTTP endpoints exist under `--native`
 for the editor's Run: `GET native/display` answers the current `{ws}` (`null`
 while the runner is starting), `POST native/run` takes the page's text files
 as `{"files": {path: text}}`, restarts the runner on them and answers the
@@ -559,8 +562,9 @@ any UI snapshot and the single `botlab` CLI entrypoint, then runs `docs`,
 `ui status`, `validate`, a bounded real native `run --headless` simulation and
 `build`; candidate mode additionally imports the runtime archive, drives a real
 `run --native --no-browser --port 0` (the served page is the editor carrying the
-runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130) and
-runs `build --site`.
+runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130; on
+Windows, where no SIGINT can reach a child, the process tree is ended and only
+the closed runner socket is checked) and runs `build --site`.
 It uses a generated self-contained `main.py` / `controller.py` project with local
 MJCF; no BotLab checkout, existing venv, fixed machine path, or fixed port is
 required. It does not rebuild, modify, or upload the input wheel.

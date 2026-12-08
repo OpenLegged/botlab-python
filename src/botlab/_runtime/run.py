@@ -31,7 +31,9 @@ def _follow_parent(poll_seconds: float = 0.5) -> None:
     """Under ``botlab run --native`` the CLI owns this runner and interrupts it
     on Ctrl+C. A CLI that dies without the chance (SIGKILL) would leave the
     runner holding its display socket: a daemon thread notices the parent is
-    gone and interrupts the main thread the way Ctrl+C would."""
+    gone and interrupts the main thread the way Ctrl+C would. POSIX only:
+    ``os.getppid()`` on Windows keeps the creator's pid after it has exited,
+    so a CLI ended outright there leaves its runner running."""
     parent = os.getppid()
 
     def watch():

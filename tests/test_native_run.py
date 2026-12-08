@@ -14,6 +14,13 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# A runner the CLI terminates — on Windows, which has no SIGINT to send a child,
+# and wherever that is emulated: TerminateProcess's exit code 1, SIGTERM's -15.
+TERMINATED_RUNNER_EXIT = 1 if os.name == "nt" else -15
+# What stopping the runner answers: its own SIGINT exit code where it can be
+# sent SIGINT, TERMINATED_RUNNER_EXIT on Windows.
+STOPPED_RUNNER_EXIT = 130 if os.name != "nt" else TERMINATED_RUNNER_EXIT
+
 PENDULUM_MJCF = """<mujoco>
   <worldbody>
     <body name="base" pos="0 0 2">
@@ -303,9 +310,9 @@ def test_native_runner_restart_spawns_a_fresh_child(tmp_path):
         waiter.join(timeout=0.5)
         assert exited == []
     finally:
-        assert runner.stop() == 130  # the runner's own SIGINT exit code
+        assert runner.stop() == STOPPED_RUNNER_EXIT
     waiter.join(timeout=5.0)
-    assert exited == [130]
+    assert exited == [STOPPED_RUNNER_EXIT]
     assert runner.display_url is None
     with pytest.raises(RuntimeError, match="not running"):
         runner.wait()
@@ -341,9 +348,9 @@ def test_native_runner_wait_outlives_a_run_that_failed_to_start(tmp_path):
         assert waiter.is_alive() and exited == []
         assert announced == [first, second]
     finally:
-        assert runner.stop() == 130
+        assert runner.stop() == STOPPED_RUNNER_EXIT
     waiter.join(timeout=5.0)
-    assert exited == [130]
+    assert exited == [STOPPED_RUNNER_EXIT]
 
 
 @pytest.mark.skipif(
@@ -374,8 +381,63 @@ def test_native_runner_restart_runs_the_editor_sources(tmp_path):
             == (project / "assets" / "robot.xml").stat().st_ino
         )
     finally:
-        assert runner.stop() == 130
+        assert runner.stop() == STOPPED_RUNNER_EXIT
     assert list((project / ".botlab").iterdir()) == []
+
+
+def _emulate_windows_stop(monkeypatch) -> None:
+    """What stopping a runner comes to on Windows, where Popen.send_signal()
+    refuses SIGINT and nothing is sent: the child is terminated. Any SIGINT the
+    code still tries to send raises, as it would there."""
+    import signal
+
+    from botlab import _native
+
+    original_send_signal = subprocess.Popen.send_signal
+
+    def send_signal(self, sig):
+        # CPython's Windows Popen.send_signal(), minus the console events.
+        if self.returncode is not None:
+            return
+        if sig == signal.SIGTERM:
+            original_send_signal(self, sig)  # terminate() comes through here on POSIX
+            return
+        raise ValueError(f"Unsupported signal: {sig!r}")
+
+    monkeypatch.setattr(_native, "_TERMINATE_CHILD", True)
+    monkeypatch.setattr(subprocess.Popen, "send_signal", send_signal)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_native_runner_terminates_a_child_that_takes_no_sigint(tmp_path, monkeypatch):
+    """Windows: a Run still replaces the child — the old one is ended, neither
+    left running nor failing the request — and stop() still ends the new one."""
+    import threading
+
+    from botlab._native import NativeRunner
+
+    _emulate_windows_stop(monkeypatch)
+    project = _pendulum_project(tmp_path)
+    sources = {name: (project / name).read_text(encoding="utf-8") for name in ("main.py", "controller.py")}
+    runner = NativeRunner(project)
+    try:
+        first = runner.start()
+        old = runner._process  # the child the Run has to end
+        exited = []
+        waiter = threading.Thread(target=lambda: exited.append(runner.wait()), daemon=True)
+        waiter.start()
+        assert runner.restart(sources) != first
+        # The Run ended the old child itself; `wait` follows the new one.
+        assert old.poll() == TERMINATED_RUNNER_EXIT
+        waiter.join(timeout=0.5)
+        assert exited == []
+    finally:
+        assert runner.stop() == TERMINATED_RUNNER_EXIT
+    waiter.join(timeout=5.0)
+    assert exited == [TERMINATED_RUNNER_EXIT]
 
 
 def test_overlay_project_refuses_files_that_are_not_project_text(tmp_path):
@@ -520,6 +582,9 @@ def test_cli_run_native_flag_serves_the_editor(tmp_path, monkeypatch, capsys):
     assert "completed 30 control steps" in captured.err
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="os.getppid() keeps the creator's pid on Windows"
+)
 def test_runner_follows_a_cli_that_dies():
     """A SIGKILLed CLI cannot stop its runner: the runner sees the parent go
     and exits as on Ctrl+C instead of keeping its display socket."""
@@ -566,8 +631,10 @@ def test_runner_follows_a_cli_that_dies():
 
 
 @pytest.mark.skipif(
-    importlib.util.find_spec("mujoco") is None or not MICRODUCK_TEMPLATE.is_dir(),
-    reason="runtime extras or the botlab checkout missing",
+    importlib.util.find_spec("mujoco") is None
+    or not MICRODUCK_TEMPLATE.is_dir()
+    or os.name == "nt",
+    reason="runtime extras or the botlab checkout missing; SIGTERM does not reach a process on Windows",
 )
 def test_cli_native_stops_the_runner_on_sigterm(tmp_path, monkeypatch, capsys):
     """`kill <cli>` is Ctrl+C without a terminal: the CLI stops its runner on
@@ -601,6 +668,55 @@ def test_cli_native_stops_the_runner_on_sigterm(tmp_path, monkeypatch, capsys):
     threading.Thread(target=terminate, daemon=True).start()
     try:
         project = _microduck_copy(tmp_path)
+        assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    captured = capsys.readouterr()
+    assert "stopping the native run" in captured.err
+    port = int(re.search(r"Stream: ws://127\.0\.0\.1:(\d+)/", captured.out).group(1))
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None or os.name == "nt",
+    reason="runtime extras not installed; SIGTERM does not reach a process on Windows",
+)
+def test_cli_native_reports_130_where_the_runner_is_terminated(tmp_path, monkeypatch, capsys):
+    """The user ended the run: 130 whatever the child exited with. Where the
+    runner is terminated (Windows) it exits 1, and the CLI still reports the
+    interrupt, not the child's code."""
+    import re
+    import signal
+    import socket
+    import threading
+
+    from botlab import _native
+    from botlab._cli import main
+
+    _emulate_windows_stop(monkeypatch)
+    ui_dir = tmp_path / "runtime"
+    ui_dir.mkdir()
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(tmp_path / "browser-cache"))
+    announced = threading.Event()
+    announce = _native.NativeRunner._announce
+
+    def announce_then_signal(self, url):
+        announce(self, url)
+        announced.set()
+
+    monkeypatch.setattr(_native.NativeRunner, "_announce", announce_then_signal)
+
+    def terminate():
+        assert announced.wait(timeout=120)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    threading.Thread(target=terminate, daemon=True).start()
+    try:
+        project = _assets_pendulum_project(tmp_path)
         assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 130
     finally:
         signal.signal(signal.SIGTERM, previous)

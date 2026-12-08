@@ -44,6 +44,10 @@ _STDERR_TAIL_LINES = 60
 # walkers of both sides (the editor's ignoredDirectories and
 # ``_project.walk_project_files``).
 _OVERLAY_PARENT = ".botlab"
+# Windows has no SIGINT to send a child: Popen.send_signal() refuses it (and a
+# console Ctrl+C event cannot be aimed at one process), so the runner is
+# terminated there instead of interrupted.
+_TERMINATE_CHILD = os.name == "nt"
 
 
 def require_native_runtime() -> None:
@@ -191,7 +195,7 @@ class NativeRunner:
             process = current
 
     def stop(self) -> int | None:
-        """Interrupt the child and wait for it; its exit code, None if it had
+        """Stop the child and wait for it; its exit code, None if it had
         already exited. The scratch directory goes with it."""
         with self._lock:
             self._stopped = True
@@ -272,7 +276,10 @@ class NativeRunner:
         if process is None:
             return None
         if process.poll() is None:
-            process.send_signal(signal.SIGINT)
+            if _TERMINATE_CHILD:
+                process.terminate()
+            else:
+                process.send_signal(signal.SIGINT)
             try:
                 process.wait(timeout=_STOP_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
@@ -345,8 +352,10 @@ def run_native(
             return runner.wait()
         except KeyboardInterrupt:
             print("\n[botlab] stopping the native run", file=sys.stderr)
-            code = runner.stop()
-            return 130 if code is None else code
+            runner.stop()
+            # The user ended the run: 130 whatever the child exited with (its
+            # own SIGINT code, or TerminateProcess's on Windows).
+            return 130
     finally:
         # Every exit path stops the child: the CLI owns it.
         runner.stop()

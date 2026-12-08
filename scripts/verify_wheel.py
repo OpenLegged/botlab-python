@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -117,7 +118,9 @@ def verify_archive(wheel: Path) -> None:
 def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]) -> dict:
     """``botlab run --native`` from the installed wheel: the page it serves is
     the editor carrying the runner's socket, ``embed.html`` is not part of a
-    local run, and Ctrl+C stops the runner (exit 130)."""
+    local run, and Ctrl+C stops the runner (exit 130). Windows has no SIGINT
+    to send a child: the CLI's process tree is ended there instead and the
+    exit code is not checked."""
     command = [str(cli), "run", str(project), "--native", "--no-browser",
                "--host", "127.0.0.1", "--port", "0"]
     print(f"[native-editor] {' '.join(command)}", flush=True)
@@ -152,7 +155,12 @@ def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]
             raise RuntimeError("embed.html must not be part of a local run")
     finally:
         if process.poll() is None:
-            process.send_signal(signal.SIGINT)
+            if os.name == "nt":
+                # A CLI ended outright cannot stop its runner there: take the
+                # whole tree, runner included.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False)
+            else:
+                process.send_signal(signal.SIGINT)
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
@@ -161,7 +169,22 @@ def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]
         reader.join(timeout=1)
         (out / "native-editor.log").write_text("".join(output), encoding="utf-8")
         print("".join(output), end="", flush=True)
-    if process.returncode != 130 or not any("stopping the native run" in line for line in output):
+    # The runner's display socket went with the CLI: Ctrl+C makes the CLI stop
+    # the runner on its way out, the Windows tree kill takes it along.
+    stream_port = int(re.search(r"Stream: ws://127\.0\.0\.1:(\d+)/", "".join(output)).group(1))
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", stream_port), timeout=1):
+                pass
+        except OSError:
+            break
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the native runner still holds its display socket (port {stream_port}) after the CLI stopped")
+        time.sleep(0.1)
+    if os.name != "nt" and (
+        process.returncode != 130 or not any("stopping the native run" in line for line in output)
+    ):
         raise RuntimeError(f"`botlab run --native` did not stop on Ctrl+C (exit {process.returncode}); see native-editor.log")
     return {"label": "native-editor", "argv": command, "exit_code": process.returncode}
 
