@@ -66,7 +66,7 @@ try:
 except ImportError as _error:  # pragma: no cover - environment guard
     raise ImportError(
         "[_observations] the native observation layer requires the mujoco "
-        'runtime extra (BOTLAB_ALLOW_MISSING_UI=1 pip install '
+        'runtime extra (pip install '
         '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
     ) from _error
 

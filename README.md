@@ -7,8 +7,8 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# Install from GitHub main (or download a prebuilt wheel with the bundled display UI from GitHub Releases)
-BOTLAB_ALLOW_MISSING_UI=1 pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
+# Install from GitHub main
+pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
 cd my-robot-project
 botlab run
 ```
@@ -285,7 +285,7 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
+pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 

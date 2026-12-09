@@ -43,7 +43,7 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
   the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
   `missing_dependency` (exit 2) — install it as the message says.
 - If the system pip is restricted, create a venv first; in Windows PowerShell use
-  `$env:BOTLAB_ALLOW_MISSING_UI='1'; py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
+  `py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Start the middleware and pair
 

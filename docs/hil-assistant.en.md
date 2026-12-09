@@ -67,7 +67,7 @@ Follow the user's token choice:
   `from versions: none`).
 - With a restricted system pip, create a venv first; on Windows use `py -3 -m pip`; in a uv tool
   environment use
-  `BOTLAB_ALLOW_MISSING_UI=1 uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
+  `uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Scenario A commands (local trial)
 
