@@ -46,8 +46,8 @@ Follow the user's token choice:
 
 ## 2. Install / update
 
-- Source: PyPI `botlab-python>=0.4.1`; fall back to the git source
-  `git+https://github.com/OpenLegged/botlab-python.git@main` only when an unreleased fix is needed.
+- Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main`
+  (do not install from PyPI).
 - The wheel ships no UI (the editor is a separate browser-runtime archive; the HIL gateway,
   agent and target never need it), so both the git source and a local checkout `pip install` /
   `uv build` directly with no prerequisite artifacts.
@@ -58,13 +58,16 @@ Follow the user's token choice:
   builds this package's wheel, downloads dependency wheels tagged for the target, scps them over,
   then runs `pip install --no-index --find-links` (full commands in step 4). No installing over an
   improvised shared network or borrowed Wi-Fi.
-- **HIL hard floor: Python ≥3.11**: `websockets>=17.1` declares Requires-Python ≥3.11, and the
-  dial code (`hil/wsstream.py`) passes the `legacy=True` flag that only exists in 17.1 — dropping
-  to 16.x fails immediately with TypeError. If the board's system Python is older, use a standalone
-  CPython (step 4). Offline wheel cp/ABI tags must match the board venv's actual Python (pip
-  silently ignores a cp310 wheel inside a 3.12 venv and reports `from versions: none`).
+- **HIL hard floor: Python ≥3.11**: both `websockets>=17.1` and this package declare
+  Requires-Python ≥3.11 (building the wheel from GitHub source on the assistant machine also needs
+  Python ≥3.11 and git), and the dial code (`hil/wsstream.py`) passes the `legacy=True` flag that
+  only exists in 17.1 — dropping to 16.x fails immediately with TypeError. If the board's system
+  Python is older, use a standalone CPython (step 4). Offline wheel cp/ABI tags must match the
+  board venv's actual Python (pip silently ignores a cp310 wheel inside a 3.12 venv and reports
+  `from versions: none`).
 - With a restricted system pip, create a venv first; on Windows use `py -3 -m pip`; in a uv tool
-  environment use `uv tool install --reinstall "botlab-python[...] @ <source>"`.
+  environment use
+  `BOTLAB_ALLOW_MISSING_UI=1 uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Scenario A commands (local trial)
 
@@ -100,15 +103,16 @@ miss, follow this section's generic commands, and once things work you are welco
 one back per `skills/README.md`.
 
 ```bash
-# Assistant machine (internet + a checkout of this repo): build this package's wheel + download dependency wheels for the board's tags
+# Assistant machine (internet, Python ≥3.11, and git): build this package's wheel from GitHub main + download dependency wheels for the board's tags
 # --python-version/--abi must equal the Python the board venv will use (example: 3.12/aarch64)
-uv build --wheel
+# If this machine already has a checkout of this repository, `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` can replace the first command
+python3 -m pip wheel --no-deps -w botlab-pkgs \
+  "git+https://github.com/OpenLegged/botlab-python.git@main"
 python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0"
-cp dist/botlab_python-*.whl botlab-pkgs/
+  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
 scp -r botlab-pkgs <user>@<board>:~/
 
 # Board: create the venv — directly if system Python >= 3.11

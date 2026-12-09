@@ -41,12 +41,22 @@ def create_controller(sim):
     return PolicyController(robot, control=control)
 '''
 
+# The same controller with a ``modify=`` hook: no compiled plan, still packaged.
+PLANLESS_CONTROLLER = CONTROLLER.replace(
+    "action = actor(observation, {call_args}).action()",
+    "def soften(action, frame):\n"
+    "        return [value * 0.5 for value in action]\n"
+    "    action = actor(observation, {call_args}).action(modify=soften)",
+)
 
-def _project(tmp_path: Path, model_bytes: bytes, call_args: str = "") -> Path:
+
+def _project(
+    tmp_path: Path, model_bytes: bytes, call_args: str = "", controller: str = CONTROLLER
+) -> Path:
     from tests.conftest import MAIN, PRESET
 
     (tmp_path / "controller.py").write_text(
-        CONTROLLER.format(call_args=call_args), encoding="utf-8"
+        controller.format(call_args=call_args), encoding="utf-8"
     )
     (tmp_path / "main.py").write_text(MAIN, encoding="utf-8")
     (tmp_path / "robot.preset.yaml").write_text(PRESET, encoding="utf-8")
@@ -72,6 +82,18 @@ def test_valid_model_packages(tmp_path: Path, onnx_module):
 
 def test_garbage_bytes_are_rejected_with_an_actionable_error(tmp_path: Path, onnx_module):
     project = load_project(_project(tmp_path, b"not-an-onnx-model"))
+    with pytest.raises(BotLabError, match="not a valid ONNX model"):
+        create_project_archive(project)
+
+
+def test_a_planless_project_still_rejects_a_garbage_model(tmp_path: Path, onnx_module):
+    """No plan (a ``modify=`` hook) means no call names to check, not no check:
+    the model is still parsed, so a corrupt file fails the archive here rather
+    than inside the editor that imports it."""
+    project = load_project(
+        _project(tmp_path, b"not-an-onnx-model", controller=PLANLESS_CONTROLLER)
+    )
+    assert project.compiled_plan is None
     with pytest.raises(BotLabError, match="not a valid ONNX model"):
         create_project_archive(project)
 

@@ -85,8 +85,12 @@ def run(args: argparse.Namespace) -> dict:
             from .serve_service import ControlError as ServeError
             from .serve_service import serve as serve_middleware
         except ImportError as error:
-            raise ControlError("missing_dependency",
-                               "botlab control serve needs the serve extra: pip install 'botlab-python[serve]'") from error
+            raise ControlError(
+                "missing_dependency",
+                "botlab control serve needs the serve extra: "
+                "BOTLAB_ALLOW_MISSING_UI=1 pip install "
+                "'botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main'",
+            ) from error
         try:
             return serve_middleware(args)
         except ServeError as error:

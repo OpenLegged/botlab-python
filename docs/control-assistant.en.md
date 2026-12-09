@@ -34,13 +34,16 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 
 ## 2. Install / update
 
-- Source: prefer PyPI `botlab-python>=0.4.1`; use `git+https://github.com/OpenLegged/botlab-python.git@main` only when you need the latest unreleased fixes from main.
+- Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main` (do not
+  install from PyPI; requires Python ≥3.11 and git).
 - The wheel ships no UI (the editor is a separate browser-runtime archive that CLI control never
   needs), so the git source and a local checkout both `pip install` / `uv build` directly.
-- Install with the `serve` extra (the middleware needs aiohttp): `pip install "botlab-python[serve]"`;
+- Install with the `serve` extra (the middleware needs aiohttp):
+  `python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`;
   the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
   `missing_dependency` (exit 2) — install it as the message says.
-- If the system pip is restricted, create a venv first; on Windows use `py -3 -m pip`.
+- If the system pip is restricted, create a venv first; in Windows PowerShell use
+  `$env:BOTLAB_ALLOW_MISSING_UI='1'; py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Start the middleware and pair
 

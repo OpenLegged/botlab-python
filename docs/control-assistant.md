@@ -28,13 +28,11 @@
 
 ## 2. 安装 / 更新
 
-- 源：PyPI `botlab-python>=0.4.1`（`control` 子命令已随正式版发布）；需未发布修复时才用 git 源 `git+https://github.com/OpenLegged/botlab-python.git@main`
+- 源：GitHub `main` 源码 `git+https://github.com/OpenLegged/botlab-python.git@main`（不从 PyPI 安装；本机需 Python ≥3.11 与 git）。
 - wheel 不带 UI（编辑器是独立的浏览器 runtime 归档，CLI 控制用不到），git 源与本地 checkout
   都可直接 `pip install` / `uv build`，无需任何前置产物。
-- 安装带 `serve` extra（中间件需要 aiohttp）：`pip install "botlab-python[serve]"`；
-  控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报
-  `missing_dependency`（exit 2），按提示补装即可。
-- 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`。
+- 安装带 `serve` extra（中间件需要 aiohttp）：`python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`；控制客户端本身标准库 only。缺 extra 时 `botlab control serve` 报 `missing_dependency`（exit 2），按提示补装即可。
+- 系统 pip 受限先建 venv；Windows PowerShell 用 `py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`。
 
 ## 3. 启动中间件并配对
 

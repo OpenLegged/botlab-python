@@ -12,7 +12,10 @@ from botlab._runtime import _deps  # noqa: E402
 class MissingDependencyMessageTest(unittest.TestCase):
     def test_reports_install_command_for_each_missing_package(self):
         report = _deps.describe_missing(["mujoco", "onnxruntime", "websockets"])
-        self.assertIn('pip install "botlab-python[runtime]"', report)
+        self.assertIn(
+            'BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"',
+            report,
+        )
         self.assertIn("mujoco", report)
         self.assertIn("onnxruntime", report)
         self.assertIn("websockets", report)
@@ -66,7 +69,10 @@ class ImportProbeTest(unittest.TestCase):
                 available=["numpy"],
                 missing=["mujoco", "onnxruntime"],
             )
-        self.assertIn('pip install "botlab-python[runtime]"', str(ctx.exception))
+        self.assertIn(
+            'BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"',
+            str(ctx.exception),
+        )
 
 
 if __name__ == "__main__":
