@@ -242,6 +242,16 @@ class Sensor:
             )
         return snapshot[channel]
 
+    def preview_rgb(self, data):
+        """Display processed HWC RGB values in this camera's browser preview.
+
+        Pass normalized channels for the full observed frame from Controller.step.
+        A headless host has no display to update.
+        """
+        publish = getattr(botlab_host, "publishRgbPreview", None)
+        if publish is not None:
+            publish(self.id, data)
+
     def _output_mode(self):
         """The camera's channel layout, as its preset calibrated it."""
         mode = _host_value(botlab_host.resourceConfig(self.id, "outputMode"))
