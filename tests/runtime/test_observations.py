@@ -26,6 +26,7 @@ import unittest
 
 import numpy as np  # noqa: E402
 
+from botlab._runtime import _command_input as command_input  # noqa: E402
 from botlab._runtime import _observations as obs  # noqa: E402
 
 try:
@@ -33,7 +34,7 @@ try:
 except ImportError as import_error:  # pragma: no cover - tier-B guard
     raise ImportError(
         "test_observations requires the mujoco runtime extra "
-        '(BOTLAB_ALLOW_MISSING_UI=1 pip install '
+        '(pip install '
         '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
     ) from import_error
 
@@ -126,6 +127,15 @@ def binding(node_id, node_type, data=None, processor=None, **extra):
     }
     prepared.update(extra)
     return prepared
+
+
+class ReleasesCommandNodes(unittest.TestCase):
+    """obs-commands nodes keep per-node state in the module (pad bindings,
+    ramps, the merged readback): a node left behind would claim the pad a
+    later class feeds its own node and keep its vector in the readback."""
+
+    def tearDown(self):
+        command_input.release_all_command_nodes()
 
 
 class ObservationProcessorTest(unittest.TestCase):
@@ -1687,7 +1697,7 @@ class DepthPostprocessTest(unittest.TestCase):
         np.testing.assert_array_equal(first, replay)
 
 
-class FillObservationTest(unittest.TestCase):
+class FillObservationTest(ReleasesCommandNodes):
     @classmethod
     def setUpClass(cls):
         cls.model, cls.data = make_forward_model()
@@ -1837,23 +1847,47 @@ class FillObservationTest(unittest.TestCase):
         np.testing.assert_allclose(processor.output_buffers[0], [0.0], atol=1e-6)
 
 
-class MagnitudeAxesTest(unittest.TestCase):
-    """键盘幅值轴的本地镜像（keyboardCommands.ts 的 magnitude 语义）。"""
+class ReleasesCommandNodes(unittest.TestCase):
+    """obs-commands nodes keep per-node state in the module (pad bindings,
+    ramps, the merged readback): a node left behind would claim the pad a
+    later class feeds its own node and keep its vector in the readback."""
+
+    def tearDown(self):
+        command_input.release_all_command_nodes()
+
+
+class CommandInputTest(ReleasesCommandNodes):
+    """实体输入镜像（_command_input.py）：keyboardCommands.ts / gamepadCommands.ts /
+    touchCommands.ts / wbcCommands.ts / mujocoObservationCommands.ts commandVector
+    在本地 runner 的行为。输入是快照（页面转发），时钟钉住。"""
 
     def setUp(self):
         self.model, self.data = make_forward_model()
-        self._saved_input_state = dict(obs._LOCAL_COMMAND_INPUT_STATE)
+        self._saved_clock = command_input._now_seconds
+        self.now = 100.0
+        command_input.set_clock(lambda: self.now)
+        self.reset_input()
 
     def tearDown(self):
-        obs._LOCAL_COMMAND_INPUT_STATE.clear()
-        obs._LOCAL_COMMAND_INPUT_STATE.update(self._saved_input_state)
+        command_input.set_clock(self._saved_clock)
+        self.reset_input()
+
+    @staticmethod
+    def reset_input():
+        command_input.reset_input_state()
+        # Every test builds its own nodes; a node left behind would keep its
+        # pad claimed and its vector in the merged readback.
+        command_input.release_all_command_nodes()
+        command_input.set_pressed_keys(())
+        command_input.set_gamepads(())
+        command_input.set_touch(False, ())
 
     def magnitude_config(self, **overrides):
-        # 轴 0 是幅值轴（ArrowUp/ArrowDown），轴 1 是带按键绑定的巡航轴
-        # （KeyW/KeyS）——混合轴场景：巡航按键本地没有推进实现。
+        # 轴 0 是幅值轴（ArrowUp/ArrowDown），轴 1 是巡航轴（KeyW/KeyS）。
         config = {
             "commandMode": "keyboard",
             "dim": 2,
+            "rampRate": 0,
             "parameterNames": ["forward", "yaw"],
             "cmdMin": [-1.0, -1.0],
             "cmdMax": [1.0, 1.0],
@@ -1866,10 +1900,10 @@ class MagnitudeAxesTest(unittest.TestCase):
         config.update(overrides)
         return config
 
-    def fill(self, config, parameters):
+    def fill(self, config, parameters, node_id="cmd-node"):
         processor = obs.ObservationProcessor()
         processor.init({"dim": config["dim"]}, [])
-        target = binding("cmd-node", "obs-commands", config, processor)
+        target = binding(node_id, "obs-commands", config, processor)
         obs.fill_observation(
             target,
             {
@@ -1881,44 +1915,90 @@ class MagnitudeAxesTest(unittest.TestCase):
         )
         return processor.output_buffers[0]
 
-    def parameters(self, forward=0.3, yaw=-0.2):
-        values = {"forward": forward, "yaw": yaw}
-        return lambda name: values[name]
+    @staticmethod
+    def parameters(**values):
+        # 未提到的参数读 0。
+        return lambda name: values.get(name, 0.0)
+
+    @staticmethod
+    def pad(*, axes=(0.0, 0.0, 0.0, 0.0), pressed=(), index=0, pad_id="pad-1", connected=True):
+        return {
+            "id": pad_id,
+            "index": index,
+            "connected": connected,
+            "axes": list(axes),
+            "buttons": [
+                {"pressed": i in pressed, "value": 1.0 if i in pressed else 0.0}
+                for i in range(17)
+            ],
+        }
+
+    # -- magnitude + cruise axes (keyboard) ---------------------------------
 
     def test_magnitude_axis_rests_at_zero_cruise_keeps_parameter(self):
-        values = self.fill(self.magnitude_config(), self.parameters())
-        # 幅值轴静息 0；巡航轴静息 = 参数当前值；未绑定按键不触发护栏。
+        values = self.fill(self.magnitude_config(), self.parameters(yaw=-0.2))
+        # 幅值轴静息 0；巡航轴静息 = 参数当前值。
         np.testing.assert_allclose(values, [0.0, -0.2], atol=1e-6)
 
     def test_magnitude_key_press_targets_and_clamps_parameter(self):
-        obs._LOCAL_COMMAND_INPUT_STATE["pressed_keys"] = frozenset({"ArrowUp"})
-        values = self.fill(self.magnitude_config(), self.parameters())
+        command_input.set_pressed_keys(("ArrowUp",))
+        values = self.fill(self.magnitude_config(), self.parameters(forward=0.3, yaw=-0.2))
         np.testing.assert_allclose(values, [0.3, -0.2], atol=1e-6)
 
-        obs._LOCAL_COMMAND_INPUT_STATE["pressed_keys"] = frozenset({"ArrowDown"})
-        values = self.fill(self.magnitude_config(), self.parameters())
+        command_input.set_pressed_keys(("ArrowDown",))
+        values = self.fill(self.magnitude_config(), self.parameters(forward=0.3, yaw=-0.2))
         np.testing.assert_allclose(values, [-0.3, -0.2], atol=1e-6)
 
         # 目标 ±参数当前值，夹在轴区间内。
-        obs._LOCAL_COMMAND_INPUT_STATE["pressed_keys"] = frozenset({"ArrowUp"})
-        values = self.fill(
-            self.magnitude_config(), self.parameters(forward=1.5)
-        )
+        command_input.set_pressed_keys(("ArrowUp",))
+        values = self.fill(self.magnitude_config(), self.parameters(forward=1.5, yaw=-0.2))
         np.testing.assert_allclose(values, [1.0, -0.2], atol=1e-6)
 
     def test_unbound_magnitude_axis_rests_at_zero(self):
-        config = self.magnitude_config(
-            commandBindings={"1": {"increase": "KeyW", "decrease": "KeyS"}}
-        )
-        values = self.fill(config, self.parameters())
+        config = self.magnitude_config(commandBindings={"1": {"increase": "KeyW", "decrease": "KeyS"}})
+        values = self.fill(config, self.parameters(forward=0.3, yaw=-0.2))
         np.testing.assert_allclose(values, [0.0, -0.2], atol=1e-6)
 
+    def test_cruise_keys_drive_the_axis_like_the_browser(self):
+        # 巡航轴：按键冲向区间端点，无键回参数值；两键同按回参数值。
+        parameters = self.parameters(forward=0.3, yaw=-0.2)
+        command_input.set_pressed_keys(("KeyW",))
+        np.testing.assert_allclose(self.fill(self.magnitude_config(), parameters), [0.0, 1.0], atol=1e-6)
+        command_input.set_pressed_keys(("KeyS",))
+        np.testing.assert_allclose(self.fill(self.magnitude_config(), parameters), [0.0, -1.0], atol=1e-6)
+        command_input.set_pressed_keys(("KeyW", "KeyS"))
+        np.testing.assert_allclose(self.fill(self.magnitude_config(), parameters), [0.0, -0.2], atol=1e-6)
+        self.assertTrue(command_input.command_node_manual_active("cmd-node"))
+        command_input.set_pressed_keys(())
+        self.fill(self.magnitude_config(), parameters)
+        self.assertFalse(command_input.command_node_manual_active("cmd-node"))
+
+    def test_keyboard_ramp_follows_the_clock(self):
+        config = self.magnitude_config(rampRate=4)
+        parameters = self.parameters(forward=0.3, yaw=-0.2)
+        command_input.set_pressed_keys(("KeyW",))
+        # 首步 dt 0；之后每步最多 rampRate * dt，dt 夹在 0.25 s。
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, -0.2], atol=1e-6)
+        self.now += 0.1
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, 0.2], atol=1e-6)
+        self.now += 1.0
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, 1.0], atol=1e-6)
+        # Reset drops the ramp: the next fill starts from the parameter value again.
+        command_input.reset_input_state()
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, -0.2], atol=1e-6)
+
     def test_negative_axis_index_fails(self):
-        # YAML 会把 `-1:` 解析成真 int key（TS 侧对象 key 恒为字符串）。
+        # YAML 会把 `-1:` 解析成真 int key：转成字符串后与浏览器同路——不是索引
+        # 就是参数名，负数两头都不是，绝不落到 Python 负索引。
         config = self.magnitude_config(commandBindings={-1: {"increase": "ArrowUp"}})
         with self.assertRaises(ValueError) as ctx:
             self.fill(config, self.parameters())
-        self.assertIn("commandBindings axis -1 is outside dim 2", str(ctx.exception))
+        self.assertIn('commandBindings has unknown parameter "-1"', str(ctx.exception))
+
+        config = self.magnitude_config(commandBindings={"2": {"increase": "ArrowUp"}})
+        with self.assertRaises(ValueError) as ctx:
+            self.fill(config, self.parameters())
+        self.assertIn("commandBindings axis 2 is outside dim 2", str(ctx.exception))
 
     def test_float_axis_index_fails(self):
         config = self.magnitude_config(commandBindings={1.7: {"increase": "ArrowUp"}})
@@ -1938,35 +2018,144 @@ class MagnitudeAxesTest(unittest.TestCase):
             self.fill(config, self.parameters())
         self.assertIn("commandBindings defines axis 0 more than once", str(ctx.exception))
 
-    def test_magnitude_axes_require_cmd_min(self):
+    def test_configured_bindings_require_full_cmd_vectors(self):
         config = self.magnitude_config()
         del config["cmdMin"]
         with self.assertRaises(ValueError) as ctx:
             self.fill(config, self.parameters())
-        self.assertIn(
-            "magnitude axes require a full cmdMin vector matching the command dim",
-            str(ctx.exception),
-        )
+        self.assertIn("commandBindings requires a full cmdMin vector", str(ctx.exception))
 
-    def test_magnitude_axes_require_full_cmd_max(self):
         config = self.magnitude_config(cmdMax=[1.0])
         with self.assertRaises(ValueError) as ctx:
             self.fill(config, self.parameters())
-        self.assertIn(
-            "magnitude axes require a full cmdMax vector matching the command dim",
-            str(ctx.exception),
+        self.assertIn("cmdMax must contain exactly 2 numbers", str(ctx.exception))
+
+    # -- gamepad ---------------------------------------------------------------
+
+    def test_gamepad_default_slots_read_the_sticks(self):
+        config = {
+            "commandMode": "gamepad", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+        }
+        # 缺省槽序：左摇杆 Y（前进）、左摇杆 X（横移）、右摇杆 X（转向），都取反；
+        # 径向死区按整根摇杆的模长重标。
+        command_input.set_gamepads((self.pad(axes=(0.3, -0.4, -0.8, 0.0)),))
+        rescale = (0.5 - 0.06) / (0.94 * 0.5)
+        values = self.fill(config, self.parameters())
+        np.testing.assert_allclose(
+            values, [0.4 * rescale, -0.3 * rescale, (0.8 - 0.06) / 0.94], atol=1e-5
         )
+        self.assertTrue(command_input.command_node_manual_active("cmd-node"))
 
-    def test_cruise_key_press_trips_neutral_guard(self):
-        # 巡航轴按键本地没有推进实现：有幅值轴时护栏仍要显式失败，不静默忽略。
-        obs._LOCAL_COMMAND_INPUT_STATE["pressed_keys"] = frozenset({"KeyW"})
-        with self.assertRaises(AssertionError):
-            self.fill(self.magnitude_config(), self.parameters())
+        # Dead zone: a stick below the radial deadzone reads 0.
+        command_input.set_gamepads((self.pad(axes=(0.03, -0.03, 0.0, 0.0)),))
+        values = self.fill(config, self.parameters())
+        np.testing.assert_allclose(values, [0.0, 0.0, 0.0], atol=1e-6)
 
-    def test_gamepad_button_trips_neutral_guard(self):
-        obs._LOCAL_COMMAND_INPUT_STATE["pressed_buttons"] = frozenset({"a"})
-        with self.assertRaises(AssertionError):
-            self.fill(self.magnitude_config(), self.parameters())
+        # Disconnected: the parameter values.
+        command_input.set_gamepads((self.pad(connected=False),))
+        self.assertIsNone(command_input.resolve_gamepad_slot(0))
+        values = self.fill(config, self.parameters(forward=0.25))
+        np.testing.assert_allclose(values, [0.25, 0.0, 0.0], atol=1e-6)
+        self.assertFalse(command_input.command_node_manual_active("cmd-node"))
+
+    def test_gamepad_magnitude_axis_scales_with_parameter(self):
+        config = {
+            "commandMode": "gamepad", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+            "cmdMin": [-1.0, -1.0, -1.0], "cmdMax": [1.0, 1.0, 1.0],
+            "magnitude": [True, True, True],
+            "gamepadBindings": {"forward": {"stick": "L", "axis": 1, "invert": True}},
+        }
+        command_input.set_gamepads((self.pad(axes=(0.0, -0.5, 0.0, 0.0)),))
+        values = self.fill(config, self.parameters(forward=0.4))
+        # 幅值轴：从 0 向 ±|参数值| 插值；未绑摇杆的幅值轴保持参数值（0）。
+        np.testing.assert_allclose(values, [0.4 * (0.5 - 0.06) / 0.94, 0.0, 0.0], atol=1e-5)
+
+    def test_shared_keyboard_gamepad_merges_like_the_browser(self):
+        config = {
+            "commandMode": "keyboard-gamepad", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+        }
+        command_input.set_gamepads((self.pad(axes=(0.0, -0.5, 0.0, 0.0)),))
+        command_input.set_pressed_keys(("KeyD",))
+        values = self.fill(config, self.parameters())
+        # 摇杆前进 + 键盘右移（缺省绑定 left 为正）：键盘增量叠加在摇杆向量上。
+        np.testing.assert_allclose(values, [(0.5 - 0.06) / 0.94, -1.0, 0.0], atol=1e-5)
+
+    # -- button modes ----------------------------------------------------------
+
+    def test_button_modes_read_keys_and_pad_buttons(self):
+        config = {"commandMode": "keyboard-buttons", "dim": 1, "parameterNames": ["code"]}
+        command_input.set_pressed_keys(("Enter",))
+        np.testing.assert_equal(self.fill(config, self.parameters()), [1.0])
+        command_input.set_pressed_keys(())
+        np.testing.assert_equal(self.fill(config, self.parameters()), [0.0])
+
+        config = {"commandMode": "gamepad-buttons", "dim": 1, "parameterNames": ["code"]}
+        command_input.set_gamepads((self.pad(pressed=(7, 0)),))  # R2 + A
+        np.testing.assert_equal(self.fill(config, self.parameters()), [6.0])
+        command_input.set_gamepads((self.pad(pressed=(12,)),))  # D-pad up alone: no rule
+        np.testing.assert_equal(self.fill(config, self.parameters()), [0.0])
+
+        config = {
+            "commandMode": "keyboard-gamepad-buttons", "dim": 1, "parameterNames": ["code"],
+            "commandBindings": [{"buttons": ["a", "up"], "code": 42, "label": "A_UP"}],
+        }
+        command_input.set_pressed_keys(("KeyJ",))
+        command_input.set_gamepads((self.pad(pressed=(12,)),))
+        np.testing.assert_equal(self.fill(config, self.parameters()), [42.0])
+
+    # -- touch -----------------------------------------------------------------
+
+    def test_default_touch_buttons_drive_the_first_three_axes(self):
+        config = {
+            "commandMode": "keyboard", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+        }
+        parameters = self.parameters(forward=0.25)
+        np.testing.assert_allclose(self.fill(config, parameters), [0.25, 0.0, 0.0], atol=1e-6)
+        command_input.set_touch(True, ("accelerator",))
+        np.testing.assert_allclose(self.fill(config, parameters), [1.0, 0.0, 0.0], atol=1e-6)
+        command_input.set_touch(True, ("turnLeft",))
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, 0.0, 1.0], atol=1e-6)
+        # Released buttons keep touch active and write 0 over the parameter default.
+        command_input.set_touch(True, ())
+        np.testing.assert_allclose(self.fill(config, parameters), [0.0, 0.0, 0.0], atol=1e-6)
+        # Physical input wins over the virtual joystick.
+        command_input.set_touch(True, ("accelerator",))
+        command_input.set_pressed_keys(("KeyS",))
+        np.testing.assert_allclose(self.fill(config, parameters), [-1.0, 0.0, 0.0], atol=1e-6)
+
+    def test_declared_touch_bindings_follow_parameter_names(self):
+        config = {
+            "commandMode": "keyboard", "dim": 3, "rampRate": 0,
+            "parameterNames": ["forward", "lateral", "yaw"],
+            "cmdMin": [-1.0, -1.0, -0.5], "cmdMax": [1.0, 1.0, 1.5],
+            "touchBindings": {"yaw": {"increase": {"slot": "left", "icon": "chevrons-up", "label": {"en": "turn"}}}},
+        }
+        # 声明路径只跟踪声明的轴：未声明的轴保持参数值。
+        command_input.set_touch(True, ("yaw:increase",))
+        np.testing.assert_allclose(self.fill(config, self.parameters(forward=0.25)), [0.25, 0.0, 1.5], atol=1e-6)
+
+    # -- mapped commands -------------------------------------------------------
+
+    def test_mapped_commands_gate_on_normalized_keys_and_pad_buttons(self):
+        config = {
+            "commandEncoding": "one-hot", "dim": 3,
+            "parameterNames": ["forward", "lateral", "yaw"],
+            "commandMappings": [
+                {"keys": "w", "index": 1, "value": 2},
+                {"button": "X", "index": 2, "value": 3},
+            ],
+        }
+        np.testing.assert_equal(self.fill(config, self.parameters()), [0.0, 0.0, 0.0])
+        command_input.set_pressed_keys(("KeyW",))
+        np.testing.assert_equal(self.fill(config, self.parameters()), [0.0, 2.0, 0.0])
+        command_input.set_pressed_keys(())
+        command_input.set_gamepads((self.pad(pressed=(2,)),))
+        np.testing.assert_equal(self.fill(config, self.parameters()), [0.0, 0.0, 3.0])
+        self.assertFalse(command_input.command_node_manual_active("cmd-node"))
 
 
 class PoseVelocityCommandTest(unittest.TestCase):
@@ -2312,7 +2501,7 @@ class FixedBaseModelTest(unittest.TestCase):
         np.testing.assert_allclose(heights, [1.5 - 10.0, 1.5 - 10.0], atol=1e-6)
 
 
-class BadInputTest(unittest.TestCase):
+class BadInputTest(ReleasesCommandNodes):
     @classmethod
     def setUpClass(cls):
         cls.model, cls.data = make_forward_model()
@@ -2351,17 +2540,27 @@ class BadInputTest(unittest.TestCase):
             self.value("obs-qpos", {"dim": 0})
         self.assertIn("observation dimension must be positive, got 0", str(ctx.exception))
 
-    def test_headless_interactive_modes_use_explicit_neutral_input_state(self):
+    def test_interactive_modes_without_input_keep_the_declared_values(self):
+        # 轴模式像浏览器一样要求 nodeId（斜坡状态按节点记）；没有输入设备时向量
+        # 就是声明值，按钮模式发中性码 0。
         for mode in ("keyboard", "gamepad", "keyboard-gamepad"):
             with self.subTest(mode=mode):
                 np.testing.assert_allclose(
                     self.value(
                         "obs-commands",
                         {"dim": 3, "commandMode": mode, "values": [0.2, -0.1, 0.3]},
+                        nodeId="cmd",
                     ),
                     [0.2, -0.1, 0.3],
                     atol=1e-7,
                 )
+            with self.subTest(mode=mode, nodeId=None):
+                with self.assertRaises(ValueError) as ctx:
+                    self.value(
+                        "obs-commands",
+                        {"dim": 3, "commandMode": mode, "values": [0.2, -0.1, 0.3]},
+                    )
+                self.assertIn(f"{mode} obs-commands requires nodeId", str(ctx.exception))
         for mode in (
             "keyboard-buttons",
             "gamepad-buttons",

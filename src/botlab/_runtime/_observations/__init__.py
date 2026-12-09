@@ -36,15 +36,15 @@ pipeline to native ``mujoco`` + ``numpy``, one source file per counterpart:
 
 Deliberate differences, all documented in place:
 
-- The local runtime has no attached keyboard/gamepad/touch devices, so
-  ``obs-commands`` uses an explicit neutral input snapshot: axis modes keep
-  parameter/project defaults, key-gated mappings are inactive and button
-  modes emit the neutral command code 0.
-  ``poseVelocityCommand`` is ported in full: in the browser the vector
-  entering the transform has already passed through the interactive
-  overrides, and with no user input active those overrides leave the
-  parameter/project values untouched — so the local baseline (the
-  parameter-injected vector) is exactly the browser's no-input behavior.
+- ``obs-commands`` input is an explicit snapshot (``_command_input``): with no
+  presentation page attached it is neutral, so axis modes keep parameter /
+  project defaults, key-gated mappings are inactive and button modes emit the
+  neutral command code 0 — the browser's no-input behavior. A display session
+  feeds it the page's raw key / gamepad / touch state and ``_command_input``
+  replays the browser pipeline (keyboard ramp, joymap pad binding and stick
+  sampling, touch axes, button combos) at the control step; its own
+  differences (rAF sampling cadence, unported script-store writers) are
+  documented on the module.
 - Contact timing / per-body contact force query fields are maintained by the
   physics layer (aggregation is task T6); the query registry keeps the full
   field-name contract and reads those fields from an optional snapshot
@@ -66,7 +66,7 @@ try:
 except ImportError as _error:  # pragma: no cover - environment guard
     raise ImportError(
         "[_observations] the native observation layer requires the mujoco "
-        'runtime extra (BOTLAB_ALLOW_MISSING_UI=1 pip install '
+        'runtime extra (pip install '
         '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
     ) from _error
 
@@ -90,8 +90,14 @@ from ._camera import dispose_camera_renderers as dispose_camera_renderers
 from ._camera import reset_camera_observation_state
 from ._camera_config import CAMERA_OBSERVATION_NODE_TYPE, camera_frame_size, camera_output_mode
 from ._camera_config import read_camera_config as read_camera_config
-from ._commands import _LOCAL_COMMAND_INPUT_STATE as _LOCAL_COMMAND_INPUT_STATE
+from ._commands import DEFAULT_COMMAND_DIM as DEFAULT_COMMAND_DIM
+from ._commands import _clamp as _clamp
 from ._commands import _command_vector, _write_command_parameters
+from ._commands import _mapped_command_vector as _mapped_command_vector
+from ._commands import _object_command_vector as _object_command_vector
+from ._commands import (
+    _pose_velocity_command_vector as _pose_velocity_command_vector,
+)
 from ._commands import _pose_velocity_state_by_node as _pose_velocity_state_by_node
 from ._commands import clear_injected_commands as clear_injected_commands
 from ._commands import clear_pose_velocity_states as clear_pose_velocity_states
@@ -634,23 +640,28 @@ def fill_observation(binding, context):
     if node_type == "obs-commands":
         _write_command_parameters(binding["data"], context)
 
-    processor.set_data(
-        get_mujoco_observation(
-            node_type,
-            {
-                "nodeId": node_id,
-                "model": context["model"],
-                "data": context["data"],
-                "nodeData": binding.get("data"),
-                "lastAction": context.get("last_action"),
-                "qposOffset": binding.get("qposOffset", 0),
-                "qvelOffset": binding.get("qvelOffset", 0),
-                "snapshot": context.get("snapshot"),
-                **(
-                    {"namePrefix": binding["namePrefix"]}
-                    if binding.get("namePrefix")
-                    else {}
-                ),
-            },
-        )
+    values = get_mujoco_observation(
+        node_type,
+        {
+            "nodeId": node_id,
+            "model": context["model"],
+            "data": context["data"],
+            "nodeData": binding.get("data"),
+            "lastAction": context.get("last_action"),
+            "qposOffset": binding.get("qposOffset", 0),
+            "qvelOffset": binding.get("qvelOffset", 0),
+            "snapshot": context.get("snapshot"),
+            **(
+                {"namePrefix": binding["namePrefix"]}
+                if binding.get("namePrefix")
+                else {}
+            ),
+        },
     )
+    processor.set_data(values)
+    if node_type == "obs-commands":
+        # The browser's reportCommand: the vector the policy is about to see,
+        # by parameter name, for the presentation page's command readback.
+        from .._command_input import report_command_readback
+
+        report_command_readback(node_id, binding.get("data") or {}, values)

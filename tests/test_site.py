@@ -78,7 +78,7 @@ RUNTIME_COMPONENTS = {
 
 @pytest.fixture()
 def mini_snapshot(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A fake UI snapshot with the shapes the closure scanner and the runtime
+    """A fake browser runtime with the shapes the closure scanner and the runtime
     manifest understand. Outside the project directory on purpose: the project
     loader walks everything under it."""
     tmp_path = tmp_path_factory.mktemp("ui-snapshot")

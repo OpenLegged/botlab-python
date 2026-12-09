@@ -88,7 +88,7 @@ def run(args: argparse.Namespace) -> dict:
             raise ControlError(
                 "missing_dependency",
                 "botlab control serve needs the serve extra: "
-                "BOTLAB_ALLOW_MISSING_UI=1 pip install "
+                "pip install "
                 "'botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main'",
             ) from error
         try:

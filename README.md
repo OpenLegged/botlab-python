@@ -7,8 +7,8 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# Install from GitHub main (or download a prebuilt wheel with the bundled display UI from GitHub Releases)
-BOTLAB_ALLOW_MISSING_UI=1 pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
+# Install from GitHub main
+pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
 cd my-robot-project
 botlab run
 ```
@@ -21,29 +21,39 @@ Watch, and Metrics panels, and the browser itself executes the project
 
 1. Import `controller.py` and collect the project declarations, including
    resources, parameters, and runtime frequencies.
-2. Execute `main.py` and compile the `PolicyController` signal expressions
-   into a control plan.
-3. Assemble an integrity-checked release in memory and serve it to the
-   browser without writing an archive to disk.
-4. Start a local static server and open the browser. The Vite-style startup
+2. Start a local static server and open the browser. The Vite-style startup
    banner prints a clickable `Local` link; browser runs bind to `127.0.0.1`
    by default. Use `--host 0.0.0.0` for ordinary LAN access (HIL is disabled).
 
 The editor opens at `/`. Its localized `index.html` includes the
 `window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current directory from
-`/local-project.json` without adding parameters to the URL. `/embed.html`
-remains available for previewing the published form.
+`/local-project.json` without adding parameters to the URL, then executes
+`main.py` in the browser and compiles the `PolicyController` signal
+expressions into a control plan. There is no embed player in a local run:
+`/embed.html` answers 404 (preview a published package with
+`botlab build --site`).
 
 In the debug loop, edit the source and refresh the page — the editor rereads
-the directory and the debug release is rebuilt without restarting the command.
+the directory without restarting the command.
 
-`botlab run --native` is the native flow instead: the CLI compiles the
-project, executes it in a CPython subprocess (native `mujoco` + `onnxruntime`
-+ NumPy), and opens the browser at `embed.html?ws=…` — a viewer over the
-loopback display stream. The browser renders; it never computes. `Ctrl+C`
-stops the run. The startup banner prints the viewer and stream URLs; use
-`--no-browser` to skip auto-opening, or `--headless` to run without a viewer
-or HTTP server. In the native flow, edits take effect by restarting the run.
+`botlab run --native` is the native flow instead: the CLI loads the project
+and executes it in a CPython subprocess (native `mujoco` + `onnxruntime` +
+NumPy), then opens the same editor straight in presentation mode. The page
+drives the native process over a loopback display socket — parameter sliders,
+Reset / Play / Stop, keyboard / gamepad / touch / drag input go upstream as
+raw device state, state frames, metrics and the clock come back — so
+interaction is the presentation mode's, not a read-only viewer.
+`Ctrl+C` stops the run. Use `--no-browser` to skip auto-opening, or
+`--headless` to run without a browser or HTTP server. In the native flow,
+edits take effect by restarting the run: Recompile in the editor (the
+header's more-actions menu, or ⌘↵) sends the editor's current text files —
+unsaved Monaco buffers included — and the CLI spawns a fresh runner on them
+(a scratch copy under `<project>/.botlab/` with the assets linked in; the
+files on disk stay as they are) and the page follows its new socket. Assets
+still come from disk: an asset imported in the editor but not on disk blocks
+Run with a message. Once the project is applied the header's main button is
+only Play / Pause, and refreshing the page rereads the declarations without
+restarting the runner.
 
 Use `--verbose` to show resources, plan size, and archive size. Use
 `botlab build` when you need a `project.botlab.zip` to publish: the project
@@ -206,14 +216,14 @@ with unused legacy files. Use a browser runtime that supports `project(panels=..
 
 | Command | Description |
 | --- | --- |
-| `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Display frontend and browser runtime](#display-frontend-and-browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime) with the browser as a read-only `?ws=` viewer. Neither writes a zip unless `--out` is provided. `--out <zip>` writes the project archive (the package `botlab build` writes) and serves `/embed.html` on it instead of the editor loop; add `--no-server` to write it alone. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
+| `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
 | `botlab build [DIR]` | Write `project.botlab.zip` to the project directory or a path selected with `--out`: the project archive (`botlab-project` version 1, the same container the BotLab editor saves and uploads — sources and assets, no compiled plan) for the editor's workspace import. `--site <dir>` additionally assembles a self-contained static site around the site's own `release.zip` (see below). |
 | `botlab validate [DIR]` | Collect declarations, compile the plan, and build the archive in memory without starting a server. |
 | `botlab run [DIR] --headless` | Native headless run without the viewer server. Supports custom Python controllers and requires the `runtime` extra. |
-| `botlab ui sync --botlab <path>` | Synchronize the lightweight display frontend from `dist-viewer/` and cache the full browser runtime from `dist/` for local development. |
+| `botlab ui sync --botlab <path>` | Cache the browser runtime built from a BotLab checkout's `dist/` for local development (the same archive `ui export` writes and `ui fetch --archive` installs). |
 | `botlab ui fetch` | Install the browser runtime built by the BotLab frontend: `--archive <file>` imports an offline archive, `--url <url>` downloads from a mirror (or set `BOTLAB_RUNTIME_URL`). |
 | `botlab ui export --botlab <path> --out <file.zip>` | Export the separate version-matched browser runtime distribution from a BotLab build. |
-| `botlab ui status` | Show the status of the bundled UI snapshot. |
+| `botlab ui status` | Show the browser runtime cache location and whether this version's runtime is installed. |
 | `botlab docs` | Print where the bundled docs (project setup guide, component reference, decision table, error guide) live in this install. |
 
 Resource names are identities: `Sensor(robot, name="Depth")` refers to the
@@ -254,8 +264,8 @@ selects — the multi-threaded MuJoCo, ONNX Runtime variants for other providers
 — are dropped according to the browser runtime's `runtime-variants.json`, so
 the result matches BotLab's own `scripts/build-embed.mjs` byte for byte. The
 output directory must not exist yet. Keep it outside the project directory, or
-delete it before the next build: its `index.html` and `assets/*.js` count as
-project text files and would enter the next archive.
+delete it before the next build: the next build walks the folder again and
+refuses the site's binaries (nothing outside `assets/` may be non-text).
 
 The project must be self-contained: every resource lives under `assets/` in
 the project directory, and Python sources, presets and config stay outside
@@ -270,12 +280,12 @@ is written.
 Plain `botlab run` executes the simulation in the browser (MuJoCo WASM +
 ONNX Runtime Web). With `--native`, everything runs natively in a CPython
 process: native `mujoco` physics, `onnxruntime` inference, and NumPy signal
-math. `botlab run --native` serves the viewer page and opens it for you;
-`--headless` runs without the viewer or HTTP server (CI, smoke tests, no UI
-snapshot needed).
+math. `botlab run --native` serves the cached editor runtime and opens it in
+presentation mode; `--headless` runs without a browser or HTTP server (CI,
+smoke tests, no runtime archive needed).
 
 ```bash
-BOTLAB_ALLOW_MISSING_UI=1 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
+pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
 BOTLAB_STEPS=500 botlab run my-robot-project --headless
 ```
 
@@ -293,19 +303,50 @@ BOTLAB_STEPS=500 botlab run my-robot-project --headless
   `botlab run --native` and `--headless` fail up front listing the missing
   packages and the install command — plain `botlab run` keeps working, since
   the browser brings its own runtimes.
-- `botlab run --native` compiles the project before starting the native runner, so it
-  accepts the same controller set as `botlab build` (compiled
-  `PolicyController` plans and `Signal.action(modify=...)` hooks). Projects
-  built around a custom `Controller.step()` class run via `botlab run --headless`, which
-  installs the live session before `main.py` executes.
+- `botlab run --native` installs the live session before `main.py` executes,
+  so it runs the same projects as `botlab build` (compiled `PolicyController`
+  plans and `Signal.action(modify=...)` hooks) and custom `Controller.step()`
+  classes alike.
 
-`botlab run --native` opens a loopback-only WebSocket and prints a token URL like
-`ws://127.0.0.1:<port>/display/<token>`. The bundled viewer uses this URL as
-its `?ws=` parameter and requests the scene protocol: one scene snapshot
-followed by little-endian float32 body-pose frames. The socket validates
-browser origins, limits frame sizes, and rejects every client write. The
-legacy metadata plus `[time, *qpos, *qvel]` stream remains supported for
-existing clients.
+`botlab run --native` opens a loopback-only WebSocket and prints a token URL
+like `ws://127.0.0.1:<port>/display/<token>`; the editor receives it through
+`window.BOTLAB_NATIVE_DISPLAY = { ws, token }` baked into `index.html` (`ws`
+is `null` when the page is served before the runner is up; the page then asks
+`GET native/display` until it has a socket). Downstream: metadata,
+little-endian float32 `[time, *qpos, *qvel]` frames each followed by the
+runner's `actuatorForces`, metrics / diagnostics, runner `state` / `stats`,
+`ack`s, and the one-time facts replayed to every new page (the project's
+command nodes, claimed keys, current command readback). Upstream:
+`parameter`, `reset`, `play`, `keys`, `gamepad`, `touch`, `drag`, `place`
+commands. The runner owns the clock (it holds until the browser plays and
+paces the control rate); the socket validates browser origins, limits frame
+sizes, and closes on any other message. The wire format is pinned by
+`tests/fixtures/display-protocol.json`, mirrored from BotLab. The page
+forwards raw device state; the runner computes each command node's vector
+(`src/botlab/_runtime/_command_input.py`, a mirror of the browser's keyboard
+/ gamepad / observation pipeline), pinned step by step by
+`tests/fixtures/command-input.json`, which both repositories replay.
+
+The process belongs to the CLI: `_native.py`'s `NativeRunner` supervises the
+runner subprocess (it is up once it prints `display ready: ws://…` to
+stderr); the first child runs the project directory itself, `restart(files)`
+replaces it on the editor's text files — written into a scratch directory
+under `<project>/.botlab/` with the assets hard-linked in, discarded with
+the child — and `Simulation.write_result` output still lands in the real
+directory (`BOTLAB_RESULTS_DIR`). Every exit of the CLI stops the runner —
+`Ctrl+C`, `kill` (SIGTERM is handled like `Ctrl+C`), or an error — and a
+runner whose CLI dies without the chance exits on its own once it notices
+the parent is gone. On Windows the runner is terminated rather than
+interrupted (a child cannot be sent SIGINT there), and it does not notice
+a CLI that is ended outright.
+Two loopback-only HTTP endpoints exist under `--native`
+for the editor's Run: `GET native/display` answers the current `{ws}` (`null`
+while the runner is starting), `POST native/run` takes the page's text files
+as `{"files": {path: text}}`, restarts the runner on them and answers the
+new `{ws}`; both require the session token as `X-Botlab-Native-Token` and
+409 while a start or restart is in flight, 400 for a body that is not the
+editor's file set, 500 `{error, exitCode, log}` when the subprocess fails to
+come up (the editor shows the reason and the stderr tail).
 
 ## Documentation
 
@@ -335,21 +376,18 @@ proxy or reverse proxy must preserve these headers. Successful static asset
 requests are intentionally omitted from the access log; HTTP errors remain
 visible.
 
-## Display frontend and browser runtime
+## Browser runtime
 
-The default wheel includes the Python SDK, native runner, bundled docs, and a
-small Three.js display frontend under `botlab/ui/`. It contains no MuJoCo,
-ONNX Runtime, or Pyodide WASM and no browser editor. `botlab run --native` serves
-this frontend and sends the compiled scene, textures, and body poses from the
-native MuJoCo process. The browser renders the scene and lets you orbit and
-zoom the camera; physics and inference remain in CPython. Native preview,
-`validate`, and plain `build` do not fetch a browser runtime.
-
-Plain `run`, a served `run --out` preview, and `build --site` need a separate
-full browser runtime archive. That archive is built and distributed by the
-BotLab frontend, not by this package: the CLI never ships it and does not
-download it unless a mirror is configured. Install it from a BotLab checkout or
-from an archive the frontend team produced:
+The wheel includes the Python SDK, native runner and bundled docs — no UI of
+its own. The editor is a separate, version-matched browser runtime archive
+(the BotLab frontend build with its MuJoCo / ONNX Runtime Web WASM), built and
+distributed by the BotLab frontend: the CLI never ships it and does not
+download it unless a mirror is configured. Every command that opens the editor
+needs it — `run` (the browser debug loop, with or without a HIL target),
+`run --native` (the same editor in presentation mode, driving the native
+process) and `build --site`; `validate`, `--headless` and plain `build` never
+fetch it. Install it from a BotLab checkout or from an archive the frontend
+team produced:
 
 ```bash
 botlab ui sync --botlab ../BotLab
@@ -366,30 +404,27 @@ need no Python installation and make no runtime download through the CLI.
 `BOTLAB_RUNTIME_URL` sets the default download mirror for a team that hosts one.
 The default cache is `${XDG_CACHE_HOME:-~/.cache}/botlab/browser/<version>`;
 `BOTLAB_RUNTIME_CACHE_DIR` overrides the browser cache root. The runtime stays
-outside the installed Python package. `botlab ui status` shows the bundled
-display and cached browser runtime separately.
+outside the installed Python package; `botlab ui status` shows whether this
+version's runtime is installed.
 
-To generate both distributions from the source checkouts:
+To build both distributions from the source checkouts:
 
 ```bash
 # In BotLab, with the Node version from .nvmrc:
 npm ci
 npm run build
-npm run build:viewer
 # In botlab-python:
-botlab ui sync --botlab ../BotLab
 botlab ui export --botlab ../BotLab --out tmp/botlab-browser-runtime-<version>.zip
 uv build --wheel --out-dir tmp/core-wheel
 ```
 
-The generated display frontend is ignored by Git and bundled in the core
-wheel. The exported runtime archive is the frontend distribution named
+The exported runtime archive is the frontend distribution named
 `botlab-browser-runtime-<version>.zip`: the BotLab frontend publishes it and
 `botlab-python` only consumes it (`ui sync`, `ui fetch --archive`, or a
 configured mirror URL). Runtime archives exclude built-in demo apps, templates,
 and shared models; project assets continue to be served from `/project/`.
 `botlab build --site` trims the site with the cached runtime's
-`runtime-variants.json`, so the snapshot must come from a BotLab build that
+`runtime-variants.json`, so the runtime must come from a BotLab build that
 ships `runtime-variants.json`; run `ui sync` or `ui fetch` again after
 upgrading BotLab.
 
@@ -398,34 +433,50 @@ upgrading BotLab.
 The browser embed runtime reads `./release.zip`: the project archive
 (`project.botlab.zip`, a `botlab-project` version 1 container — the one format
 the BotLab editor saves and uploads) plus its `compiled.json` as a root entry.
-The site and the debug server serve the same shape under that URL; the package
+A standalone site serves the same shape under that URL; the package
 `botlab build` writes is the archive alone.
 
 ```text
-project.botlab.zip                          release.zip (site / debug server only)
+project.botlab.zip                          release.zip (site only)
 ├── botlab.project.json  ← format, version, files, assets, assetBase, assetPaths
 ├── <text files>         ← main.py, controller.py, presets, config/*.yaml, helper packages, README/LICENSE, .gitignore
 └── assets/**            ← every binary resource at its project-relative path
                                             + compiled.json  ← { manifest, compiledController } — the project manifest and the compiled controller plan
 ```
 
-The archive holds the project's text files as plain entries and every binary
-resource under `assets/`: the declared resources, each listed once under its
-resource (`resourceId`, `source`, `path`, `name`, `mimeType`, `role`), plus the
-MJCF files they include, listed the way the editor lists its own inventory
-assets — a `workspace-asset-…` id, `source === path`, the `mesh` role.
+The archive holds the project's text files as plain entries and every file of
+the `assets/` tree: the declared resources, each listed once under its
+resource (`resourceId`, `source`, `path`, `name`, `mimeType`, `role`), plus
+every other file — the MJCF files they include, an undeclared model, a note —
+listed the way the editor lists the folder it opens: a `workspace-asset-…` id,
+`source === path`, the `mesh` role.
 Project text is whatever the editor treats as text: files with a text
 extension, plus extensionless and dot-leading names (`LICENSE`, `NOTICE`,
-`.gitignore`, `.env`) whose bytes must be NUL-free UTF-8 — a binary with such a
-name is rejected with a hint to keep it under `assets/`. OS junk (`.DS_Store`,
-`._*` AppleDouble, `Thumbs.db`, `desktop.ini`) is skipped by name, as are dot
-directories such as `.git/`. `compiled.json` pins the plan to these exact
+`.gitignore`, `.env`) whose bytes must be NUL-free UTF-8. A file outside
+`assets/` that is not project text is refused with a hint to keep it under
+`assets/` — the rule the editor applies when a folder is opened, so nothing is
+dropped silently. OS junk (`.DS_Store`, `._*` AppleDouble, `Thumbs.db`,
+`desktop.ini`) is skipped by name, as are, wherever they appear, the
+directories the editor skips (`.git`, `.hg`, `.svn`, `.botlab`, `__MACOSX`,
+`__pycache__`, `node_modules`, `tmp`, `.venv`) and the root-level files the
+tools leave behind (`release.zip`, `*.botlab.zip`, the unpacked
+`compiled.json` / `botlab.project.json`, MuJoCo's `MUJOCO_LOG.TXT` from a
+native run, a template's gallery `manifest.json`).
+Other dot directories such as `.github/` are project text like any other.
+`compiled.json` pins the plan to these exact
 sources — `compiledController.projectDigest` covers the manifest plus every
 text file — so a release edited after compiling is rejected instead of run.
 `compiled.json` is a derived root entry of the release, never a source file:
 the project directory walker skips it, so unpacking a `release.zip` and
 building again yields the same files, digest and package. Both zips are
 deterministic: the same project snapshot yields the same bytes.
+
+`botlab.identity.json` (`{"id": "<uuid>"}`) is the project's identity and is
+ordinary project text. The editor mints it when it installs a workspace and
+every package it saves carries it, so `botlab run` and `botlab build` mint it
+into the project folder the same way — once, before the project is loaded —
+and two builds of one project yield the same bytes. `botlab validate` never
+writes it; `botlab run --headless` does not need it.
 
 A release with a compiled controller does not need Pyodide in the browser. The
 TypeScript simulation engine—MuJoCo worker plus ONNX Runtime Web—executes the
@@ -439,14 +490,15 @@ Current constraints:
   (`botlab run`) runs them in Pyodide and `botlab run --native` / `--headless`
   runs them locally. The project has no compiled plan, so there is no
   `release.zip` for it: `botlab build` writes its project archive all the same
-  (it imports into the editor), while `botlab build --site` and `run --out`
-  without `--no-server` refuse it with a hint.
+  (it imports into the editor), while `botlab build --site` refuses it with a
+  hint.
 - Legacy projects with a non-empty `botlab.yaml` are not supported by the CLI;
   Python declarations are the only CLI entry point.
 - Project assets must use project-relative paths, live under `assets/` and
-  exist in the project directory. (`botlab run --headless` additionally
-  resolves the shared assets root, but `botlab build`/`validate` still require
-  self-contained projects.)
+  exist in the project directory; any other file outside `assets/` must be
+  project text. (`botlab run --headless` additionally resolves the shared
+  assets root, but `botlab build`/`validate` still require self-contained
+  projects.)
 
 ## Saved runtime results
 
@@ -470,11 +522,10 @@ pytest
 so the native runtime tests run; a bare
 `uv pip install -e .` skips them and those tests skip too.
 
-Editable installs start without the generated display frontend. Build the
-viewer with `npm run build:viewer` in BotLab, build the full frontend with
-`npm run build`, then run `botlab ui sync --botlab <BotLab checkout>`.
-Release wheels already include the display frontend. Only commands that
-execute or export a browser simulation acquire the separate runtime.
+Editable installs ship no UI either. Build the full frontend with
+`npm run build` in BotLab, then run `botlab ui sync --botlab <BotLab checkout>`
+to cache the runtime. Only commands that open the editor or export a site
+acquire it.
 
 `src/botlab/sdk/` mirrors only the flat Python SDK modules from BotLab's
 `src/domain/python/botlab/`. Re-sync after BotLab-side SDK changes with
@@ -484,8 +535,7 @@ maintained in this repository under `src/botlab/_runtime/` and `tests/`;
 SDK synchronization never replaces them. `_host.py` is the CPython
 counterpart of the browser's JavaScript bridge; the native runtime installs
 its session into it via `set_runtime_session` before a project's `main.py`
-runs. BotLab builds the pure Three.js display frontend; `botlab ui sync`
-packages that build for native runs.
+runs.
 
 When changing the ownership boundary, land the native runtime migration in
 botlab-python first. Then remove BotLab's old native sources and switch its CI
@@ -494,9 +544,10 @@ Python builds supplied with a runner throughout the transition.
 
 ## Candidate wheel acceptance
 
-Before uploading a release, verify the **exact wheel to be uploaded**, including
-its real synchronized display frontend. Verify the separate browser runtime
-archive used for website assembly too. From this checkout, with `uv` on PATH:
+Before uploading a release, verify the **exact wheel to be uploaded** together
+with the separate browser runtime archive it serves and that website assembly
+trims with (candidate acceptance requires `--browser-runtime`). From this
+checkout, with `uv` on PATH:
 
 ```bash
 python scripts/verify_wheel.py dist/release-<version>/botlab_python-<version>-py3-none-any.whl \
@@ -505,67 +556,35 @@ python scripts/verify_wheel.py dist/release-<version>/botlab_python-<version>-py
 ```
 
 Use a new output directory for each run. The command installs that wheel with
-`[runtime]` into a fresh isolated venv, checks the installed docs, WASM-free
-display frontend and single `botlab` CLI entrypoint, then runs `docs`, `ui status`,
-`validate`, a bounded real native `run --headless` simulation, `build`, native
-`run --no-browser --port 0`, and `build --site`.
+`[runtime]` into a fresh isolated venv, checks the installed docs, the absence of
+any UI snapshot and the single `botlab` CLI entrypoint, then runs `docs`,
+`ui status`, `validate`, a bounded real native `run --headless` simulation and
+`build`; candidate mode additionally imports the runtime archive, drives a real
+`run --native --no-browser --port 0` (the served page is the editor carrying the
+runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130; on
+Windows, where no SIGINT can reach a child, the process tree is ended and only
+the closed runner socket is checked) and runs `build --site`.
 It uses a generated self-contained `main.py` / `controller.py` project with local
 MJCF; no BotLab checkout, existing venv, fixed machine path, or fixed port is
 required. It does not rebuild, modify, or upload the input wheel.
 
 `report.json` records the input wheel and runtime archive SHA-256, each
 command's exit code and the site
-directory; command output is saved as separate logs. The native path must leave
-the isolated browser cache absent; the site path imports the optional runtime.
-Omit `--browser-runtime` to test the published version-pinned download instead. Browser acceptance is a
-separate required step: serve `site/` using an ordinary static server, open it
-at a nested URL without isolation headers, and verify the robot runs and can
-be dragged. The script deliberately records `browser_verified: false`.
+directory; command output is saved as separate logs. `validate`, the headless
+run and `build` must leave the isolated browser cache absent; candidate mode
+imports the runtime before the native run and the site assembly. Browser
+acceptance is a separate required step: serve `site/` using an ordinary static
+server, open it at a nested URL without isolation headers, and verify the robot
+runs and can be dragged. The script deliberately records `browser_verified: false`.
 
 CI additionally runs this command with `--source-wheel` against a non-editable
 wheel built from the public checkout. This checks docs, CLI, compilation and
-native MuJoCo without UI or site assembly; **it is not the candidate release
-gate**. `BOTLAB_ALLOW_MISSING_UI=1` remains the explicit contributor/CI build
-override; it never permits missing bundled docs. The sdist includes docs and
-the synchronized display frontend for source installs. Release uploads remain wheel
-only; this verification command does not upload an sdist or any other artifact.
+native MuJoCo without runtime import, native run or site assembly; **it is not
+the candidate release gate**. Building from a source checkout needs no UI
+artifact: the wheel bundles `docs/` (a missing `docs/` fails the build) and
+nothing else outside `src/`. Release uploads remain wheel only; this
+verification command does not upload an sdist or any other artifact.
 
 ## License
 
 Proprietary — same as the main BotLab repository.
-
-## Browser adapters for hardware-in-the-loop projects
-
-Projects that provide a browser controller and a hardware bridge can use the
-standard launcher with an explicit project adapter:
-
-```bash
-botlab run /path/to/project --browser-adapter hardware.web:run \
-  --inference-endpoint 192.168.128.10:50051
-```
-
-The selected callable receives `botlab.browser.BrowserRunContext` and returns an
-exit code. The context contains `project_dir`, `ui_dir`, `host`, `port`,
-`open_browser`, and optional `inference_endpoint`. The adapter runs with the
-project on the Python import path and as the working directory. Selecting an
-adapter executes its Python code; it is an explicit alternative to the usual
-controller compilation/release path. It cannot be combined with native,
-headless, release export, `--no-server`, or native report options.
-
-The SDK supplies its versioned, integrity-checked browser runtime in `ui_dir`;
-the project serves its own controller, assets, and inference transport. Adapter
-runs default to loopback and port 0 (choose an available port); adapters must use
-the actual bound port in URLs. Physics still runs in the browser. The SDK has no
-robot models, board addresses, or robot-specific protocol implementation.
-
-Browser-only fixes belong in BotLab's frontend source. Rebuild and distribute
-the browser runtime archive alongside the compatible SDK release; Python SDK
-source does not duplicate TypeScript fixes. For local/offline verification:
-
-```bash
-botlab ui export --botlab /path/to/fixed/BotLab --out /tmp/runtime.zip
-botlab ui fetch --archive /tmp/runtime.zip
-```
-
-These commands use a local build; they do not publish a release. Existing users
-must install the corrected runtime as well as any required CLI changes.

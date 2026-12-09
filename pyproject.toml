@@ -67,11 +67,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/botlab"]
-# The gitignored UI snapshot contains only the pure Three.js native display.
-# The editor/WASM runtime is a separate versioned archive cached on demand.
-# The hook validates the viewer before inclusion; docs/ rides along as
-# botlab/docs so local AI agents can read it after pip install.
-[tool.hatch.build.targets.wheel.hooks.custom]
+# The package ships no UI: the editor/WASM runtime is a separate versioned
+# archive cached on demand. docs/ rides along as botlab/docs so local AI
+# agents can read it after pip install.
+[tool.hatch.build.targets.wheel.force-include]
+docs = "botlab/docs"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -79,11 +79,9 @@ include = [
   "tests",
   "scripts",
   "docs",
-  "hatch_build.py",
   "README.md",
   "pyproject.toml",
 ]
-[tool.hatch.build.targets.sdist.hooks.custom]
 
 [tool.ruff]
 line-length = 100
@@ -109,7 +107,6 @@ ignore = [
 "src/botlab/_runtime/_processors/_model.py" = ["B905"]
 "src/botlab/_runtime/_processors/_output.py" = ["B905"]
 "src/botlab/_runtime/golden_check.py" = ["B905"]
-"src/botlab/_runtime/mujoco_scene.py" = ["B905"]
 # These tests exercise arbitrary display-thread failures and cleanup propagation.
 "tests/runtime/test_display.py" = ["B017"]
 

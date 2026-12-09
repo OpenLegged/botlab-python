@@ -12,7 +12,7 @@ import importlib
 RUNTIME_REQUIREMENTS = ("numpy", "mujoco", "onnxruntime", "websockets")
 
 _INSTALL_COMMAND = (
-    'BOTLAB_ALLOW_MISSING_UI=1 pip install '
+    'pip install '
     '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"'
 )
 

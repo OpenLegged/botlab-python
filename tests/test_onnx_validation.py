@@ -129,7 +129,7 @@ def test_declared_names_are_validated_whether_or_not_the_plan_is_written(
 ):
     """The project archive carries no compiled.json, but the plan still
     declares the model-call names: `botlab build` must catch them, not only
-    the release.zip builders (`--site`, `run --out`, the debug loop)."""
+    the release.zip builders (`--site` and the debug loop)."""
     project = load_project(
         _project(tmp_path, IDENTITY_ONNX, call_args='input_name="wrong"')
     )

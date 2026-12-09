@@ -20,6 +20,8 @@ SYNTHETIC_PACKAGE = {
 SYNTHETIC_FIXTURES = {
     "site-runtime-cases.json": '{"cases": [], "components": {}}\n',
     "project-digest-vectors.json": '{"cases": []}\n',
+    "display-protocol.json": '{"meta": "", "downstream": [], "frame": {}, "upstream": []}\n',
+    "command-input.json": '{"gamepads": [], "nodes": [], "steps": []}\n',
 }
 
 @pytest.fixture()

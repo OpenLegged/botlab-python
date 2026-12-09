@@ -1,6 +1,7 @@
 """obs-commands vector assembly (mujocoObservationCommands.ts local subset mirror)
-and the native input-device state behind it (key/button gates, CLI/AI command injection,
-magnitude-axis bindings).
+and the CLI/AI command injection behind it. Physical keyboard / gamepad / touch
+input lives in ``_command_input``, which wraps this module's mapped and
+pose-velocity stages.
 """
 
 import math
@@ -15,7 +16,6 @@ from ._values import (
     _flat,
     _is_integer,
     _number,
-    configured_dim,
     parse_number_list,
     vector_from,
 )
@@ -26,17 +26,6 @@ DEFAULT_COMMAND_DIM = 5
 # ---------------------------------------------------------------------------
 # mujocoObservationCommands.ts mirror — local (non-interactive) subset
 # ---------------------------------------------------------------------------
-
-_INTERACTIVE_COMMAND_MODES = frozenset(
-    {
-        "keyboard",
-        "gamepad",
-        "keyboard-gamepad",
-        "keyboard-buttons",
-        "gamepad-buttons",
-        "keyboard-gamepad-buttons",
-    }
-)
 
 # mujocoObservationCommands.ts pose-velocity constants (config keys keep
 # camelCase).
@@ -260,36 +249,38 @@ def _write_command_mapping(output, mapping, label):
 
 
 def _command_key_list(raw, label):
+    """``commandKeyList``: every mapping key normalizes like a binding key."""
+    from .._command_input import normalize_command_key_code
+
     if raw is None or raw == "":
         return []
     if isinstance(raw, str):
-        return [part for part in re.split(r"[\s,]+", raw) if part]
-    if isinstance(raw, (list, tuple)):
-        return [str(value).strip() for value in raw if str(value).strip()]
-    raise _error(
-        "mujocoObservations", f"{label} must be a string or string array"
-    )
+        keys = [part for part in re.split(r"[\s,]+", raw) if part]
+    elif isinstance(raw, (list, tuple)):
+        keys = [str(value).strip() for value in raw if str(value).strip()]
+    else:
+        raise _error("mujocoObservations", f"{label} must be a string or string array")
+    return [normalize_command_key_code(key, f"{label}[{index}]") for index, key in enumerate(keys)]
 
 
 def _local_command_mapping_active(mapping, label):
-    all_keys = _command_key_list(
-        _first_present(mapping, ("keys", "allKeys")), f"{label}.keys"
-    )
+    """``commandMappingActive`` against the forwarded key / gamepad snapshot."""
+    from .._command_input import gamepad_button_pressed, pressed_keys
+
+    all_keys = _command_key_list(_first_present(mapping, ("keys", "allKeys")), f"{label}.keys")
     any_keys = _command_key_list(
         _first_present(mapping, ("key", "anyKey", "anyKeys")),
         f"{label}.anyKeys",
     )
-    pressed = _LOCAL_COMMAND_INPUT_STATE["pressed_keys"]
+    pressed = pressed_keys()
     if all_keys and not all(key in pressed for key in all_keys):
         return False
     if any_keys and not any(key in pressed for key in any_keys):
         return False
-    # 手柄按钮触发器（gamepad.yaml 的 mappings）：本地输入状态没有手柄，
-    # 未按下的按钮映射不激活——与浏览器侧 commandMappingActive 同一 gate。
+    # 手柄按钮触发器（gamepad.yaml 的 mappings）：与键盘和弦同一张映射表。
     button = mapping.get("button")
-    if isinstance(button, str) and button:
-        if button not in _LOCAL_COMMAND_INPUT_STATE["pressed_buttons"]:
-            return False
+    if isinstance(button, str) and button and not gamepad_button_pressed(button):
+        return False
     return True
 
 
@@ -297,7 +288,7 @@ def _mapped_command_vector(config, output, context, node_id=None):
     # CLI/AI 命令注入优先于实体按键/手柄映射（浏览器侧 runtimeIoCommands 的
     # 本地镜像）：注入向量整段覆盖，清回静息码由注入方负责。
     if node_id is not None:
-        injected = _LOCAL_COMMAND_INPUT_STATE["injected_commands"].get(node_id)
+        injected = _INJECTED_COMMANDS.get(node_id)
         if injected is not None:
             output[:] = vector_from(injected, len(output), "injected command values")
             return output
@@ -351,18 +342,11 @@ def _object_command_vector(raw, dim):
 
 _pose_velocity_state_by_node = {}
 
-# Native headless runs have an input device state just like the browser host,
-# but no keyboard/gamepad is attached to it. Keeping this as explicit state is
-# important: an inactive key gate means "try the next mapping / keep the
-# declared default", not "ignore a feature the runtime failed to implement".
-# ``injected_commands`` carries the discrete command injection (node id ->
-# values): the headless counterpart of the browser's CLI/AI command channel.
-_LOCAL_COMMAND_INPUT_STATE = {
-    "pressed_keys": frozenset(),
-    "pressed_buttons": frozenset(),
-    "axis_active": False,
-    "injected_commands": {},
-}
+# Discrete command injection (node id -> values): the headless counterpart of
+# the browser's CLI/AI command channel (``runtimeIoCommands``). Physical
+# keyboard / gamepad / touch input lives in ``_command_input``, fed by the
+# display session when a presentation page is attached.
+_INJECTED_COMMANDS = {}
 
 
 def set_injected_command(node_id, values):
@@ -374,18 +358,16 @@ def set_injected_command(node_id, values):
     call replaces it. ``HeadlessRun.set_command`` range-checks the values
     against the node's mapping codes before calling this.
     """
-    _LOCAL_COMMAND_INPUT_STATE["injected_commands"][str(node_id)] = tuple(
-        float(value) for value in values
-    )
+    _INJECTED_COMMANDS[str(node_id)] = tuple(float(value) for value in values)
 
 
 def clear_injected_commands(node_id=None):
     """Drop one node's injection, or all of them (``reset`` semantics: the
     commands fall back to their resting codes)."""
     if node_id is None:
-        _LOCAL_COMMAND_INPUT_STATE["injected_commands"].clear()
+        _INJECTED_COMMANDS.clear()
     else:
-        _LOCAL_COMMAND_INPUT_STATE["injected_commands"].pop(str(node_id), None)
+        _INJECTED_COMMANDS.pop(str(node_id), None)
 
 
 def clear_pose_velocity_states(node_id=None):
@@ -518,144 +500,16 @@ def _pose_velocity_command_vector(config, node_id, output, context):
     return output
 
 
-def _magnitude_axis_flags(config, dim):
-    """``commandMagnitudeFlags`` (keyboardCommands.ts) 的本地镜像。
-
-    ``None`` 表示无幅值轴（巡航语义：静息 = 参数值）。
-    """
-    raw = config.get("magnitude")
-    if raw is None or raw == "":
-        return None
-    flags = list(raw)
-    if len(flags) != dim or not all(isinstance(flag, bool) for flag in flags):
-        raise _error(
-            "mujocoObservations",
-            "magnitude must be a boolean list matching the command dim",
-        )
-    return flags
-
-
-def _magnitude_binding_index(key, config, dim, names):
-    """``commandBindingIndex`` (keyboardCommands.ts)：数字串是索引，否则查参数名。
-
-    数字轴 key 只收非负整数：负数会走 Python 负索引绑到错误轴，浮点会被
-    ``int()`` 静默截断，都在这里硬失败（TS 侧正则 ``^(0|[1-9]\\d*)$`` 天然拒绝）。
-    """
-    if isinstance(key, bool) or isinstance(key, float):
-        raise _error("mujocoObservations", f"commandBindings has invalid axis {key!r}")
-    if isinstance(key, int) or (
-        isinstance(key, str) and key.isdigit() and (key == "0" or not key.startswith("0"))
-    ):
-        index = int(key)
-        if not 0 <= index < dim:
-            raise _error(
-                "mujocoObservations",
-                f"commandBindings axis {index} is outside dim {dim}",
-            )
-        return index
-    try:
-        return names.index(key)
-    except ValueError:
-        raise _error(
-            "mujocoObservations", f'commandBindings has unknown parameter "{key}"'
-        ) from None
-
-
-def _magnitude_bounds(raw, field, dim):
-    """幅值轴的夹取区间（TS ``requiredCommandBounds``）：必须是与 dim 等长的数值向量。"""
-    values = parse_number_list(raw, field) if raw is not None and raw != "" else []
-    if len(values) != dim:
-        raise _error(
-            "mujocoObservations",
-            f"magnitude axes require a full {field} vector matching the command dim",
-        )
-    return values
-
-
-def _apply_magnitude_axes(config, output, flags):
-    """幅值轴：静息 0，increase/decrease 目标 ±参数当前值（夹在轴区间）。
-
-    镜像 ``magnitudeAxisTarget`` + ``keyboardCommandVector`` 的无绑定幅值轴
-    归零（keyboardCommands.ts）：本地无摇杆，摇杆侧本就归 0；斜坡推进是
-    浏览器输入平滑，物理回归直接取目标值。
-
-    返回幅值轴键盘绑定消费的按键名集合：巡航轴的按键本地没有推进实现，
-    ``_command_vector`` 据此收紧中性输入护栏，而不是整体跳过。
-    """
-    pressed = _LOCAL_COMMAND_INPUT_STATE["pressed_keys"]
-    names = list(config.get("parameterNames") or ())
-    minimum = _magnitude_bounds(config.get("cmdMin"), "cmdMin", len(output))
-    maximum = _magnitude_bounds(config.get("cmdMax"), "cmdMax", len(output))
-    consumed = set()
-    bound = set()
-    bindings = config.get("commandBindings")
-    if isinstance(bindings, dict):
-        for key, rule in bindings.items():
-            if not isinstance(rule, dict):
-                continue
-            index = _magnitude_binding_index(key, config, len(output), names)
-            if index in bound:
-                raise _error(
-                    "mujocoObservations",
-                    f"commandBindings defines axis {index} more than once",
-                )
-            bound.add(index)
-            if not flags[index]:
-                continue
-            increase = rule.get("increase")
-            decrease = rule.get("decrease")
-            for command_key in (increase, decrease):
-                if isinstance(command_key, str) and command_key:
-                    consumed.add(command_key)
-            positive = isinstance(increase, str) and increase in pressed
-            negative = isinstance(decrease, str) and decrease in pressed
-            if positive != negative:
-                target = float(output[index]) if positive else -float(output[index])
-                output[index] = _clamp(target, minimum[index], maximum[index])
-            else:
-                output[index] = 0.0
-    for index, flag in enumerate(flags):
-        if flag and index not in bound:
-            # 无键盘绑定的幅值轴（只接摇杆）也按幅值语义静息在 0。
-            output[index] = 0.0
-    return consumed
-
-
 def _command_vector(config, node_id, context):
-    config = config or {}
-    command_mode = config.get("commandMode")
-    if command_mode in (
-        "keyboard-buttons",
-        "gamepad-buttons",
-        "keyboard-gamepad-buttons",
-    ):
-        return np.zeros(1, dtype=np.float32)
+    """``commandVector``: delegated to ``_command_input``, the TypeScript mirror
+    of the browser's physical-input pipeline (keyboard / gamepad / touch /
+    button modes) around this module's mapped and pose-velocity stages. With
+    the neutral input snapshot (no presentation page attached) the vector is
+    the parameter-injected baseline, exactly the browser's no-input behavior.
+    """
+    from .._command_input import command_vector
 
-    dim = configured_dim(config, DEFAULT_COMMAND_DIM)
-    raw = _first_present(config, ("values", "commands", "command", "cmd", "cmd_init"))
-    if isinstance(raw, dict):
-        output = _object_command_vector(raw, dim)
-    else:
-        output = vector_from(raw if raw is not None else [], dim, "obs-commands")
-
-    if command_mode in _INTERACTIVE_COMMAND_MODES:
-        flags = _magnitude_axis_flags(config, dim)
-        if flags and any(flags):
-            consumed = _apply_magnitude_axes(config, output, flags)
-        else:
-            consumed = frozenset()
-        # 巡航轴与手柄输入的按键推进没有本地实现：本地输入必须保持中性，
-        # 只有幅值轴键盘绑定的按键是已实现的例外，其余按键显式失败而非静默忽略。
-        assert _LOCAL_COMMAND_INPUT_STATE["pressed_keys"] <= consumed
-        assert not _LOCAL_COMMAND_INPUT_STATE["pressed_buttons"]
-        assert not _LOCAL_COMMAND_INPUT_STATE["axis_active"]
-
-    if config.get("commandEncoding") in ("one-hot", "mapped") or config.get("encoding") in (
-        "one-hot",
-        "mapped",
-    ):
-        return _mapped_command_vector(config, output, context, node_id)
-    return _pose_velocity_command_vector(config, node_id, output, context)
+    return command_vector(config, node_id, context)
 
 
 def _write_command_parameters(node_data, context):

@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -83,6 +84,40 @@ _TEXT_FILE_EXTENSIONS = frozenset({
     "cfg", "csv", "xml", "html", "css", "js", "jsx", "ts", "tsx", "sh",
 })
 _JUNK_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+# Editor workspaceFiles.ts ignoredDirectories, mirrored: whole directories a
+# local project folder skips at any depth — VCS metadata, the ``.botlab/``
+# folder older CLI versions wrote, caches and scratch, and the Python virtual
+# environment (.venv, the counterpart of node_modules). A dot-leading directory
+# that is not listed (.github/) is project content like any other, exactly as
+# the editor imports it.
+IGNORED_DIRECTORIES = frozenset({
+    ".git", ".hg", ".svn", ".botlab", "__MACOSX", "__pycache__", "node_modules", "tmp", ".venv",
+})
+# Root-level files the tools leave next to the sources, never project inputs:
+# ``botlab build`` output, a site's release.zip with the compiled.json and
+# botlab.project.json of its unpacked release.zip (editor isLocalBuildArtifact),
+# and the log MuJoCo writes into the working directory of a native run, which
+# is the project directory.
+_LOCAL_BUILD_ARTIFACTS = frozenset({"release.zip", "compiled.json", "botlab.project.json", "MUJOCO_LOG.TXT"})
+# public/templates register their gallery metadata in a root manifest.json. It is
+# platform metadata, not a project file: the editor never loads it from a template
+# and skips it when a template folder is opened directly.
+TEMPLATE_MANIFEST_FILE = "manifest.json"
+# Editor projectIdentity.ts, mirrored: the project identity travels with the
+# sources as a plain text file, minted once when a workspace is installed.
+PROJECT_IDENTITY_FILE = "botlab.identity.json"
+_PROJECT_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+# The two fixed entry files: what makes a folder a project.
+ENTRY_FILES = ("main.py", "controller.py")
+
+
+def require_entry_files(project_dir: Path) -> None:
+    """Refuse a folder that is not a project, with load_project's own messages."""
+    if not project_dir.is_dir():
+        raise BotLabError(f"Project directory does not exist: {project_dir}")
+    for name in ENTRY_FILES:
+        if not (project_dir / name).is_file():
+            raise BotLabError(f'A BotLab project requires "{name}".')
 
 
 def is_project_junk_file(relative: str) -> bool:
@@ -92,6 +127,49 @@ def is_project_junk_file(relative: str) -> bool:
     rejects these names too, so an editor-saved archive never contains one."""
     name = relative.rsplit("/", 1)[-1]
     return name in _JUNK_FILE_NAMES or name.startswith("._")
+
+
+def read_project_identity(project_dir: Path) -> str | None:
+    """The id in ``botlab.identity.json``, or None when the project has none."""
+    path = project_dir / PROJECT_IDENTITY_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise BotLabError(f'Invalid {PROJECT_IDENTITY_FILE}: {error}; preserve or repair the project identity.') from error
+    identity = value.get("id") if isinstance(value, dict) else None
+    if not isinstance(identity, str) or not _PROJECT_ID.fullmatch(identity):
+        raise BotLabError(f"Invalid {PROJECT_IDENTITY_FILE}; preserve or repair the project identity.")
+    return identity
+
+
+def ensure_project_identity(project_dir: Path) -> str:
+    """Return the project's identity, minting ``botlab.identity.json`` when missing.
+
+    The editor mints the identity file when it installs a workspace and every
+    package it saves carries it. ``botlab run`` / ``botlab build`` do the same
+    before loading the project, so a package built here carries the same file
+    and two builds of one project yield the same bytes (the id is written once,
+    not minted per build). ``botlab validate`` only reports and never writes.
+    Nothing is written into a folder that is not a project.
+    """
+    existing = read_project_identity(project_dir)
+    if existing is not None:
+        return existing
+    require_entry_files(project_dir)
+    identity = str(uuid.uuid4())
+    path = project_dir / PROJECT_IDENTITY_FILE
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps({"id": identity}, indent=2) + "\n")
+    except FileExistsError:
+        # A concurrent run minted it first: its id is the project's.
+        concurrent = read_project_identity(project_dir)
+        if concurrent is None:
+            raise BotLabError(f"{PROJECT_IDENTITY_FILE} vanished while it was being written.") from None
+        return concurrent
+    return identity
 
 
 def _is_word_character(character: str) -> bool:
@@ -205,13 +283,14 @@ class LoadedProject:
 def walk_project_files(project_dir: Path):
     """Yield ``(relative_posix, path)`` for every real file under the project.
 
-    Skips symlinks and local noise — dot *directories* at any depth, root
-    build outputs (``release.zip``, ``*.botlab.zip``, ``compiled.json``,
-    ``tmp``), ``__MACOSX``/``__pycache__``/``node_modules`` anywhere, OS junk
-    files by name (is_project_junk_file) — so VCS metadata, the ``.botlab/``
-    project identity written between builds, an unpacked archive and editor
-    scratch never reach classification. Dot-leading *files* (.gitignore, .env)
-    are project text and go through is_project_text_file like any other name.
+    Skips symlinks and local noise the way the editor skips them when a local
+    folder is opened — the IGNORED_DIRECTORIES at any depth, root build
+    outputs (``release.zip``, ``*.botlab.zip``, the unpacked ``compiled.json``
+    / ``botlab.project.json``), the template registry's root ``manifest.json``,
+    OS junk files by name (is_project_junk_file) — so VCS metadata, an
+    unpacked archive and editor scratch never reach classification. Everything
+    else is the project's: dot-leading *files* (.gitignore, .env) are project
+    text and go through is_project_text_file like any other name.
     ``compiled.json`` is the release.zip's root entry (the derived plan, not
     source): a user who unpacks a site's ``release.zip`` and builds again must
     get the same ``files`` and the same ``project_digest``.
@@ -224,17 +303,18 @@ def walk_project_files(project_dir: Path):
             continue
         relative = entry.relative_to(project_dir)
         parts = relative.parts
-        if any(part.startswith(".") for part in parts[:-1]):
+        if not IGNORED_DIRECTORIES.isdisjoint(parts[:-1]):
             continue
         if is_project_junk_file(relative.as_posix()):
             continue
         # Root-level outputs the CLI / editor write into the folder (botlab build's
-        # project.botlab.zip, a site's release.zip, an unpacked one's compiled.json) are
-        # not project inputs either.
+        # project.botlab.zip, a site's release.zip, an unpacked one's manifest and
+        # compiled.json), MuJoCo's own log from a native run, and the template
+        # registry's manifest.json are not project inputs either.
         if (
-            parts[0] in ("release.zip", "compiled.json", "tmp")
+            parts[0] in _LOCAL_BUILD_ARTIFACTS
             or parts[0].endswith(".botlab.zip")
-            or any(part in ("__MACOSX", "__pycache__", "node_modules") for part in parts)
+            or parts[0] == TEMPLATE_MANIFEST_FILE
         ):
             continue
         yield relative.as_posix(), entry
@@ -246,9 +326,13 @@ def _project_source_files(project_dir: Path) -> dict[str, str]:
     ``config/*.yaml`` declarations, nested Python packages and docs travel in
     ``files`` next to main.py/controller.py; classification is
     is_project_text_file's job. Result JSON stays on disk and in the editor,
-    but never changes the compiled project or release digest.
+    but never changes the compiled project or release digest. A file outside
+    ``assets/`` that is not project text is refused, as the editor refuses it
+    when opening a folder: the package is the project's file tree, so nothing
+    is dropped silently — keep binaries under ``assets/``.
     """
     files: dict[str, str] = {}
+    unsupported: list[str] = []
     for posix, entry in walk_project_files(project_dir):
         if posix == "botlab.yaml":
             if entry.stat().st_size > 0:
@@ -257,14 +341,22 @@ def _project_source_files(project_dir: Path) -> dict[str, str]:
                     "only packages Python-declared projects (empty or missing YAML)."
                 )
             continue
-        if is_project_text_file(posix):
-            content = read_project_text(posix, entry)
-            if not is_runtime_result_file(posix, content):
-                files[posix] = content
-    if "main.py" not in files:
-        raise BotLabError('A BotLab project requires "main.py".')
-    if "controller.py" not in files:
-        raise BotLabError('A BotLab project requires "controller.py".')
+        if posix.startswith("assets/"):
+            continue
+        if not is_project_text_file(posix):
+            unsupported.append(posix)
+            continue
+        content = read_project_text(posix, entry)
+        if not is_runtime_result_file(posix, content):
+            files[posix] = content
+    for name in ENTRY_FILES:
+        if name not in files:
+            raise BotLabError(f'A BotLab project requires "{name}".')
+    if unsupported:
+        raise BotLabError(
+            "Unsupported project files outside assets/: " + ", ".join(unsupported)
+            + ". Keep binary or unknown files under the assets/ directory."
+        )
     return files
 
 
@@ -311,6 +403,20 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
                         assets.add(posix)
         else:
             raise BotLabError(f'Resource path "{source}" is neither a file nor a directory.')
+    return sorted(assets)
+
+
+def _packaged_assets(project_dir: Path, source_files: dict[str, str], manifest: dict) -> list[str]:
+    """Every file the project archive carries under ``assets/``.
+
+    What the declared resources resolve underneath, plus every other file of
+    the ``assets/`` tree: the editor lists the whole tree as its inventory when
+    a folder is opened, so an undeclared model travels on both ends instead of
+    vanishing between them. The walk is the project walker's (ignored
+    directories and OS junk skipped).
+    """
+    assets = set(_project_relative_assets(project_dir, source_files, manifest))
+    assets.update(posix for posix, _ in walk_project_files(project_dir) if posix.startswith("assets/"))
     return sorted(assets)
 
 
@@ -429,7 +535,7 @@ def _load_project(project_dir: Path) -> LoadedProject:
     compiled_plan = None if (has_modifier or has_custom_controller) else plan
 
     digest = python_release_project_digest(manifest, source_files)
-    assets = _project_relative_assets(project_dir, source_files, manifest)
+    assets = _packaged_assets(project_dir, source_files, manifest)
     return LoadedProject(
         project_dir=project_dir,
         manifest=manifest,

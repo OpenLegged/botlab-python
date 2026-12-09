@@ -8,7 +8,6 @@ import pytest
 
 from botlab import _host
 from botlab._cli import main
-from botlab._debug import build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import create_project_archive, create_release_zip
@@ -79,18 +78,17 @@ def _published_manifest(package) -> dict:
     return unpack_project_archive(package)["compiled"]["manifest"]
 
 
-def test_declared_panels_are_in_manifest_debug_and_build(panels_project):
+def test_declared_panels_are_in_manifest_site_and_build(panels_project):
     project = load_project(panels_project)
     assert project.manifest["panels"] == EXPECTED_PANELS
-    # The debug loop's release and the site's release.zip carry the plan; the
-    # project archive carries the config files the panels read, plan or not.
-    for package in (build_debug_release(project), create_release_zip(project)):
-        release = unpack_project_archive(package)
-        assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
-        assert release["compiled"]["compiledController"]["projectDigest"] == (
-            python_release_project_digest(project.manifest, project.files)
-        )
-        assert "config/curves.yaml" in release["entries"]
+    # The site's release.zip carries the plan; the project archive carries the
+    # config files the panels read, plan or not.
+    release = unpack_project_archive(create_release_zip(project))
+    assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
+    assert release["compiled"]["compiledController"]["projectDigest"] == (
+        python_release_project_digest(project.manifest, project.files)
+    )
+    assert "config/curves.yaml" in release["entries"]
     assert "config/curves.yaml" in unpack_project_archive(create_project_archive(project))["entries"]
 
 
@@ -116,19 +114,19 @@ def test_missing_panel_file_fails_with_its_path(project_dir):
         load_project(project_dir)
 
 
-@pytest.mark.parametrize("command", ["run", "build", "validate"])
-def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path, monkeypatch):
-    args = [command, str(panels_project)]
-    if command == "run":
-        args.append("--no-server")
-    assert main(args) == 0
+@pytest.mark.parametrize("command", ["build", "validate"])
+def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path_factory, monkeypatch):
+    assert main([command, str(panels_project)]) == 0
     if command != "build":
         return
     # The package carries the config files the panels read; the site built next
     # to it carries the manifest — panels included — in its release.zip.
     package = unpack_project_archive((panels_project / "project.botlab.zip").read_bytes())
     assert {"config/curves.yaml", "config/readouts.yaml"} <= set(package["entries"])
-    snapshot = tmp_path / "snapshot"
+    # Outside the project folder: the second build walks it again, and a site's
+    # binaries outside assets/ are refused like any other.
+    outputs = tmp_path_factory.mktemp("site")
+    snapshot = outputs / "snapshot"
     (snapshot / "wasm" / "obj-parser").mkdir(parents=True)
     (snapshot / "embed.html").write_text("<html></html>", encoding="utf-8")
     (snapshot / "wasm" / "obj-parser" / "objParser.js").write_bytes(b"worker")
@@ -137,7 +135,7 @@ def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path, 
     from botlab import _site
 
     monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: snapshot)
-    site = tmp_path / "site"
+    site = outputs / "site"
     assert main(["build", str(panels_project), "--site", str(site)]) == 0
     assert _published_manifest((site / "release.zip").read_bytes())["panels"] == EXPECTED_PANELS
 

@@ -91,7 +91,10 @@ def build_signal_label_virtual_edges(nodes, source):
     return virtual_edges
 
 
-def select_runtime_nodes(nodes, edges):
+def select_runtime_nodes(nodes, edges, observed_node_ids=()):
+    """Sinks and their upstream, plus every observed node (controller
+    ``metrics=`` reads): an observed node stays in the plan even when no sink
+    consumes it, like the browser engine's ``observedNodeIds``."""
     node_by_id = {node["id"]: node for node in nodes}
     incoming_sources = {}
     for edge in edges:
@@ -115,6 +118,10 @@ def select_runtime_nodes(nodes, edges):
     for node in nodes:
         if node["type"] in SINK_NODE_TYPES:
             visit(node["id"])
+    for node_id in observed_node_ids:
+        if node_id not in node_by_id:
+            raise ValueError(f'[SimulationEngine] Observed node "{node_id}" does not exist')
+        visit(node_id)
 
     return [node for node in nodes if node["id"] in active_ids]
 
@@ -174,9 +181,9 @@ class PlanExecutor:
         """Mirror of the engine's observation bindings (fill each step)."""
         return self._observation_bindings
 
-    def compile(self, nodes, edges):
+    def compile(self, nodes, edges, observed_node_ids=()):
         runtime_edges = edges + build_signal_label_virtual_edges(nodes, "runtime plan")
-        active_nodes = select_runtime_nodes(nodes, runtime_edges)
+        active_nodes = select_runtime_nodes(nodes, runtime_edges, observed_node_ids)
         active_ids = {node["id"] for node in active_nodes}
         active_edges = [
             edge

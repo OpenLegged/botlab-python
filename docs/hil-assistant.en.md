@@ -48,12 +48,9 @@ Follow the user's token choice:
 
 - Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main`
   (do not install from PyPI).
-- ⚠️ **git-source builds must be prefixed with `BOTLAB_ALLOW_MISSING_UI=1`** (in PowerShell:
-  `$env:BOTLAB_ALLOW_MISSING_UI='1';`): the UI snapshot (`src/botlab/ui`) is a generated artifact
-  that never enters git; without the prefix the build hook refuses to produce a package. HIL never
-  touches the UI — this is a supported mode.
-- A local checkout that contains `src/botlab/ui` can be installed from that directory directly
-  (same commit, no toggle, keeps the UI — strictly better).
+- The wheel ships no UI (the editor is a separate browser-runtime archive; the HIL gateway,
+  agent and target never need it), so both the git source and a local checkout `pip install` /
+  `uv build` directly with no prerequisite artifacts.
 - Extras: `[gateway]` = websockets (gateway machine); `[target]` = numpy + onnxruntime +
   websockets (required for on-device inference; without it the agent registers but cannot run
   models); `[runtime]` = local MuJoCo simulation, not needed for HIL.
@@ -70,7 +67,7 @@ Follow the user's token choice:
   `from versions: none`).
 - With a restricted system pip, create a venv first; on Windows use `py -3 -m pip`; in a uv tool
   environment use
-  `BOTLAB_ALLOW_MISSING_UI=1 uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
+  `uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Scenario A commands (local trial)
 
@@ -108,8 +105,8 @@ one back per `skills/README.md`.
 ```bash
 # Assistant machine (internet, Python ≥3.11, and git): build this package's wheel from GitHub main + download dependency wheels for the board's tags
 # --python-version/--abi must equal the Python the board venv will use (example: 3.12/aarch64)
-# If this machine already has a checkout containing src/botlab/ui, `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` can replace the first command
-BOTLAB_ALLOW_MISSING_UI=1 python3 -m pip wheel --no-deps -w botlab-pkgs \
+# If this machine already has a checkout of this repository, `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` can replace the first command
+python3 -m pip wheel --no-deps -w botlab-pkgs \
   "git+https://github.com/OpenLegged/botlab-python.git@main"
 python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
@@ -181,8 +178,6 @@ and is never stored.
 Paste the full error, analyze the root cause, then act — never blindly switch ports or reinstall.
 Known-trap quick reference:
 
-- `src/botlab/ui is missing` → the git source lacks the UI snapshot; prefix the install command
-  with `BOTLAB_ALLOW_MISSING_UI=1`;
 - Port-related errors → check occupancy with `lsof -iTCP:<port>` before deciding; don't just
   switch ports;
 - The agent registers but inference errors → missing `[target]` extras (numpy/onnxruntime);

@@ -36,18 +36,14 @@ generic middleware, then drive the robot simulation in the page via `botlab cont
 
 - Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main` (do not
   install from PyPI; requires Python ≥3.11 and git).
-- ⚠️ **Building from a git source requires the `BOTLAB_ALLOW_MISSING_UI=1` prefix** (in PowerShell:
-  `$env:BOTLAB_ALLOW_MISSING_UI='1';`): the UI snapshot (`src/botlab/ui`) is a generated artifact
-  kept out of git, otherwise the build hook refuses to produce a package. CLI control never touches
-  the UI; this is an officially supported usage.
-- If a local checkout contains `src/botlab/ui`, install straight from that directory instead (same
-  commit, no flag needed, keeps the UI — strictly better).
+- The wheel ships no UI (the editor is a separate browser-runtime archive that CLI control never
+  needs), so the git source and a local checkout both `pip install` / `uv build` directly.
 - Install with the `serve` extra (the middleware needs aiohttp):
-  `BOTLAB_ALLOW_MISSING_UI=1 python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`;
+  `python3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`;
   the control client itself is stdlib-only. Without the extra, `botlab control serve` fails with
   `missing_dependency` (exit 2) — install it as the message says.
 - If the system pip is restricted, create a venv first; in Windows PowerShell use
-  `$env:BOTLAB_ALLOW_MISSING_UI='1'; py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
+  `py -3 -m pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Start the middleware and pair
 
@@ -118,7 +114,6 @@ reinstall. Quick reference of known pitfalls:
 - `capabilities` / `experience` / command sending returns `no_project_paired` → the page has not paired and reported descriptors, or the page is too old to support dispatching; confirm the user is on a current page and reconnect;
 - `serve` reports `missing_dependency` → missing serve extra; install aiohttp per step 2;
 - after a middleware restart, all old commands are rejected → the instance identity (instance_id) has changed; this is expected. Re-pair; do not replay old session / episode / request IDs;
-- CLI install reports `src/botlab/ui is missing` → the git source lacks the UI snapshot; prefix the install command with `BOTLAB_ALLOW_MISSING_UI=1`;
 - port-related errors → check occupancy with `lsof -nP -iTCP:8776` first; do not just switch ports.
 
 Protocol and hosting background: [control-protocol.md](control-protocol.md) and
