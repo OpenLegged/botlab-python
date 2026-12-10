@@ -16,7 +16,7 @@ until then, run read-only checks only. The deployment scenarios are:
 
 - **A. Local trial (no board)**: gateway + agent on the same computer; the browser connects to
   `ws://127.0.0.1:50060`.
-- **B. Real Linux board** (board HIL requires Python ≥3.11; if the system Python is older, ship a
+- **B. Real Linux board** (board HIL requires Python ≥3.10; if the system Python is older, ship a
   standalone CPython — step 4) **connected to the user's computer over Ethernet/LAN and reachable
   over SSH**: gateway + agent both run on the board's loopback; a single `ssh -L` tunnel on the
   user's computer surfaces the gateway on the local loopback, and the browser still connects to
@@ -58,10 +58,9 @@ Follow the user's token choice:
   builds this package's wheel, downloads dependency wheels tagged for the target, scps them over,
   then runs `pip install --no-index --find-links` (full commands in step 4). No installing over an
   improvised shared network or borrowed Wi-Fi.
-- **HIL hard floor: Python ≥3.11**: both `websockets>=17.1` and this package declare
-  Requires-Python ≥3.11 (building the wheel from GitHub source on the assistant machine also needs
-  Python ≥3.11 and git), and the dial code (`hil/wsstream.py`) passes the `legacy=True` flag that
-  only exists in 17.1 — dropping to 16.x fails immediately with TypeError. If the board's system
+- **HIL hard floor: Python ≥3.10**: `websockets>=16.0` in the `[gateway]` and `[target]` extras
+  requires Python ≥3.10 (17.x needs ≥3.11, so 3.10 installs 16.x; the dial code in
+  `hil/wsstream.py` passes the `legacy` flag only where websockets knows it). If the board's system
   Python is older, use a standalone CPython (step 4). Offline wheel cp/ABI tags must match the
   board venv's actual Python (pip silently ignores a cp310 wheel inside a 3.12 venv and reports
   `from versions: none`).
@@ -103,7 +102,7 @@ miss, follow this section's generic commands, and once things work you are welco
 one back per `skills/README.md`.
 
 ```bash
-# Assistant machine (internet, Python ≥3.11, and git): build this package's wheel from GitHub main + download dependency wheels for the board's tags
+# Assistant machine (internet, Python ≥3.10, and git): build this package's wheel from GitHub main + download dependency wheels for the board's tags
 # --python-version/--abi must equal the Python the board venv will use (example: 3.12/aarch64)
 # If this machine already has a checkout of this repository, `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` can replace the first command
 python3 -m pip wheel --no-deps -w botlab-pkgs \
@@ -112,12 +111,12 @@ python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
+  numpy "onnxruntime>=1.18" "websockets>=16.0" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
 scp -r botlab-pkgs <user>@<board>:~/
 
-# Board: create the venv — directly if system Python >= 3.11
+# Board: create the venv — directly if system Python >= 3.10
 python3 -m venv ~/botlab-venv
-# If system Python < 3.11 (websockets>=17.1 needs >= 3.11), or venv complains about missing ensurepip:
+# If system Python < 3.10, or venv complains about missing ensurepip:
 # the assistant machine downloads cpython-3.12.*-<board arch>-install_only.tar.gz from the
 # astral-sh/python-build-standalone releases (bundles ensurepip), scps it to the board, then:
 mkdir -p ~/botlab-python && tar xzf cpython-*.tar.gz -C ~/botlab-python --strip-components=1
@@ -184,9 +183,8 @@ Known-trap quick reference:
   install them;
 - Offline install reports `from versions: none` → the wheel's cp/ABI tags don't match the board
   venv's Python; re-run `pip download` for the venv's actual version;
-- `websockets>=17.1` won't install (17.x Requires-Python ≥3.11) → the board Python is too old;
-  build the venv on a standalone CPython; do not downgrade to 16.x (the dial passes `legacy=True`
-  and will TypeError);
+- `websockets>=16.0` won't install (16.x Requires-Python ≥3.10) → the board Python is too old;
+  build the venv on a standalone CPython;
 - The browser can't connect although the board agent is registered → the local `ssh -L` tunnel
   dropped or local port 50060 is occupied; find out with `lsof -nP -iTCP:50060`, then rerun the
   tunnel command;

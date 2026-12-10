@@ -402,7 +402,10 @@ def main(argv=None):
                 str(error) for error in cleanup_errors
             )
             if primary_error is not None:
-                primary_error.add_note(message)
+                if hasattr(primary_error, "add_note"):
+                    primary_error.add_note(message)
+                else:
+                    print(message, file=sys.stderr)
             elif len(cleanup_errors) == 1:
                 raise cleanup_errors[0]
             else:
