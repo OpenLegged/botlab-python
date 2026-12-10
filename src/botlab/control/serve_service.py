@@ -249,7 +249,7 @@ class GenericControlService:
             self.active_id = request_id
             try:
                 await self.send(wire)
-            except (TimeoutError, ControlError, ConnectionError) as error:
+            except (asyncio.TimeoutError, TimeoutError, ControlError, ConnectionError) as error:
                 await self.finish(job, "failed", str(error))
         while len(self.jobs) > self.max_results:
             oldest = next((key for key, value in self.jobs.items()
@@ -385,7 +385,7 @@ class GenericControlService:
             try:
                 await self.send({"type": "renew", "command_id": job["command_id"],
                                  **self.envelope(state), "ttl_ms": 500})
-            except (TimeoutError, ControlError, ConnectionError) as error:
+            except (asyncio.TimeoutError, TimeoutError, ControlError, ConnectionError) as error:
                 await self.finish(job, "failed", str(error))
 
     async def disconnected(self):
@@ -480,7 +480,7 @@ def create_app(service: GenericControlService) -> web.Application:
             async with service.revision:
                 try:
                     await asyncio.wait_for(service.revision.wait_for(lambda: job["status"] in TERMINAL), timeout)
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     pass
         return web.json_response({"ok": True, "pending": job["status"] not in TERMINAL,
                                   "command": service.api_job(job)})
@@ -522,7 +522,8 @@ def create_app(service: GenericControlService) -> web.Application:
                     await service.accept_message(message)
                 elif frame.type in {WSMsgType.ERROR, WSMsgType.BINARY}:
                     break
-        except (TimeoutError, ProtocolError, ControlError, ValueError, TypeError) as error:
+        except (asyncio.TimeoutError, TimeoutError, ProtocolError, ControlError, ValueError,
+                TypeError) as error:
             await ws.close(code=1008, message=str(error).encode()[:120])
         finally:
             if owns_connection:

@@ -12,7 +12,7 @@
 部署前一起确认部署场景和连接令牌的来源：由用户自定义，还是由 AI 随机生成。当前对话中已明确的信息直接采用，不重复询问；未明确的事项必须等待用户答复，期间只做只读检查。部署场景如下：
 
 - **A. 本机试跑（无板卡）**：同一台电脑起网关 + agent，浏览器连 `ws://127.0.0.1:50060`。
-- **B. 真实 Linux 板卡（板卡 HIL 需 Python ≥3.11，系统 Python 更旧时传独立 CPython，见第 4 步），网线/局域网连着用户本机且 SSH 可达**：网关 + agent 都跑在板卡回环，本机一条 `ssh -L` 隧道把网关投到本机回环，浏览器仍连 `ws://127.0.0.1:50060`。板卡装包一律**离线装**（第 4 步），不要求板卡出网。本流程要求 SSH 可达；无法连接时先恢复 SSH 链路。
+- **B. 真实 Linux 板卡（板卡 HIL 需 Python ≥3.10，系统 Python 更旧时传独立 CPython，见第 4 步），网线/局域网连着用户本机且 SSH 可达**：网关 + agent 都跑在板卡回环，本机一条 `ssh -L` 隧道把网关投到本机回环，浏览器仍连 `ws://127.0.0.1:50060`。板卡装包一律**离线装**（第 4 步），不要求板卡出网。本流程要求 SSH 可达；无法连接时先恢复 SSH 链路。
 
 令牌选择按用户答复执行：
 
@@ -32,7 +32,7 @@
 - wheel 不带 UI（编辑器是独立的浏览器 runtime 归档，HIL 网关 / agent / 设备端用不到），git 源与本地 checkout 都可直接 `pip install` / `uv build`，无需任何前置产物。
 - extras：`[gateway]` = websockets（网关机）；`[target]` = numpy + onnxruntime + websockets（设备端推理必需，缺了 agent 能注册但跑不了模型）；`[runtime]` = 本地 MuJoCo 仿真，HIL 不需要。
 - **板卡等无外网机器一律离线装**：助手机构建本包 wheel + 按目标机标签下载依赖 wheel，scp 后 `pip install --no-index --find-links`（完整命令见第 4 步）。不要靠临时共享网络或蹭 Wi-Fi 在线装。
-- **HIL 硬门槛 Python ≥3.11**：`websockets>=17.1` 与本包的 Requires-Python 均为 ≥3.11（助手机从 GitHub 源码构建 wheel 同样需要 Python ≥3.11 与 git），且拨号代码（`hil/wsstream.py`）传 17.1 才有的 `legacy=True`，降到 16.x 会直接 TypeError。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
+- **HIL 硬门槛 Python ≥3.10**：`[gateway]` / `[target]` 的 `websockets>=16.0` 要求 ≥3.10（17.x 需 ≥3.11，3.10 上装 16.x；拨号代码（`hil/wsstream.py`）只在 websockets 认识 `legacy` 标志时才传）。板卡系统 Python 更旧时用独立 CPython（第 4 步）。离线装的 wheel 的 cp/ABI 标签必须与板卡 venv 实际 Python 一致（cp310 wheel 在 3.12 venv 里 pip 视而不见，报 `from versions: none`）。
 - 系统 pip 受限先建 venv；Windows 用 `py -3 -m pip`；uv 工具化环境用 `uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`。
 
 ## 3. 场景 A 命令（本机试跑）
@@ -62,7 +62,7 @@ frontmatter 的 `metadata.hardware` / `metadata.os` 与识别结果匹配，命�
 未命中则按本节通用命令走，跑通后欢迎按 `skills/README.md` 回来贡献一个。
 
 ```bash
-# 助手机（有外网、Python ≥3.11 与 git）：从 GitHub main 构建本包 wheel + 按板卡标签下载依赖 wheel
+# 助手机（有外网、Python ≥3.10 与 git）：从 GitHub main 构建本包 wheel + 按板卡标签下载依赖 wheel
 # --python-version/--abi 必须等于板卡 venv 将使用的 Python 版本（示例 3.12/aarch64）
 # 若本机已有本仓库 checkout，也可用 `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` 替代第一条
 python3 -m pip wheel --no-deps -w botlab-pkgs \
@@ -71,12 +71,12 @@ python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
+  numpy "onnxruntime>=1.18" "websockets>=16.0" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
 scp -r botlab-pkgs <用户>@<板卡地址>:~/
 
-# 板卡建 venv：系统 Python ≥3.11 时直接
+# 板卡建 venv：系统 Python ≥3.10 时直接
 python3 -m venv ~/botlab-venv
-# 系统 Python <3.11（websockets>=17.1 要求 ≥3.11）或 venv 报缺 ensurepip 时，
+# 系统 Python <3.10 或 venv 报缺 ensurepip 时，
 # 先由助手机从 astral-sh/python-build-standalone releases 下载
 # cpython-3.12.*-<板卡架构>-install_only.tar.gz（自带 ensurepip）scp 到板卡，然后：
 mkdir -p ~/botlab-python && tar xzf cpython-*.tar.gz -C ~/botlab-python --strip-components=1
@@ -126,7 +126,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
 - 端口相关报错 → 先 `lsof -iTCP:<port>` 查占用再决定，不要直接换端口；
 - agent 能注册但推理报错 → 缺 `[target]` extras（numpy/onnxruntime），补装即可。
 - 离线装报 `from versions: none` → wheel 的 cp/ABI 标签与板卡 venv 的 Python 不一致，按 venv 实际版本重新 `pip download`。
-- 装不上 `websockets>=17.1`（17.x Requires-Python ≥3.11）→ 板卡 Python 太旧，用独立 CPython 建 venv；不要降级 16.x（拨号传 `legacy=True` 会 TypeError）。
+- 装不上 `websockets>=16.0`（16.x Requires-Python ≥3.10）→ 板卡 Python 太旧，用独立 CPython 建 venv。
 - 浏览器连不上但板卡 agent 已注册 → 本机 `ssh -L` 隧道断了或本机 50060 被占，`lsof -nP -iTCP:50060` 查明后重跑隧道命令。
 - 板卡特有报错（系统时钟漂移、远端 `pkill` 自匹配、系统 Python 缺组件等）→ 先查 `skills/<硬件>/SKILL.md` 的实测坑清单，再按通用路径排查。
 
