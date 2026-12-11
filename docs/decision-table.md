@@ -26,6 +26,14 @@
 | 观测缩放（训练时乘了系数） | `scale=` 参数原样写 |
 | 深度图入观测 | `sensor.depth_frame()` + `delay(..., age=frame.age_steps)` + `resize` |
 | 读平台没有命名的状态 | `robot.mujoco("sensor.data", size, target=, start=)` |
+| 测距（到首个命中 geom 的距离） | `robot.ray_scan(directions, body=, offset=, max_distance=, exclude_tree=, sweep_steps=)`——未命中读作量程；要不拍到机器人自己写 `exclude_tree=` |
+| 逐物理子步的传感器读数 | `robot.sensor_samples(name, size=)`——每个子步一行、从旧到新，首步与 reset 后首步取当前读数 |
+| 传感器低频更新 / 输出延迟 | `sample_hold(src, every=N)`，再接 `delay(src, steps)` |
+| 随机丢点、无回波 | `dropout(src, probability=, fill=, seed=)`；噪声与丢点用 `noise` / `dropout`（同一个种子生成器） |
+| 语义分割 / 热成像观测 | `sensor.semantic()` / `sensor.thermal()`；类别、温度在相机 preset 里静态声明（`semanticClasses` / `thermalSources`），不归一化、不加噪声 |
+| 相机不拍到机器人自己 | preset 写 `excludeBodyTrees: [根 body]`（该 body 及全部后代），对所有输出模式生效 |
+| 鱼眼 / 全景 / 带畸变的标定相机 | preset 写 `projection`（及 `fisheyeFov`、`distortion`、`fx/fy/cx/cy`）和 `projectionFaceSize`；读法与普通相机相同 |
+| 云台相机 / 读该帧的实际转角 | preset 写 `gimbal`（目标角来自项目参数）；`camera.gimbal_angles()` 读 `[pan, tilt]`（弧度，与图像同一帧） |
 | 指令向量宽度不齐 | `concat` 补 `constant(0, size=k)`（microduck：3 速度 + 10 零） |
 
 ## 策略与输出

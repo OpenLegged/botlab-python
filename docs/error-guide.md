@@ -61,6 +61,59 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `engine ABI` | 浏览器 runtime 与 plan 编译期版本差代 | `botlab ui sync` / `botlab ui fetch` 重装与 CLI 同版本的 runtime |
 | 仿真黑屏 + 控制台 WebGL 报错 | 浏览器无硬件 WebGL | 换 Chrome/Edge，查 `chrome://gpu` |
 
+## 原生运行时注册期 / 运行期（射线扫描、子步采样、保持与丢点）
+
+注册计划（`Simulation.run()`）时和跑起来之后，浏览器与原生 runner 报同一批错误。
+
+| 报错关键词 | 原因 | 修复 |
+|-----------|------|------|
+| `[rayScan] node "…" …` | `obs-ray-scan` 节点缺字段或字段不对：`dim` / `sweepSteps` 不是正整数，`directions` 长度不是 `dim × 3`，`direction N must be a unit vector`（范数偏离 1 超过 `1e-6`），`offset` 不是 3 个数，`maxDistance` 不是正数，`geomGroups must contain 6 flags of 0 or 1` | 射线图案是训练契约：显式归一化方向、写全字段；直接用 `robot.ray_scan(...)` 构造 |
+| `node "…" has N rays, fewer than its sweepSteps M` / `casts N rays, at most 4096 are supported` | `sweep_steps` 大于射线数；射线超过 4096 | `sweep_steps ≤ 射线数`；更密的图案拆成几次 `ray_scan` 再 `concat` |
+| `[botlab] MuJoCo body "…" was not found` | 射线的挂载 `body` 或 `exclude_tree` 不在组合场景里（名字先在机器人命名空间找、再按全局名找） | 写模型里的 body 名；多机器人场景里按该机器人自己的名字写 |
+| `… body "world" is the world body: a scan mounted on it excludes the whole static scene` / `excludeTree "world" is the world body …` | 挂载或排除的是 world body | 挂载到机器人上的 body，排除整台机器人写它根 body 的名字 |
+| `[sensorSamples] node "…" size must be a positive integer` / `data must be a mapping` | `obs-sensor-samples` 节点的 `size` / `data` 不对 | 直接用 `robot.sensor_samples(name, size=…)` 构造 |
+| `[sensorSamples] node "…" declares N physics substeps per control step, but this project runs M` | 计划里的 `substeps` 与本项目的 `physics_hz / control_hz` 不一致（为另一个频率编译的计划） | 用当前项目的 `project(control_hz=, physics_hz=)` 重新生成控制器 |
+| `[mujocoAccessRegistry] sensor "…" was not found` / `sensor index N is out of bounds` | 采样的传感器名不在模型里 | 核对 MJCF `<sensor>` 的 `name`；多机器人场景先在机器人命名空间里找 |
+| `[sensorSamples] node "…" declares size N, but MJCF sensor "…" has M values` | 行宽与传感器维度不符 | `size=` 写传感器自己的维度，不截断也不补零 |
+| `Python project control period …` | 项目的频率比不是一个控制步能容纳的物理子步数（> 250，或不是整数倍） | 调整 `physics_hz` / `control_hz` |
+| `[botlab] No ray scan for node "…"` / `[botlab] No sensor samples for node "…"` | 声明了扫描/采样节点，但还没 reset 或走过一个控制步就去读 | 先 `run.reset()`（`run.step()` 会自动做）再读 |
+| `Ray scan "…" returned N samples, expected M` / `Sensor samples "…" returned N samples, expected M` | 读到的向量宽度与节点的 `dim` 不符（例如一个控制步实际走的物理子步数与声明不同） | 每个控制步走 `physics_hz / control_hz` 个物理子步；用 `run.step()` 而不是手动推物理 |
+| `….ranges[i] must be finite` / `….rows[i] must be finite` | 测距或传感器读数出现 NaN / Inf（通常是物理本身发散） | 检查模型与控制量 |
+| `[mujocoWorker] ray scan needs mj_multiRay, which this MuJoCo build does not provide` | 安装的 MuJoCo 里没有 `mj_multiRay`（低于项目支持的 3.2） | 升级 `mujoco` 到 3.2 或更高；3.2 起的所有版本都能给出与浏览器相同的测距，只是投射方式由 runner 在首次投射时实测选定 |
+| `[SampleHoldProcessor] every must be a positive integer` / `[SignalDropoutProcessor] probability must be a finite number in [0, 1]` / `seed must be a uint32 integer` / `fill must …` / `input dimensions changed after init` | `sample_hold` / `dropout` 的配置或输入宽度不对；这些配置不做字符串、布尔转换 | `every` 正整数；`probability` 0–1 的数；`seed` 显式 uint32；`fill` 一个数或与信号等宽的数列 |
+| `[SampleHoldProcessor] input[i] must be finite` / `[SignalDropoutProcessor] input[i] must be finite` | 上游信号出现非有限值；保持期间同样报错，不被保持掩盖 | 检查上游观测 |
+
+## 原生运行时注册期 / 运行期（相机：语义、热成像、投影、云台）
+
+相机 preset 在读取配置时按浏览器的顺序校验，错误前缀 `[CameraObservation]`、`[CameraGimbal]`、
+`[CameraWideProjection]`（来自镜头模型本身）。
+
+| 报错关键词 | 原因 | 修复 |
+|-----------|------|------|
+| `[botlab] Camera "…" gimbal.pan reads parameter "…", which the project does not declare` | 云台的目标角参数没有在 `project(parameters=…)` 里声明；注册控制器时（`botlab build` 也会）就报 | 补上该参数的声明，或改成已声明的参数名 |
+| `gimbal needs pan or tilt` / `gimbal.stabilize must be a boolean (got …)` / `gimbal.pan.range must satisfy min < max` / `gimbal.tilt.maxRate must be a finite number` | `gimbal` 块写错：两个轴都没给、`stabilize` 不是布尔、`range` 不是 `[min, max]` 且 `min < max`、`maxRate` 不是正数、两个轴用了同一个参数 | 照[相机](component-reference.md#云台)一节的写法补全 |
+| `gimbal.pan reads parameter "…", which has no value this control step` / `[CameraGimbal] simTime must be a finite number` | 这一步拿不到目标角（参数读回不是有限数）或仿真时间非有限——通常是物理发散 | 检查模型与控制量 |
+| `[CameraGimbal] the camera's right axis must not be parallel to the up axis; check the camera roll` | 相机的静止姿态滚转了 90°（右轴指向正上方），云台没有可用的 tilt 轴 | 调整 `cameraEulerDeg` / `cameraXyaxes` 的滚转 |
+| `semanticClasses requires outputMode semantic` / `thermalSources requires outputMode thermal` | 给 `rgb` / `depth` / `rgbd` 相机写了语义或热成像字段，或两类字段写串了 | 只给对应模式的相机写这些字段 |
+| `outputMode semantic requires semanticClasses` / `outputMode thermal requires thermalBackground` | 缺该模式的必填字段 | 补齐字段（`semanticClasses`；热成像三个必填字段） |
+| `semanticClasses declares id 1 twice` / `semanticClasses declares name "…" twice` / `semanticClasses[0].id must be an integer between 1 and 255` | 类别 `id` / `name` 重复，`id` 不在 1–255 | 改成互不重复的 `id` 和 `name` |
+| `semanticClasses[0] must list geoms, bodies or bodyTrees` / `semanticClasses[0] has unknown keys […]` / `semanticClasses[0] must be a mapping` | 类别条目没有选中任何对象、带未知键、不是映射 | 每项至少给 `geoms` / `bodies` / `bodyTrees` 之一，键名照文档写 |
+| `thermalDisplay.min must be less than thermalDisplay.max` / `thermalDisplay.max must be a finite number` | 预览温度范围写反或缺字段 | `{min, max}` 且 `min < max` |
+| `semanticClasses[0] ("robot") and semanticClasses[1] ("head") both claim geom #3 "head_geom"` | 两个类别条目选中了同一个 geom（或同一个 body） | 一个 geom 只能属于一个类别；调整选择器 |
+| `geom "…" not found in the model` / `body "…" not found in the model` | 选择器或 `exclude*` 里的名字不在模型里（报错列出全部找不到的名字） | 写模型里的 geom / body 名；没有名字的 geom 用它的 body 选 |
+| `fx needs projection pinhole, not projection fisheye` / `fisheyeFov needs projection fisheye, not projection pinhole` | 投影字段与 `projection` 模型不匹配 | 每个字段只写在它所属的模型下 |
+| `fx, fy, cx and cy are given together (fx given)` | 内参只给了一部分 | 四个一起给 |
+| `projection fisheye needs fisheyeFov` / `projection fisheye needs projectionFaceSize` / `a pinhole with distortion needs projectionFaceSize` | 重采样相机缺必填字段 | 补 `fisheyeFov` 和 / 或 `projectionFaceSize` |
+| `projectionFaceSize is only for a resampled camera: …` | 给只写 `fov` 的针孔或无畸变内参针孔写了 `projectionFaceSize` | 去掉它，或换成一个重采样的投影 |
+| `… resamples the whole sensor` / `… takes its field of view from its model` / `fx, fy, cx and cy are the calibration` | 重采样相机 / 内参针孔旁边又写了裁剪字段或 `fov` / `horizontalFov` | 去掉这些字段：重采样相机取整个传感器，视场来自镜头模型 |
+| `outputMode depth with projection fisheye needs depthReadbackFormat linear-float32` | 重采样相机的 `depth` / `rgbd` 没写 `depthReadbackFormat: linear-float32` | 补上该字段 |
+| `[CameraWideProjection] fisheyeFov must be in (0, 360] degrees` / `fisheyeDistortion must be strictly increasing over the field of view` | 鱼眼视场越界，或畸变多项式在视场内不单调（会折叠） | 换合法的 `fisheyeFov` / 系数 |
+| `Brown-Conrady undistortion did not converge at pixel (x, y)` | 畸变模型在该像素反解不出来（图像角落在镜头模型的有效范围外） | 换一组覆盖整个画面的畸变系数，或减小视场 |
+| `[botlab] Camera node "…" asks for gimbal angles, but sensor "…" has no gimbal in its preset` | 对没有 `gimbal` 的相机用了 `sensor.gimbal_angles()` | 给该相机 preset 写 `gimbal`，或去掉这个信号 |
+| `has no "depth" channel; published channels are […]` | `sensor.observe(channel=…)` 要了该相机不发布的通道 | 单通道相机不传 `channel`，或写它 `outputMode` 对应的通道名 |
+| `[CameraObservation] MuJoCo GL renderer is unavailable on this machine` | 没有可用的离屏 OpenGL 上下文 | 设 `MUJOCO_GL=egl`（无显示器的机器也可试 `osmesa`） |
+| `[CameraObservation] Image width … > framebuffer width …` / `Image height … > framebuffer height …` | 相机尺寸（`fullWidth` / `fullHeight`）或 `projectionFaceSize` 超过 MuJoCo 离屏缓冲（默认 640×480） | 调小，或在模型 XML 的 `<visual><global offwidth= offheight=>` 里调大 |
+
 ## HIL 部署期（网关部署/装载/会话）
 
 | 报错关键词 | 原因 | 修复 |

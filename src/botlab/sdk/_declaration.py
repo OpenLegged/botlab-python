@@ -34,12 +34,19 @@ def _host_snapshot(value):
     (``robot.observe()`` mirrors the native ``.tolist()`` layout), so buffers are
     materialized here once in C rather than copied across the boundary.
     """
-    converted = _host_value(value)
-    if isinstance(converted, dict):
-        return {key: _host_snapshot(item) for key, item in converted.items()}
-    if isinstance(converted, memoryview):
-        return list(converted)
-    return converted
+    if hasattr(value, "to_py"):
+        value = value.to_py()
+        if isinstance(value, dict):
+            # The converted dict is a fresh host snapshot; replace its values in
+            # place instead of rebuilding a second top-level dict.
+            for key, item in value.items():
+                value[key] = _host_snapshot(item)
+            return value
+    if isinstance(value, dict):
+        return {key: _host_snapshot(item) for key, item in value.items()}
+    if isinstance(value, memoryview):
+        return list(value)
+    return value
 
 
 def _non_empty_string(value, label):

@@ -16,18 +16,39 @@ from ._runtime_types import Frame
 from ._vectors import require_vector
 
 
-def _native_modifier_proxy(modify_action):
+async def _await_value(value):
+    return await value
+
+
+def _destroy_modifier_proxy(proxy):
+    if proxy is None:
+        return
+    destroy = getattr(proxy, "destroy", None)
+    if callable(destroy):
+        destroy()
+
+
+def _native_modifier_proxy(modify_action, robot_id=None):
     """Wrap one ``Signal.action(modify=...)`` callable for the native host.
 
     Returns ``None`` when the controller declares no modify hook. Under the
     static host the Python callable itself marks the plan as needing the
-    Python runtime; under Pyodide it is wrapped with the snapshot/Frame
-    adapter and exposed through ``create_proxy``.
+    Python runtime. Under Pyodide the host first tries to compile a supported
+    subset of the hook to native JavaScript; anything outside that subset
+    falls back to the ``create_proxy`` snapshot/Frame adapter.
     """
     if modify_action is None:
         return None
     if create_proxy is None:
         return modify_action
+    compile_modifier = getattr(botlab_host, "tryCompileModifier", None)
+    if compile_modifier is not None:
+        try:
+            compiled = compile_modifier(robot_id, modify_action)
+        except Exception:
+            compiled = None
+        if compiled is not None:
+            return compiled
 
     def snapshot_action(action):
         # Engine buffers cross as typed views under Pyodide; reading the
@@ -37,13 +58,29 @@ def _native_modifier_proxy(modify_action):
         to_py = getattr(action, "to_py", None)
         return list(action if to_py is None else to_py())
 
-    async def modify_action_proxy(action, dt, time, index):
+    if inspect.iscoroutinefunction(modify_action):
+
+        async def modify_action_proxy(action, dt, time, index):
+            result = modify_action(
+                snapshot_action(action),
+                Frame(dt, time, index),
+            )
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+
+        return create_proxy(modify_action_proxy)
+
+    def modify_action_proxy(action, dt, time, index):
+        # A plain hook stays synchronous, so no coroutine is created per tick.
+        # One that still returns an awaitable gets an awaitable back, which
+        # Pyodide hands to the host as something to await.
         result = modify_action(
             snapshot_action(action),
             Frame(dt, time, index),
         )
         if inspect.isawaitable(result):
-            result = await result
+            return _await_value(result)
         return result
 
     return create_proxy(modify_action_proxy)
@@ -315,7 +352,7 @@ class Simulation:
                 # 的列表（无 modify 的项为 None）。全部为 None 时保持旧的
                 # 单参数调用形式。
                 modifier_proxies = [
-                    _native_modifier_proxy(item.modify_action)
+                    _native_modifier_proxy(item.modify_action, item.robot.id)
                     for item in controllers
                 ]
                 envelope = {
@@ -331,9 +368,9 @@ class Simulation:
                     else:
                         botlab_host.registerPolicyController(envelope)
                 except Exception:
-                    for proxy in modifier_proxies:
-                        if proxy is not None and create_proxy is not None:
-                            proxy.destroy()
+                    if create_proxy is not None:
+                        for proxy in modifier_proxies:
+                            _destroy_modifier_proxy(proxy)
                     raise
                 botlab_host.log(
                     "info",
@@ -343,9 +380,9 @@ class Simulation:
                 return
 
             controller = controllers[0]
-            modifier_proxy = _native_modifier_proxy(controller.modify_action)
-            modifier_is_proxy = (
-                modifier_proxy is not None and create_proxy is not None
+            modifier_proxy = _native_modifier_proxy(
+                controller.modify_action,
+                controller.robot.id,
             )
             try:
                 if modifier_proxy is None:
@@ -356,8 +393,8 @@ class Simulation:
                         modifier_proxy,
                     )
             except Exception:
-                if modifier_is_proxy:
-                    modifier_proxy.destroy()
+                if create_proxy is not None:
+                    _destroy_modifier_proxy(modifier_proxy)
                 raise
             botlab_host.log(
                 "info",
@@ -366,17 +403,44 @@ class Simulation:
             )
             return
 
+        if create_proxy is not None:
+            try_register_compiled = getattr(
+                botlab_host, "tryRegisterCompiledControllers", None
+            )
+            if try_register_compiled is not None:
+                try:
+                    compiled = try_register_compiled(controllers, robot_ids)
+                except Exception:
+                    compiled = False
+                if compiled:
+                    label = "controllers" if is_group else "controller"
+                    botlab_host.log("info", "Python", f"sim.run({label}) started")
+                    return
+
         async def reset_controller():
             for item in controllers:
                 result = item.reset()
                 if inspect.isawaitable(result):
                     await result
 
-        async def step_controller(dt, time, index):
+        def step_controller(dt, time, index):
+            # Stays synchronous while every step returns its action directly, so a
+            # plain controller costs no coroutine or event-loop future per tick.
             frame = Frame(dt, time, index)
-            for item in controllers:
-                observation = item.robot.observe()
-                action = item.step(observation, frame)
+            for offset, item in enumerate(controllers):
+                action = item.step(item.robot.observe(), frame)
+                if inspect.isawaitable(action):
+                    # The first awaitable hands the rest of the sequence to the
+                    # async continuation, which the host awaits.
+                    return await_step(offset, action, frame)
+                item.robot.apply_action(action)
+
+        async def await_step(start, action, frame):
+            """Continue the controller sequence at ``start``, whose step returned ``action``."""
+            for index in range(start, len(controllers)):
+                item = controllers[index]
+                if index != start:
+                    action = item.step(item.robot.observe(), frame)
                 if inspect.isawaitable(action):
                     action = await action
                 item.robot.apply_action(action)

@@ -2,6 +2,9 @@
 
 import math
 
+from ._camera_gimbal import read_camera_gimbal_config
+from ._camera_labels import parse_name_list, read_label_config
+from ._camera_projection import read_projection_config
 from ._values import _error, _is_integer, _number, parse_number_list
 
 CAMERA_OBSERVATION_NODE_TYPE = "obs-camera"
@@ -40,6 +43,7 @@ DEFAULT_CAMERA_OBSERVATION = {
     "raycastGeomGroups": [],
     "excludeGeoms": [],
     "excludeBodies": [],
+    "excludeBodyTrees": [],
     "cameraOffset": [0, 0, 0],
     "cameraRotationMode": "euler",
     "cameraEulerDeg": [0, -90, 0],
@@ -47,6 +51,21 @@ DEFAULT_CAMERA_OBSERVATION = {
 
 # cameraObservation.ts MAX_CAMERA_READBACK_PIPELINE_DEPTH.
 MAX_CAMERA_READBACK_PIPELINE_DEPTH = 4
+
+# cameraObservation.ts CAMERA_MODE_CHANNELS: channels of each output mode, in
+# camera-node output-slot order. Every mode branch reads this table.
+CAMERA_MODE_CHANNELS = {
+    "rgb": ("rgb",),
+    "depth": ("depth",),
+    "rgbd": ("rgb", "depth"),
+    "semantic": ("semantic",),
+    "thermal": ("thermal",),
+}
+CAMERA_OUTPUT_MODES = tuple(CAMERA_MODE_CHANNELS)
+
+# ObservationProcessor.ts CAMERA_GIMBAL_ANGLES_WIDTH: the obs-camera slot that
+# carries the pan and tilt of a gimbal, in radians.
+CAMERA_GIMBAL_ANGLES_WIDTH = 2
 
 
 # ---------------------------------------------------------------------------
@@ -83,10 +102,16 @@ def _camera_node_data(data):
 
 
 def camera_output_mode(data=None):
+    """``cameraOutputMode``: the declared mode, else the default (never an error here)."""
     value = _camera_node_data(data).get("outputMode")
-    if value in ("rgb", "depth", "rgbd"):
+    if isinstance(value, str) and value in CAMERA_MODE_CHANNELS:
         return value
     return DEFAULT_CAMERA_OBSERVATION["outputMode"]
+
+
+def camera_output_channels(mode):
+    """``cameraOutputChannels``: the channels of an output mode, in output-slot order."""
+    return CAMERA_MODE_CHANNELS[mode]
 
 
 def camera_frame_size(data=None):
@@ -106,6 +131,40 @@ def camera_frame_size(data=None):
         DEFAULT_CAMERA_OBSERVATION["height"],
     )
     return width, height
+
+
+def camera_channel_sizes(data=None):
+    """Widths of the output slots of one obs-camera node, in slot order.
+
+    One slot per channel of the output mode (rgb is H*W*3, the others H*W),
+    then the optional frame-age slot (``includeAgeSteps``, depth cameras
+    only) and the optional gimbal-angle slot (``includeGimbalAngles``) —
+    ``ObservationProcessor.init`` of the browser engine.
+    """
+    data = dict(data or {})
+    width, height = camera_frame_size(data)
+    mode = camera_output_mode(data)
+    include_age = data.get("includeAgeSteps") is True
+    if include_age and mode != "depth":
+        raise _error(
+            "ObservationProcessor", "includeAgeSteps requires a depth camera observation"
+        )
+    sizes = [
+        width * height * (3 if channel == "rgb" else 1)
+        for channel in CAMERA_MODE_CHANNELS[mode]
+    ]
+    if include_age:
+        sizes.append(1)
+    if data.get("includeGimbalAngles") is True:
+        if not _camera_node_data(data).get("gimbal"):
+            sensor_id = data.get("resourceId")
+            raise _error(
+                "botlab",
+                f'Camera node "{data.get("nodeId")}" asks for gimbal angles, but sensor '
+                f'"{sensor_id}" has no gimbal in its preset',
+            )
+        sizes.append(CAMERA_GIMBAL_ANGLES_WIDTH)
+    return sizes
 
 
 def _field_value(source, field):
@@ -151,11 +210,11 @@ def _probability_field(source, field):
 
 def _enum_field(source, field, allowed):
     value = _field_value(source, field)
-    if value in allowed:
+    if isinstance(value, str) and value in allowed:
         return value
-    raise _error(
-        "CameraObservation", f"{field} must be {', '.join(str(item) for item in allowed)}"
-    )
+    # 'a, b or c': the browser lists the alternatives of its message.
+    listed = ", ".join(str(item) for item in allowed[:-1]) + " or " + str(allowed[-1])
+    raise _error("CameraObservation", f"{field} must be {listed}")
 
 
 def _depth_backend_field(source):
@@ -217,15 +276,7 @@ def _optional_integer_list_field(source, field):
 
 
 def _optional_name_list_field(source, field):
-    raw = source.get(field)
-    if raw is None or raw == "":
-        return []
-    if not isinstance(raw, (list, tuple)) or any(not isinstance(item, str) for item in raw):
-        raise _error("CameraObservation", f"{field} must be a list of names")
-    names = [item.strip() for item in raw]
-    if any(not name for name in names):
-        raise _error("CameraObservation", f"{field} must not contain empty names")
-    return names
+    return parse_name_list(source.get(field), field)
 
 
 def assert_crop_window(config):
@@ -244,84 +295,143 @@ def assert_crop_window(config):
         )
 
 
-def read_camera_config(node_data):
-    """``readCameraConfig``: parse + validate one obs-camera node's config.
+def _read_mode_config(source):
+    return {
+        "outputMode": _enum_field(source, "outputMode", CAMERA_OUTPUT_MODES),
+        "targetKind": _enum_field(source, "targetKind", ("body", "site")),
+        "rayAlignment": _enum_field(source, "rayAlignment", ("body", "yaw")),
+        "cameraOffsetFrame": _enum_field(source, "cameraOffsetFrame", ("ray", "body")),
+        "depthBackend": _depth_backend_field(source),
+        "readbackMode": _enum_field(source, "readbackMode", ("async", "sync")),
+        "depthReadbackFormat": _enum_field(
+            source, "depthReadbackFormat", ("packed-rgba8", "linear-float32")
+        ),
+    }
 
-    ``fullWidth``/``fullHeight`` are the pinhole sensor resolution the
-    renderer produces (``fov`` is its vertical FoV); ``width``/``height`` are
-    the cropped observation output. Returns a plain dict with the
-    ``cameraObservationConfig.ts`` ``CameraConfig`` field names.
-    """
-    source = _camera_node_data(node_data)
 
+def _read_target_config(source):
     raw_target = source.get("target")
     target = str(
         DEFAULT_CAMERA_OBSERVATION["target"] if raw_target is None else raw_target
     ).strip()
     if not target:
         raise _error("CameraObservation", "target is required")
+    return {"target": target}
 
+
+def _read_dimension_config(source):
     width = _positive_integer_field(source, "width")
     height = _positive_integer_field(source, "height")
-    raw_full_width = source.get("fullWidth")
-    full_width = width if raw_full_width is None else _positive_integer_field(
-        {"fullWidth": raw_full_width}, "fullWidth"
+    full_width = (
+        width if source.get("fullWidth") is None else _positive_integer_field(source, "fullWidth")
     )
-    raw_full_height = source.get("fullHeight")
-    full_height = height if raw_full_height is None else _positive_integer_field(
-        {"fullHeight": raw_full_height}, "fullHeight"
+    full_height = (
+        height
+        if source.get("fullHeight") is None
+        else _positive_integer_field(source, "fullHeight")
     )
-    raw_crop_x = source.get("cropX")
-    crop_x = 0 if raw_crop_x is None else _non_negative_integer_field(
-        {"cropX": raw_crop_x}, "cropX"
-    )
-    raw_crop_y = source.get("cropY")
-    crop_y = 0 if raw_crop_y is None else _non_negative_integer_field(
-        {"cropY": raw_crop_y}, "cropY"
-    )
-
-    near = _positive_number_field(source, "near")
-    far = _positive_number_field(source, "far")
-    if far <= near:
-        raise _error("CameraObservation", "far must be greater than near")
-
-    raw_xyaxes = source.get("cameraXyaxes")
-    rotation_mode = "xyaxes" if not (raw_xyaxes is None or raw_xyaxes == "") else "euler"
-
-    horizontal_fov = None
-    if source.get("horizontalFov") is not None:
-        horizontal_fov = _positive_number_field(source, "horizontalFov")
-        if horizontal_fov >= 180:
-            raise _error("CameraObservation", "horizontalFov must be less than 180 degrees")
-
-    config = {
-        "outputMode": _enum_field(source, "outputMode", ("rgb", "depth", "rgbd")),
-        "targetKind": _enum_field(source, "targetKind", ("body", "site")),
-        "rayAlignment": _enum_field(source, "rayAlignment", ("body", "yaw")),
-        "cameraOffsetFrame": _enum_field(source, "cameraOffsetFrame", ("ray", "body")),
-        "depthBackend": _depth_backend_field(source),
-        "target": target,
+    crop_x = 0 if source.get("cropX") is None else _non_negative_integer_field(source, "cropX")
+    crop_y = 0 if source.get("cropY") is None else _non_negative_integer_field(source, "cropY")
+    dimensions = {
         "width": width,
         "height": height,
         "fullWidth": full_width,
         "fullHeight": full_height,
         "cropX": crop_x,
         "cropY": crop_y,
-        "fov": _positive_number_field(source, "fov"),
-        "horizontalFov": horizontal_fov,
-        "near": near,
-        "far": far,
+    }
+    assert_crop_window(dimensions)
+    return dimensions
+
+
+def _read_clipping_config(source):
+    fov = _positive_number_field(source, "fov")
+    near = _positive_number_field(source, "near")
+    far = _positive_number_field(source, "far")
+    if far <= near:
+        raise _error("CameraObservation", "far must be greater than near")
+
+    horizontal_fov = None
+    if source.get("horizontalFov") is not None:
+        horizontal_fov = _positive_number_field(source, "horizontalFov")
+        if horizontal_fov >= 180:
+            raise _error("CameraObservation", "horizontalFov must be less than 180 degrees")
+    return {"fov": fov, "horizontalFov": horizontal_fov, "near": near, "far": far}
+
+
+def _read_rotation_config(source):
+    raw_xyaxes = source.get("cameraXyaxes")
+    # cameraXyaxes presence infers the xyaxes rotation mode (TS rule).
+    inferred = "xyaxes" if not (raw_xyaxes is None or raw_xyaxes == "") else "euler"
+    rotation_mode = (
+        inferred
+        if source.get("cameraRotationMode") is None
+        else _enum_field(source, "cameraRotationMode", ("euler", "xyaxes"))
+    )
+    return {
+        "cameraRotationMode": rotation_mode,
+        "cameraEulerDeg": _vector_field(source, "cameraEulerDeg", 3),
+        "cameraXyaxes": _optional_vector6_field(source, "cameraXyaxes"),
+    }
+
+
+def _read_exclusion_config(source):
+    return {
+        "raycastGeomGroups": _optional_integer_list_field(source, "raycastGeomGroups"),
+        "excludeGeoms": _optional_name_list_field(source, "excludeGeoms"),
+        "excludeBodies": _optional_name_list_field(source, "excludeBodies"),
+        "excludeBodyTrees": _optional_name_list_field(source, "excludeBodyTrees"),
+    }
+
+
+def read_camera_config(node_data):
+    """``readCameraConfig``: parse + validate one obs-camera node's config.
+
+    ``fullWidth``/``fullHeight`` are the pinhole sensor resolution the
+    renderer produces (``fov`` is its vertical FoV); ``width``/``height`` are
+    the cropped observation output. Returns a plain dict with the
+    ``cameraObservationConfig.ts`` ``CameraConfig`` field names, read and
+    rejected in the browser's order: mode, target, dimensions and crop
+    window, clipping, rotation, the label fields, the projection, the gimbal,
+    then the depth, readback and exclusion fields.
+
+    ``projection`` is None for the historical pinhole calibrated by ``fov``
+    alone; ``semanticClasses``, ``thermal``, ``thermalDisplay`` and ``gimbal``
+    are empty unless the preset declares them (``thermalDisplay`` is only
+    validated: native runs draw no preview).
+    """
+    source = _camera_node_data(node_data)
+
+    modes = _read_mode_config(source)
+    target = _read_target_config(source)
+    dimensions = _read_dimension_config(source)
+    clipping = _read_clipping_config(source)
+    rotation = _read_rotation_config(source)
+
+    config = {
+        **modes,
+        **target,
+        **dimensions,
+        **clipping,
+        **read_label_config(source, modes["outputMode"]),
+        "projection": read_projection_config({
+            "source": source,
+            "outputMode": modes["outputMode"],
+            "depthReadbackFormat": modes["depthReadbackFormat"],
+            "width": dimensions["width"],
+            "height": dimensions["height"],
+            "fov": clipping["fov"],
+        }),
+        "gimbal": (
+            None if source.get("gimbal") is None else read_camera_gimbal_config(source["gimbal"])
+        ),
         "depthScale": _positive_number_field(source, "depthScale"),
         "depthGaussianKernelSize": _gaussian_kernel_size_field(source),
         "depthGaussianSigma": _positive_number_field(source, "depthGaussianSigma"),
         "depthNoiseStd": _non_negative_number_field(source, "depthNoiseStd"),
-        "depthNoiseDistanceStd": _non_negative_number_field(
-            source, "depthNoiseDistanceStd"
-        ),
+        "depthNoiseDistanceStd": _non_negative_number_field(source, "depthNoiseDistanceStd"),
         "depthDropoutProbability": _probability_field(source, "depthDropoutProbability"),
-        "depthDropoutPatchCount": _non_negative_integer_field(
-            source, "depthDropoutPatchCount"
-        ),
+        "depthDropoutPatchCount": _non_negative_integer_field(source, "depthDropoutPatchCount"),
         "depthDropoutPatchRadius": _non_negative_integer_field(
             source, "depthDropoutPatchRadius"
         ),
@@ -338,22 +448,9 @@ def read_camera_config(node_data):
         "strictReadbackIntervalMs": _non_negative_number_field(
             source, "strictReadbackIntervalMs"
         ),
-        "readbackMode": _enum_field(source, "readbackMode", ("async", "sync")),
-        "depthReadbackFormat": _enum_field(
-            source, "depthReadbackFormat", ("packed-rgba8", "linear-float32")
-        ),
         "readbackPipelineDepth": _readback_pipeline_depth_field(source),
-        "raycastGeomGroups": _optional_integer_list_field(source, "raycastGeomGroups"),
-        "excludeGeoms": _optional_name_list_field(source, "excludeGeoms"),
-        "excludeBodies": _optional_name_list_field(source, "excludeBodies"),
+        **_read_exclusion_config(source),
         "cameraOffset": _vector_field(source, "cameraOffset", 3),
-        "cameraRotationMode": (
-            rotation_mode
-            if source.get("cameraRotationMode") is None
-            else _enum_field(source, "cameraRotationMode", ("euler", "xyaxes"))
-        ),
-        "cameraEulerDeg": _vector_field(source, "cameraEulerDeg", 3),
-        "cameraXyaxes": _optional_vector6_field(source, "cameraXyaxes"),
+        **rotation,
     }
-    assert_crop_window(config)
     return config
