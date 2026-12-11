@@ -1,4 +1,7 @@
 """The Robot resource: observations, calibration, commands and output stages."""
+import array
+import math
+
 import botlab_host
 
 from ._declaration import (
@@ -69,6 +72,15 @@ def waypoint_tracking(
     return data
 
 
+def _reusable_pd_vector(values, size):
+    """True when values is already the validated plain float list to return."""
+    return (
+        type(values) is list
+        and len(values) == size
+        and all(type(item) is float and math.isfinite(item) for item in values)
+    )
+
+
 class Robot:
     def __init__(self, source, *, preset=None, config=None, name=None):
         self.id = _declare_resource(
@@ -101,14 +113,26 @@ class Robot:
 
     def position_pd(self, target, kp, kd, effort_limit):
         dimension = self.action_dimension()
-        target_values = require_vector(target, dimension, "position_pd target")
-        kp_values = _expand_vector(kp, dimension, "position_pd kp")
-        kd_values = _expand_vector(kd, dimension, "position_pd kd")
-        effort_values = _expand_vector(
-            effort_limit,
-            dimension,
-            "position_pd effort_limit",
-        )
+        if _reusable_pd_vector(target, dimension):
+            target_values = target
+        else:
+            target_values = require_vector(target, dimension, "position_pd target")
+        if _reusable_pd_vector(kp, dimension):
+            kp_values = kp
+        else:
+            kp_values = _expand_vector(kp, dimension, "position_pd kp")
+        if _reusable_pd_vector(kd, dimension):
+            kd_values = kd
+        else:
+            kd_values = _expand_vector(kd, dimension, "position_pd kd")
+        if _reusable_pd_vector(effort_limit, dimension):
+            effort_values = effort_limit
+        else:
+            effort_values = _expand_vector(
+                effort_limit,
+                dimension,
+                "position_pd effort_limit",
+            )
         if any(value <= 0 for value in effort_values):
             raise ValueError("position_pd effort_limit values must be positive")
         return {
@@ -120,6 +144,34 @@ class Robot:
         }
 
     def apply_action(self, action):
+        # Hosts that take a packed buffer read the action in one copy instead of
+        # converting every element through Pyodide. Only a shape the buffer carries
+        # exactly takes that path; anything else falls through to applyAction, so
+        # the host's own validation and error messages stay unchanged.
+        if (
+            isinstance(action, dict)
+            and action.get("kind") == "position-pd"
+            and hasattr(botlab_host, "applyPositionPdBuffer")
+        ):
+            target = action.get("target")
+            kp = action.get("kp")
+            kd = action.get("kd")
+            effort_limit = action.get("effort_limit")
+            vectors = (target, kp, kd, effort_limit)
+            # All four list/tuple, one width. The isinstance pass runs first so a
+            # scalar gain falls through instead of hitting len().
+            same_width = (
+                all(isinstance(values, (list, tuple)) for values in vectors)
+                and len({len(values) for values in vectors}) == 1
+            )
+            if same_width:
+                try:
+                    buf = array.array("f", (*target, *kp, *kd, *effort_limit))
+                except (TypeError, ValueError, OverflowError):
+                    buf = None
+                if buf is not None:
+                    botlab_host.applyPositionPdBuffer(self.id, buf)
+                    return
         botlab_host.applyAction(self.id, action)
 
     # -- preset-backed calibration -----------------------------------------
@@ -239,6 +291,30 @@ class Robot:
         """Read a named MJCF sensor (gyro, accelerometer, force, torque, etc.)."""
         return self.mujoco("sensor.data", _positive_integer(size, "sensor_data size"),
                            target=_non_empty_string(name, "sensor_data name"))
+
+    def sensor_samples(self, name, *, size):
+        """One row of a named MJCF sensor per physics substep, oldest first.
+
+        The signal is ``substeps * size`` wide, laid out row by row, where ``substeps`` is
+        the project's ``physics_hz / control_hz``: the runtime reads it off ``project()``
+        and writes it into the plan. It is the sensor reading between control steps, at the
+        physics rate and never interpolated or padded. ``size`` is the sensor's own width and
+        has to match it.
+
+        MuJoCo computes sensor data before it integrates, so the last row is what
+        ``sensor_data(name, size=size)`` reads on this control step and the rows before it
+        are the physics steps that led up to it. The first control step of a run, and the
+        first one after a reset, has no physics step behind it yet: every row then holds the
+        reading of the current state.
+        """
+        return Signal(
+            "obs-sensor-samples",
+            "sensor-samples",
+            {
+                "target": _non_empty_string(name, "sensor_samples name"),
+                "size": _positive_integer(size, "sensor_samples size"),
+            },
+        )
 
     def contact(self, targets, *, kind="body"):
         """World net forces, touching flags and physics-step contact timing signals."""
@@ -381,6 +457,91 @@ class Robot:
         return Signal(
             "obs-height-scan",
             "height-scan",
+            _observation_data(data, scale=scale),
+        )
+
+    def ray_scan(
+        self,
+        directions,
+        *,
+        body,
+        offset=(0.0, 0.0, 0.0),
+        max_distance,
+        geom_groups=None,
+        exclude_tree=None,
+        sweep_steps=1,
+        scale=None,
+    ):
+        """Distance to the first geom along each ray, in metres.
+
+        Each direction is cast from `offset` out of `body` -- the sensor mount -- and
+        reports how far the ray travels before it hits a geom. `directions` are unit
+        vectors in the body frame and are used as given: one whose norm is not 1 is an
+        error, never quietly normalised. Nothing within `max_distance` reads as
+        `max_distance`, which keeps the signal a fixed-width vector.
+
+        Ranges are raw distances: turn them into what the policy was trained against in
+        project code, for example points `offset + direction * range`.
+
+        Geoms of `body` itself are skipped. `exclude_tree` names a body whose whole tree is
+        skipped as well -- its own geoms and those of every body below it -- which is how a
+        scan on a robot avoids its own links. `geom_groups` is the 6-flag MuJoCo group
+        filter that keeps a scan on the geoms it should see.
+
+        `sweep_steps` spreads one sweep of the rays over that many control steps, in the
+        order of `directions`: the first step casts every ray, each later step casts one
+        segment and the other rays keep their last reading. The signal is always the full
+        width. That gives a scan rate of control frequency / `sweep_steps` and the motion
+        distortion of a real sweep, and divides the casting work by `sweep_steps`. The
+        default 1 casts every ray on every step.
+        """
+        flat = []
+        for index, direction in enumerate(directions):
+            vector = list(direction)
+            if len(vector) != 3:
+                raise ValueError(f"ray_scan direction {index} must be an (x, y, z) unit vector")
+            values = _finite_values(vector, f"ray_scan direction {index}")
+            norm = math.sqrt(sum(value * value for value in values))
+            if abs(norm - 1.0) > 1e-6:
+                raise ValueError(
+                    f"ray_scan direction {index} must be a unit vector (norm {norm:.6g}); "
+                    "normalise the pattern explicitly"
+                )
+            flat.extend(values)
+        if not flat:
+            raise ValueError("ray_scan directions must not be empty")
+        dim = len(flat) // 3
+        if dim > 4096:
+            raise ValueError(f"ray_scan supports at most 4096 directions, got {dim}")
+        offset_values = _finite_values(list(offset), "ray_scan offset")
+        if len(offset_values) != 3:
+            raise ValueError("ray_scan offset must contain exactly 3 numbers")
+        data = {
+            "dim": dim,
+            "directions": flat,
+            "body": _non_empty_string(str(body), "ray_scan body"),
+            "offset": offset_values,
+            "maxDistance": _finite_number(max_distance, "ray_scan max_distance"),
+        }
+        if data["maxDistance"] <= 0:
+            raise ValueError("ray_scan max_distance must be positive")
+        if geom_groups is not None:
+            groups = [int(value) for value in geom_groups]
+            if len(groups) != 6 or any(value not in (0, 1) for value in groups):
+                raise ValueError("ray_scan geom_groups must be six 0/1 flags")
+            data["geomGroups"] = groups
+        if exclude_tree is not None:
+            data["excludeTree"] = _non_empty_string(str(exclude_tree), "ray_scan exclude_tree")
+        # Always written: the plan carries the sweep layout, a plan parser does not guess it.
+        steps = _positive_integer(sweep_steps, "ray_scan sweep_steps")
+        if dim < steps:
+            raise ValueError(
+                f"ray_scan sweep_steps {steps} needs at least {steps} directions, got {dim}"
+            )
+        data["sweepSteps"] = steps
+        return Signal(
+            "obs-ray-scan",
+            "ray-scan",
             _observation_data(data, scale=scale),
         )
 

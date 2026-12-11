@@ -85,7 +85,10 @@ def test_native_rendered_depth(fixture):
 def render_depth_case(fixture):
     model, data, config = camera_scene(fixture)
     try:
-        renderer = mujoco.Renderer(model, width=config["fullWidth"], height=config["fullHeight"])
+        # The runtime's factory (not ``mujoco.Renderer`` directly): it creates
+        # the offscreen buffer without multisampling, so each pixel reads its
+        # own centre instead of one offset sub-sample of a 4x MSAA buffer.
+        renderer = obs._create_renderer(model, config["fullWidth"], config["fullHeight"])
     except Exception as error:
         print(f"MuJoCo GL renderer unavailable: {error}", flush=True)
         raise SystemExit(77) from error

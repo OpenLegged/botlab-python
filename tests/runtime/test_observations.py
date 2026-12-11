@@ -28,6 +28,7 @@ import numpy as np  # noqa: E402
 
 from botlab._runtime import _command_input as command_input  # noqa: E402
 from botlab._runtime import _observations as obs  # noqa: E402
+from tests.runtime.camera_reference import gl_available  # noqa: E402
 
 try:
     import mujoco  # noqa: E402
@@ -91,6 +92,8 @@ EXPECTED_OBS_NODE_TYPES = [
     "obs-camera",
     "obs-mujoco-query",
     "obs-height-scan",
+    "obs-ray-scan",
+    "obs-sensor-samples",
 ]
 
 HALF_SQRT2 = math.sqrt(2) / 2
@@ -1026,15 +1029,11 @@ class CameraRenderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.model, cls.data = make_forward_model()
-        try:
-            probe = obs._create_renderer(cls.model, 4, 4)
-        except Exception as error:
+        if not gl_available():
             raise unittest.SkipTest(
-                "MuJoCo GL renderer unavailable on this machine "
-                f"({error}); set MUJOCO_GL=egl to enable the real-render "
-                "camera test"
-            ) from error
-        probe.close()
+                "MuJoCo GL renderer unavailable on this machine; set "
+                "MUJOCO_GL=egl to enable the real-render camera test"
+            )
 
     def tearDown(self):
         obs.dispose_camera_renderers()

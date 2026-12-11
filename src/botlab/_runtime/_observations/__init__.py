@@ -21,6 +21,15 @@ pipeline to native ``mujoco`` + ``numpy``, one source file per counterpart:
   velocities are derived exactly like ``mujocoWorkerSnapshots.ts``.
 - ``height_scan`` mirrors ``heightScanObservation.ts`` +
   ``mujocoWorkerHeightScan.ts``.
+- ``_ray_scan`` mirrors ``rayScanObservation.ts`` +
+  ``mujocoWorkerRayScan.ts`` (``obs-ray-scan``) and ``_sensor_samples`` the
+  model half of ``sensorSamplesObservation.ts`` +
+  ``mujocoWorkerSensorSamples.ts`` (``obs-sensor-samples``); both nodes go
+  through the same passive holder and are fed by ``fill_observation`` from
+  the readings the physics adapter keeps (``_physics_scans.ScanRuntime``).
+  Which cast ``_ray_scan`` uses — the worker's one ``mj_multiRay``, the same
+  without its cutoff prune, or a ray at a time — is measured on the installed
+  MuJoCo at the first cast and reported by ``ray_scan_cast_strategy()``.
 - ``camera_frames`` mirrors the frame contract of ``cameraObservation.ts``
   and the pose algebra of ``cameraObservationPose.ts`` (Three.js camera
   conventions mapped back into MuJoCo world coordinates), rendering through
@@ -31,7 +40,14 @@ pipeline to native ``mujoco`` + ``numpy``, one source file per counterpart:
   ``cameraObservationRuntime.ts`` + ``cameraDepthCorruption.ts``: render the
   full pinhole sensor, crop the observation window, scale by ``depthScale``
   with a [0, 1] clamp, blur with the separable gaussian, then apply the
-  seeded depth corruption. Deliberate differences are documented on
+  seeded depth corruption. The label modes (``semantic`` / ``thermal``:
+  ``cameraObservationLabel*.ts`` + ``cameraObservationLabels.ts`` +
+  ``cameraObservationObjects.ts``) live in ``_camera_labels``, the lens
+  geometry and ``projection`` preset (``cameraObservationProjection.ts`` +
+  ``cameraWideGeometry.ts``) in ``_camera_projection``, the resampling of a
+  fisheye / equirectangular / distorted pinhole (``cameraWideProjection.ts``)
+  in ``_camera_wide`` and the rate-limited gimbal (``cameraGimbal.ts``) in
+  ``_camera_gimbal``. Deliberate differences are documented on
   ``camera_frames``.
 
 Deliberate differences, all documented in place:
@@ -88,7 +104,14 @@ from ._camera import _render_depth_meters as _render_depth_meters
 from ._camera import camera_frames as camera_frames
 from ._camera import dispose_camera_renderers as dispose_camera_renderers
 from ._camera import reset_camera_observation_state
-from ._camera_config import CAMERA_OBSERVATION_NODE_TYPE, camera_frame_size, camera_output_mode
+from ._camera_config import CAMERA_GIMBAL_ANGLES_WIDTH as CAMERA_GIMBAL_ANGLES_WIDTH
+from ._camera_config import (
+    CAMERA_OBSERVATION_NODE_TYPE,
+    camera_channel_sizes,
+)
+from ._camera_config import camera_frame_size as camera_frame_size
+from ._camera_config import camera_output_channels as camera_output_channels
+from ._camera_config import camera_output_mode as camera_output_mode
 from ._camera_config import read_camera_config as read_camera_config
 from ._commands import DEFAULT_COMMAND_DIM as DEFAULT_COMMAND_DIM
 from ._commands import _clamp as _clamp
@@ -114,6 +137,17 @@ from ._kinematics import (
     projected_gravity_from_quaternion,
 )
 from ._queries import read_mujoco_access_query
+from ._ray_scan import RAY_SCAN_NODE_TYPE as RAY_SCAN_NODE_TYPE
+
+# Reported under a name of its own: the package also deals with height scans and cameras.
+from ._ray_scan import cast_strategy as ray_scan_cast_strategy  # noqa: F401
+from ._ray_scan import compute_ray_scan as compute_ray_scan
+from ._ray_scan import compute_ray_scans as compute_ray_scans
+from ._ray_scan import ray_scan_request as ray_scan_request
+from ._ray_scan import scoped_body_index as scoped_body_index
+from ._sensor_samples import SENSOR_SAMPLES_NODE_TYPE as SENSOR_SAMPLES_NODE_TYPE
+from ._sensor_samples import prepare_sensor_sampler as prepare_sensor_sampler
+from ._sensor_samples import sensor_sample_request as sensor_sample_request
 from ._values import (
     _error,
     _finite_copy,
@@ -131,6 +165,16 @@ from ._values import (
 )
 
 HEIGHT_SCAN_NODE_TYPE = "obs-height-scan"
+
+# The vectors the physics layer samples outside the engine (mujocoPolicyController.ts
+# SCAN_STEPS, the ray scan and sensor sample rows): where a step reads each and how
+# its samples are named in errors.
+_WORKER_SCANS = {
+    RAY_SCAN_NODE_TYPE: {"read": "ray_scan", "samples": "ranges", "label": "Ray scan"},
+    SENSOR_SAMPLES_NODE_TYPE: {
+        "read": "sensor_samples", "samples": "rows", "label": "Sensor samples",
+    },
+}
 
 
 # heightScanObservation.ts DEFAULT_HEIGHT_SCAN (config keys keep camelCase).
@@ -174,28 +218,15 @@ class ObservationProcessor:
             return
 
         if config.get("nodeType") == CAMERA_OBSERVATION_NODE_TYPE:
-            width, height = camera_frame_size(config)
-            mode = camera_output_mode(config)
             # The executor's reset() re-anchors the camera noise stream per
             # run (TS resetOutput clears the depth frame indexes).
             self._camera_node_id = config.get("nodeId")
-            include_age_steps = config.get("includeAgeSteps") is True
-            if include_age_steps and mode != "depth":
-                raise _error(
-                    "ObservationProcessor",
-                    "includeAgeSteps requires a depth camera observation",
-                )
-            if mode == "rgb":
-                self.output_buffers = [np.zeros(width * height * 3, dtype=np.float32)]
-            elif mode == "depth":
-                self.output_buffers = [np.zeros(width * height, dtype=np.float32)]
-                if include_age_steps:
-                    self.output_buffers.append(np.zeros(1, dtype=np.float32))
-            else:
-                self.output_buffers = [
-                    np.zeros(width * height * 3, dtype=np.float32),
-                    np.zeros(width * height, dtype=np.float32),
-                ]
+            # One buffer per channel of the output mode (rgb, depth, rgbd,
+            # semantic, thermal), then the optional frame-age and gimbal-angle
+            # slots: the slot order of ObservationProcessor.init in the browser.
+            self.output_buffers = [
+                np.zeros(size, dtype=np.float32) for size in camera_channel_sizes(config)
+            ]
             return
 
         dim = config.get("dim")
@@ -244,8 +275,9 @@ class ObservationProcessor:
 
 
 # Every obs-* node type of SimulationEngine.ts's ProcessorRegistry (the
-# registry text is the source of truth; obs-camera and obs-height-scan go
-# through the same passive holder and are fed by fill_observation).
+# registry text is the source of truth; obs-camera, obs-height-scan,
+# obs-ray-scan and obs-sensor-samples go through the same passive holder and
+# are fed by fill_observation).
 REGISTRY = {
     node_type: ObservationProcessor
     for node_type in (
@@ -264,6 +296,8 @@ REGISTRY = {
         CAMERA_OBSERVATION_NODE_TYPE,
         "obs-mujoco-query",
         HEIGHT_SCAN_NODE_TYPE,
+        RAY_SCAN_NODE_TYPE,
+        SENSOR_SAMPLES_NODE_TYPE,
     )
 }
 
@@ -589,11 +623,14 @@ def fill_observation(binding, context):
     ``binding``: ``{"nodeId", "type", "data", "processor", "qposOffset",
     "qvelOffset", "namePrefix"}`` (same shape as the engine's observation
     bindings). ``context``: ``{"model", "data", "last_action", "parameters",
-    "height_scan", "camera_frames"}`` — ``height_scan``/``camera_frames`` are
-    callables taking the node data spec (bind ``model``/``data`` with
-    ``functools.partial``), invoked only for the matching node types. The
-    last-action roll (controller writes its policy action back after the
-    engine step) stays with the runtime loop; this layer only reads it.
+    "height_scan", "camera_frames", "ray_scan", "sensor_samples"}`` —
+    ``height_scan``/``camera_frames`` are callables taking the node data spec
+    (bind ``model``/``data`` with ``functools.partial``), invoked only for the
+    matching node types; ``ray_scan``/``sensor_samples`` take the binding and
+    return the vector the physics layer sampled for it, or None when this
+    tick produced none. The last-action roll (controller writes its policy
+    action back after the engine step) stays with the runtime loop; this
+    layer only reads it.
     """
     node_id = binding["nodeId"]
     node_type = binding["type"]
@@ -635,6 +672,36 @@ def fill_observation(binding, context):
                 f"expected {expected}",
             )
         processor.set_data(_finite_copy(heights, f"{node_id}.heights"))
+        return
+
+    if node_type in _WORKER_SCANS:
+        # Ray scan ranges and physics-step sensor rows arrive the way terrain
+        # heights do (mujocoPolicyController.ts SCAN_STEPS): the physics layer
+        # sampled them with the previous tick's state and this reads one
+        # vector per node. No index map, no scale: the vector is the observation.
+        scan = _WORKER_SCANS[node_type]
+        read = context.get(scan["read"])
+        if not callable(read):
+            raise _error(
+                "botlab",
+                f'{scan["label"]} node "{node_id}" requires a {scan["read"]} callable in '
+                "the observation context",
+            )
+        values = read(binding)
+        if values is None:
+            # A tick that produced none hands over nothing; a declared node
+            # that finds no reading fails when it is read, never reading zeros.
+            raise _error("botlab", f'No {scan["label"].lower()} for node "{node_id}"')
+        expected = _positive_integer(
+            (binding.get("data") or {}).get("dim"), f"{node_id}.dim"
+        )
+        if len(values) != expected:
+            raise _error(
+                "botlab",
+                f'{scan["label"]} "{node_id}" returned {len(values)} samples, '
+                f"expected {expected}",
+            )
+        processor.set_data(_finite_copy(values, f"{node_id}.{scan['samples']}"))
         return
 
     if node_type == "obs-commands":

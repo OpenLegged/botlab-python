@@ -307,6 +307,20 @@ BOTLAB_STEPS=500 botlab run my-robot-project --headless
   so it runs the same projects as `botlab build` (compiled `PolicyController`
   plans and `Signal.action(modify=...)` hooks) and custom `Controller.step()`
   classes alike.
+- Ray scans (`robot.ray_scan`), physics-step sensor rows (`robot.sensor_samples`)
+  and the signal processors `sample_hold` / `dropout` run natively with the
+  browser's semantics: the sampling width is written into the plan when the
+  controller is registered, a sweep restarts on reset and on resume, and the
+  first control step of a run reads the reset state. Details and the native
+  limits: [docs/component-reference.md](docs/component-reference.md).
+- Cameras render natively with the browser's camera semantics: the
+  `semantic` and `thermal` output modes (class ids / degrees Celsius per
+  pixel), `excludeGeoms` / `excludeBodies` / `excludeBodyTrees` for every
+  mode, the `fisheye` / `equirectangular` / distorted-pinhole projections and
+  a rate-limited `gimbal` read through `sensor.gimbal_angles()`. Label frames
+  match an analytic ray cast exactly away from object edges; depth carries the
+  same sampling error as the browser. Details and the native limits:
+  [docs/component-reference.md](docs/component-reference.md).
 
 `botlab run --native` opens a loopback-only WebSocket and prints a token URL
 like `ws://127.0.0.1:<port>/display/<token>`; the editor receives it through

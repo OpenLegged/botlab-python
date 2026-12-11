@@ -553,6 +553,113 @@ def _respawn_binding_conflicts(node_lists: list[list[Any]], respawn: dict) -> li
     return conflicts
 
 
+# -- plan registration (botlabBridge.ts registerPolicyController) ---------------
+#
+# How many physics steps a control step holds is the project's to say, and only
+# the host knows it. ``obs-sensor-samples`` nodes are the one plan node whose
+# width depends on it (``sensorSamplesObservation.ts`` declareSensorSamplesWidth),
+# so the count is written into the node at registration — here in the offline
+# host (whose stored plan is what ``botlab build`` packages) and in the local
+# runtime session — exactly where the browser bridge writes it.
+
+SENSOR_SAMPLES_NODE_TYPE = "obs-sensor-samples"
+
+_MIN_CONTROL_STEP_DT = 0.000001
+_MAX_CONTROL_STEP_DT = 1
+_MAX_PHYSICS_STEPS_PER_TICK = 250
+
+
+def plan_entries(plan: Any) -> list[Any]:
+    """The controller plans of a single or group envelope (policyControllerPlanEntries)."""
+    controllers = plan.get("controllers") if isinstance(plan, dict) else None
+    return controllers if isinstance(controllers, list) else [plan]
+
+
+def physics_steps_per_control_tick(control_hz: int, physics_hz: int) -> int:
+    """``controlStepPhysicsSteps`` as ``pythonProjectMujocoSchedule`` calls it:
+    the physics steps of one control step of a project."""
+    source = "Python project control period"
+    control_dt = 1.0 / control_hz
+    if not _MIN_CONTROL_STEP_DT <= control_dt <= _MAX_CONTROL_STEP_DT:
+        # The bounds the way the TS template literal prints them (0.000001, not 1e-06).
+        raise BotLabError(f"{source} must be between 0.000001 and {_MAX_CONTROL_STEP_DT}")
+    timestep = 1.0 / physics_hz
+    if not timestep > 0:
+        raise BotLabError("physics timestep must be a finite number > 0")
+    exact_steps = control_dt / timestep
+    rounded_steps = math.floor(exact_steps + 0.5)
+    if rounded_steps < 1 or abs(exact_steps - rounded_steps) > 1e-9:
+        raise BotLabError(f"{source} must be an integer multiple of physics timestep")
+    if rounded_steps > _MAX_PHYSICS_STEPS_PER_TICK:
+        raise BotLabError(
+            f"{source} physics steps must be between 1 and {_MAX_PHYSICS_STEPS_PER_TICK}"
+        )
+    return rounded_steps
+
+
+def _sensor_samples_size(size: Any, node_id: Any) -> int:
+    if (
+        isinstance(size, bool)
+        or not isinstance(size, (int, float))
+        or not math.isfinite(size)
+        or not float(size).is_integer()
+        or size < 1
+        or size > 2**53 - 1
+    ):
+        raise BotLabError(
+            f'[sensorSamples] node "{_js_string(node_id)}" size must be a positive integer'
+        )
+    return int(size)
+
+
+def _js_string(value: Any) -> str:
+    """A value the way a JS template literal prints it (``undefined``, ``3``)."""
+    if value is None:
+        return "undefined"
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def declare_sensor_samples_width(plans: list[Any], substeps) -> None:
+    """``declareSensorSamplesWidth``: give every ``obs-sensor-samples`` node of
+    ``plans`` its width, in place.
+
+    The SDK writes which sensor to sample and how many values one row holds;
+    how many rows a control step has is ``physics_hz / control_hz``, which
+    only the host knows. The count is written into the node — ``substeps``,
+    and ``dim = substeps * size`` for the engine — so the plan that gets
+    compiled, and the one a release package stores, both say it outright. A
+    node that already carries a count has to agree with this project: a plan
+    compiled for another control or physics rate would be sized for the wrong
+    number of rows. ``substeps`` is only asked for when a plan actually holds
+    such a node.
+    """
+    count = None
+    for plan in plans:
+        nodes = plan.get("nodes") if isinstance(plan, dict) else None
+        for node in nodes if isinstance(nodes, list) else []:
+            if not isinstance(node, dict) or node.get("type") != SENSOR_SAMPLES_NODE_TYPE:
+                continue
+            data = node.get("data")
+            if not isinstance(data, dict):
+                raise BotLabError(
+                    f'[sensorSamples] node "{_js_string(node.get("id"))}" data must be a mapping'
+                )
+            size = _sensor_samples_size(data.get("size"), node.get("id"))
+            if count is None:
+                count = substeps()
+            declared = data.get("substeps")
+            if declared is not None and declared != count:
+                raise BotLabError(
+                    f'[sensorSamples] node "{_js_string(node.get("id"))}" declares '
+                    f"{_js_string(declared)} physics substeps per control step, but this "
+                    f"project runs {count}"
+                )
+            data["substeps"] = count
+            data["dim"] = count * size
+
+
 class HostSession:
     """One Apply: import controller.py, collect declarations, capture the plan."""
 
@@ -686,7 +793,18 @@ class HostSession:
         self._control = parsed
 
     def register_policy_controller(self, plan, modifier=None):
-        self._policy_controller_plan = json_value(plan, "policy controller plan")
+        stored = json_value(plan, "policy controller plan")
+        # The bridge writes the physics steps per control step into every
+        # obs-sensor-samples node before anything reads the node's width; the
+        # plan stored here is the one a release package carries.
+        declare_sensor_samples_width(
+            plan_entries(stored),
+            lambda: physics_steps_per_control_tick(
+                self._control_hz if self._control_hz is not None else DEFAULT_CONTROL_HZ,
+                self._physics_hz if self._physics_hz is not None else DEFAULT_PHYSICS_HZ,
+            ),
+        )
+        self._policy_controller_plan = stored
         self._plan_has_modifier = modifier is not None
         self._assert_no_respawn_conflicts(self._policy_controller_plan)
 
@@ -1118,7 +1236,42 @@ def parameter(name):  # noqa: N802
     return _active().parameter(name)
 
 
+def assert_camera_gimbal_parameters(resources, parameters) -> None:
+    """``assertCameraGimbalParameters``: every camera gimbal stage names a declared parameter.
+
+    Controllers call this when they register, so a name the project does not
+    declare fails there and not at the first frame. A malformed ``gimbal``
+    block is left for the camera config to report. Stdlib only: the offline
+    host must import without the runtime extras.
+    """
+    for resource in resources:
+        if resource.get("kind") != "sensor":
+            continue
+        gimbal = (resource.get("config") or {}).get("gimbal")
+        if not isinstance(gimbal, dict):
+            continue
+        for axis in ("pan", "tilt"):
+            stage = gimbal.get(axis)
+            if not isinstance(stage, dict):
+                continue
+            name = stage.get("parameter")
+            if isinstance(name, str) and name not in parameters:
+                raise BotLabError(
+                    f'[botlab] Camera "{resource["id"]}" gimbal.{axis} reads parameter '
+                    f'"{name}", which the project does not declare'
+                )
+
+
+def _assert_project_camera_gimbals() -> None:
+    if ACTIVE is None and RUN_SESSION is None:
+        return  # nothing was declared, so there is no preset to check
+    manifest = project_state().manifest()
+    assert_camera_gimbal_parameters(manifest["resources"], manifest["parameters"])
+
+
 def registerPolicyController(plan, modifier=None):  # noqa: N802
+    # Validated first: a rejected registration leaves the previous one untouched.
+    _assert_project_camera_gimbals()
     if _runtime_session is not None:
         return _runtime_session.registerPolicyController(plan, modifier)
     _active().register_policy_controller(plan, modifier)
@@ -1129,12 +1282,14 @@ def log(level, source, message):  # noqa: N802
 
 
 def registerReset(proxy):  # noqa: N802
+    _assert_project_camera_gimbals()
     if _runtime_session is not None:
         return _runtime_session.registerReset(proxy)
     _active().register_custom_controller()
 
 
 def registerStep(proxy, robot_ids=None):  # noqa: N802
+    _assert_project_camera_gimbals()
     if _runtime_session is not None:
         return _runtime_session.registerStep(proxy, robot_ids)
     _active().register_custom_controller()

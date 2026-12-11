@@ -16,6 +16,11 @@ import select
 import time
 from collections.abc import Mapping
 
+from .._host import (
+    SENSOR_SAMPLES_NODE_TYPE,
+    declare_sensor_samples_width,
+    physics_steps_per_control_tick,
+)
 from ..sdk._runtime_types import Frame
 
 _DISPLAY_POLL_SECONDS = 0.005
@@ -74,6 +79,18 @@ def _observation_robot_reference(data):
     if not isinstance(robot, str) or robot in ("", "auto"):
         return None
     return robot
+
+
+def _sampling_node_copy(node):
+    """A raw plan node as is, except that a sampling node's data is copied: for a
+    width check that must never write the caller's plan."""
+    if (
+        isinstance(node, dict)
+        and node.get("type") == SENSOR_SAMPLES_NODE_TYPE
+        and isinstance(node.get("data"), dict)
+    ):
+        return {**node, "data": dict(node["data"])}
+    return node
 
 
 def _with_imu_sensors(nodes, robot_id):
@@ -201,6 +218,12 @@ class LocalRuntimeSession:
         self._published_readback = None
         self._queried_keys = set()
         self._published_claimed = None
+        # Ray scans and physics-step sensor samples (``obs-ray-scan`` /
+        # ``obs-sensor-samples``): the physics steps of a control step the
+        # sampling nodes were sized for, and whether the registered plans made
+        # the physics sample anything between its steps at all.
+        self._sample_substeps = None
+        self._has_scans = False
 
     def _call_maybe_async(self, result):
         if inspect.isawaitable(result):
@@ -254,7 +277,14 @@ class LocalRuntimeSession:
 
         controllers = plan.get("controllers") if isinstance(plan, dict) else None
         self._metric_bindings = []
+        self._sample_substeps = None
         if controllers is not None:
+            # The bridge declares the sampling width before it looks at anything else
+            # in the controllers; a dry run on copies keeps that order for a group whose
+            # sampling nodes are wrong. The compile of each sub-plan writes the width.
+            self._declare_sensor_samples_width(
+                [(None, entry.get("nodes")) for entry in controllers], check_only=True
+            )
             if any(node.get("data", {}).get("resetOnChange") is not None
                    for entry in controllers for node in entry.get("nodes", [])):
                 raise ValueError("reset_on_change requires a single controller")
@@ -268,6 +298,7 @@ class LocalRuntimeSession:
         nodes = self._resolve_plan_references(plan["nodes"])
         edges = self._resolve_plan_references(plan["edges"])
         nodes = _with_imu_sensors(nodes, plan.get("robot"))
+        self._declare_sensor_samples_width([(plan.get("robot"), nodes)])
         nodes = self._inject_motion_data(nodes)
         self._resolve_model_paths(nodes)
         metrics = plan.get("metrics")
@@ -299,7 +330,68 @@ class LocalRuntimeSession:
             )
         if modifier is not None:
             self._attach_action_hook(modifier)
+        self._declare_scans([("", plan.get("robot"), nodes)])
         self._publish_command_nodes()
+
+    def _declare_sensor_samples_width(self, plans, check_only=False):
+        """``declareSensorSamplesWidth`` where the bridge runs it: before anything
+        reads an ``obs-sensor-samples`` node's width, the project's physics
+        steps per control step are written into the node — here into the
+        resolved copy the executor compiles, so the caller's plan stays
+        untouched like every other injection. A node that declares another
+        count than this project runs is refused. The count is asked for only
+        when a plan holds such a node.
+
+        ``plans``: ``(robot_id, nodes)`` per controller plan. ``check_only``
+        validates the sampling nodes (on copies, so raw plan nodes are never
+        written) without changing the nodes it is given.
+
+        From ``botlab._host`` (the plan-only half, shared with the offline host
+        that packages projects): ``declare_sensor_samples_width`` and
+        ``physics_steps_per_control_tick``.
+        """
+        count = self._sample_substeps
+
+        def substeps():
+            nonlocal count
+            if count is None:
+                count = physics_steps_per_control_tick(self._control_hz, self._physics_hz)
+            return count
+
+        entries = []
+        for _robot_id, nodes in plans:
+            if check_only and isinstance(nodes, list):
+                nodes = [_sampling_node_copy(node) for node in nodes]
+            entries.append({"nodes": nodes})
+        declare_sensor_samples_width(entries, substeps)
+        self._sample_substeps = count
+
+    def _declare_scans(self, plans):
+        """The registration half of the ray scans and sensor samples
+        (botlabBridge.ts): every ``obs-ray-scan`` / ``obs-sensor-samples`` node
+        of the registered plans — compiled into the engine or not — becomes a
+        request the physics casts rays for or records rows of on every control
+        tick, so a plan that names a body or a sensor the model does not have
+        fails here, at registration.
+
+        A registration that holds no such node still clears what the one
+        before declared. Only a plan with scan nodes touches the physics scan
+        surface at all.
+
+        ``plans``: ``(namespace, robot_id, nodes)`` per controller plan.
+        """
+        from ._observations import RAY_SCAN_NODE_TYPE, SENSOR_SAMPLES_NODE_TYPE
+
+        scan_types = (RAY_SCAN_NODE_TYPE, SENSOR_SAMPLES_NODE_TYPE)
+        holds = any(
+            isinstance(node, dict) and node.get("type") in scan_types
+            for _namespace, _robot_id, nodes in plans
+            for node in (nodes if isinstance(nodes, list) else [])
+        )
+        if not holds and not self._has_scans:
+            return
+        self._physics.declare_scans(plans, self._sample_substeps)
+        self._has_scans = holds
 
     @staticmethod
     def _metric_node_ids(metrics):
@@ -397,6 +489,7 @@ class LocalRuntimeSession:
         nodes = self._resolve_plan_references(sub_plan["nodes"])
         edges = self._resolve_plan_references(sub_plan["edges"])
         nodes = _with_imu_sensors(nodes, sub_plan.get("robot"))
+        self._declare_sensor_samples_width([(sub_plan.get("robot"), nodes)])
         nodes = self._inject_motion_data(nodes)
         self._resolve_model_paths(nodes)
         metrics = sub_plan.get("metrics")
@@ -452,9 +545,15 @@ class LocalRuntimeSession:
             )
 
         groups = []
+        scan_plans = []
         try:
-            for sub_plan, robot_id in zip(controllers, plan_robot_ids, strict=True):
+            for index, (sub_plan, robot_id) in enumerate(
+                zip(controllers, plan_robot_ids, strict=True), start=1
+            ):
                 executor, nodes = self._compile_sub_plan(registry, sub_plan)
+                # The bridge namespaces a group's node ids (``controller-N:``);
+                # the scans filed for this plan use the same key.
+                namespace = f"controller-{index}:"
                 for binding in executor.observation_bindings:
                     # An explicit robot reference must name a declared robot
                     # (SimulationEngine.compile); no reference reads this
@@ -471,17 +570,20 @@ class LocalRuntimeSession:
                     binding["qposOffset"] = scope["qpos_start"]
                     binding["qvelOffset"] = scope["qvel_start"]
                     binding["namePrefix"] = scope["name_prefix"]
+                    binding["scanKey"] = namespace + binding["nodeId"]
                 groups.append({
                     "robot_id": robot_id,
                     "executor": executor,
                     "nodes": nodes,
                     "output": sub_plan.get("output") or {},
                 })
+                scan_plans.append((namespace, robot_id, nodes))
         except Exception:
             for entry in groups:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._declare_scans(scan_plans)
         self._publish_command_nodes()
 
     def _inject_motion_data(self, nodes):
@@ -759,6 +861,13 @@ class LocalRuntimeSession:
             self._pending_plan_reset = (reason, spec)
             return None
         result = self._physics.request_reset(reason, spec)
+        # Every simulation reset puts the cameras back where they started, the
+        # way the browser's reset does for all of its camera renderers: the
+        # depth noise stream re-anchors and a gimbal returns to its zero
+        # position, whatever the clock does next.
+        from ._observations import reset_camera_observation_state
+
+        reset_camera_observation_state()
         if self._recorder is not None:
             frame = self._current_frame
             self._recorder.record_reset(frame.time if frame else 0.0, reason)
@@ -887,6 +996,10 @@ class LocalRuntimeSession:
                 self._display_running = running
                 self._publish_state()
             if running:
+                if held and self._has_scans:
+                    # The browser's pump restarts on play, so the first sample
+                    # of a sweeping ray scan after a pause is a complete cast.
+                    self._physics.resume_scans()
                 return None
             if not held:
                 held = True
@@ -925,13 +1038,14 @@ class LocalRuntimeSession:
 
     def _reset_group_rollout(self, placement="initial"):
         from ._command_input import reset_input_state
-        from ._observations import clear_pose_velocity_states
+        from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
         self._run_revision += 1
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
         reset_input_state()
+        reset_camera_observation_state()
         for entry in self._groups:
             entry["executor"].reset()
         self._physics.reset(placement)
@@ -1194,7 +1308,7 @@ class LocalRuntimeSession:
     def reset_for_run(self, placement="initial"):
         """The reset preamble every rollout performs before its first step."""
         from ._command_input import reset_input_state
-        from ._observations import clear_pose_velocity_states
+        from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
         self._pending_plan_reset = None
         self._plan_step_offset = 0
@@ -1206,6 +1320,7 @@ class LocalRuntimeSession:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
         reset_input_state()
+        reset_camera_observation_state()
         if self._executor is not None:
             self._executor.reset()
         self._physics.reset(placement)

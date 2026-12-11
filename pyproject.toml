@@ -51,7 +51,7 @@ serve = ["aiohttp>=3.9"]
 # matching CUDA). Without these the CLI still compiles and packages projects.
 runtime = [
   "numpy>=1.24",
-  "mujoco>=3.2",
+  "mujoco",
   "onnxruntime>=1.18",
   "websockets>=17.1",
 ]
