@@ -20,6 +20,8 @@ Camera axes are three.js's: x right, y up, z back, so a camera ray is
 import functools
 import math
 import os
+import subprocess
+import sys
 
 import numpy as np
 
@@ -285,15 +287,13 @@ def gl_available():
     """
     if os.environ.get("BOTLAB_CAMERA_GL") == "0":
         return False
-    import mujoco
-
-    from botlab._runtime._observations import _camera
-
-    model = mujoco.MjModel.from_xml_string(
-        '<mujoco><worldbody><geom type="plane" size="1 1 .1"/></worldbody></mujoco>'
+    # Without a GL context the first failed renderer raises but the next one in
+    # the same process aborts it, so the probe must not run inside pytest.
+    probe = (
+        "import mujoco\n"
+        "from botlab._runtime._observations import _camera\n"
+        "model = mujoco.MjModel.from_xml_string('<mujoco><worldbody>"
+        "<geom type=\"plane\" size=\"1 1 .1\"/></worldbody></mujoco>')\n"
+        "_camera._create_renderer(model, 4, 4).close()\n"
     )
-    try:
-        _camera._create_renderer(model, 4, 4).close()
-    except Exception:
-        return False
-    return True
+    return subprocess.run([sys.executable, "-c", probe], capture_output=True).returncode == 0
