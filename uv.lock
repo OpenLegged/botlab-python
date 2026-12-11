@@ -254,7 +254,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'serve'", specifier = ">=3.9" },
     { name = "botlab-python", extras = ["runtime"], marker = "extra == 'dev'" },
     { name = "botlab-python", extras = ["serve"], marker = "extra == 'dev'" },
-    { name = "mujoco", marker = "extra == 'runtime'", specifier = ">=3.2" },
+    { name = "mujoco", marker = "extra == 'runtime'" },
     { name = "numpy", marker = "extra == 'runtime'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'target'", specifier = ">=1.24" },
     { name = "onnx", marker = "extra == 'dev'", specifier = ">=1.16" },
