@@ -1,4 +1,6 @@
 """Model, Motion, Sensor and Scene resources plus their shared node builders."""
+import array
+
 import botlab_host
 
 from ._declaration import (
@@ -258,14 +260,45 @@ class Sensor:
         return snapshot[channel]
 
     def preview_rgb(self, data):
-        """Display processed HWC RGB values in this camera's browser preview.
+        """Display processed RGB values in this camera's browser preview.
 
-        Pass normalized channels for the full observed frame from Controller.step.
-        A headless host has no display to update.
+        Call from Controller.step with float pixels in [0, 1] for the full observed
+        frame: a flat HWC sequence, or an array shaped (height, width, 3). None
+        clears the override and shows the camera's own frame again. The host
+        validates length and range; a rejected call leaves the previous preview.
         """
-        publish = getattr(botlab_host, "publishRgbPreview", None)
-        if publish is not None:
-            publish(self.id, data)
+        if data is None:
+            botlab_host.publishRgbPreview(self.id, None)
+            return
+        if isinstance(data, Signal):
+            raise TypeError(
+                "preview_rgb takes concrete pixel values, not a Signal; "
+                "the preview is imperative output from Controller.step"
+            )
+        shape = getattr(data, "shape", None)
+        if shape is not None:
+            shape = tuple(shape)
+            if len(shape) != 3 or shape[2] != 3:
+                raise ValueError(f"preview_rgb array shape must be (H, W, 3), got {shape}")
+            if not hasattr(data, "astype"):
+                raise TypeError("preview_rgb array input must be a numpy-style array")
+            pixels = array.array(
+                "f", data.astype("float32", copy=False).ravel().tobytes()
+            )
+        else:
+            try:
+                pixels = array.array("f", data)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise TypeError(
+                    "preview_rgb data must be a flat sequence of floats, "
+                    "an (H, W, 3) array, or None"
+                ) from error
+        if shape is None:
+            botlab_host.publishRgbPreview(self.id, pixels)
+        else:
+            # The host compares the declared height and width with the camera's own,
+            # so (W, H, 3) cannot pass as (H, W, 3) just by having the same length.
+            botlab_host.publishRgbPreview(self.id, pixels, int(shape[0]), int(shape[1]))
 
     def _output_mode(self):
         """The camera's channel layout, as its preset calibrated it."""

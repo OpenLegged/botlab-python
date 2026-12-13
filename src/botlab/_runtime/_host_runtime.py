@@ -201,6 +201,8 @@ class LocalRuntimeSession:
         self._substep_observer = None
         self._custom_step_active = False
         self._custom_step_actions = set()
+        # Latest processed RGB preview per sensor (float32 HWC); nothing renders it.
+        self._rgb_previews = {}
         self._control_hz = control_hz
         self._physics_hz = physics_hz
         self._loop = asyncio.new_event_loop()
@@ -778,6 +780,46 @@ class LocalRuntimeSession:
     def observeSensor(self, sensor_id, channel=None):
         return self._physics.sensor_observation(sensor_id, channel)
 
+    def publishRgbPreview(self, sensor_id, data, height=None, width=None):
+        """Validate like the browser host, keep the latest frame in memory.
+
+        Same rules as the browser: inside Controller.step, camera has RGB, the
+        pixel count (and a declared height/width) matches the camera, every value
+        is finite and in [0, 1]. A rejected call leaves the previous frame.
+        """
+        import numpy as np
+
+        if not self._custom_step_active:
+            raise RuntimeError("[botlab] preview_rgb() is only valid inside Controller.step")
+        shape = self._physics.sensor_rgb_shape(sensor_id)
+        if shape is None:
+            raise ValueError(f'[botlab] Sensor "{sensor_id}" has no RGB channel to preview')
+        if data is None:
+            self._rgb_previews.pop(str(sensor_id), None)
+            return
+        if (height is not None or width is not None) and (height, width) != shape[:2]:
+            raise ValueError(
+                f"[botlab] RGB preview array shape ({height}, {width}, 3) must equal the "
+                f'camera RGB shape {shape} for "{sensor_id}"'
+            )
+        pixels = np.asarray(data, dtype=np.float32).ravel()
+        expected = shape[0] * shape[1] * 3
+        if pixels.size != expected:
+            raise ValueError(
+                f'[botlab] RGB preview for "{sensor_id}" must contain {expected} '
+                f"finite numbers (height * width * 3), got {pixels.size}"
+            )
+        if not np.isfinite(pixels).all():
+            raise ValueError(f'[botlab] RGB preview for "{sensor_id}" must contain finite numbers')
+        if pixels.min() < 0.0 or pixels.max() > 1.0:
+            raise ValueError("[botlab] RGB preview values must be in [0, 1]")
+        self._rgb_previews[str(sensor_id)] = pixels.reshape(shape).copy()
+
+    def latest_rgb_preview(self, sensor_id):
+        """The last accepted preview as a float32 (H, W, 3) array, or None."""
+        frame = self._rgb_previews.get(str(sensor_id))
+        return None if frame is None else frame.copy()
+
     def applyAction(self, robot_id, action):
         if self._custom_step_active:
             if robot_id not in self._step_robot_ids:
@@ -1041,6 +1083,7 @@ class LocalRuntimeSession:
         from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
         self._run_revision += 1
+        self._rgb_previews.clear()
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
@@ -1316,6 +1359,7 @@ class LocalRuntimeSession:
         self.completed = False
         self._active_step_limit = None
         self._run_revision += 1
+        self._rgb_previews.clear()
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()

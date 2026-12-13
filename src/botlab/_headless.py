@@ -89,6 +89,15 @@ class HeadlessRun:
         """Whether the declared end condition was reached (cleared by reset)."""
         return self.session.completed
 
+    def latest_rgb_preview(self, sensor_id):
+        """Last frame a controller passed to ``Sensor.preview_rgb`` as float32 (H, W, 3).
+
+        None when nothing is overriding the camera's own frame (never submitted,
+        cleared with ``None``, or reset). Kept in memory only; nothing is rendered
+        or written to disk.
+        """
+        return self.session.latest_rgb_preview(sensor_id)
+
     def set_parameter(self, name, value) -> None:
         """Override a declared parameter from the next control step on."""
         import botlab_host

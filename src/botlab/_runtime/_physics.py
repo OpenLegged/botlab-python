@@ -579,6 +579,18 @@ class MujocoPhysics:
             "ctrl_order": config.get("actuatorJointOrder"),
         }
 
+    def sensor_rgb_shape(self, sensor_id):
+        """(height, width, 3) of the camera's RGB frame, or None without an RGB channel."""
+        from ._observations import camera_output_channels, read_camera_config
+
+        resource = self._resource(sensor_id, "sensor")
+        spec = dict(resource.get("config") or {})
+        spec["nodeId"] = f"sensor:{sensor_id}"
+        config = read_camera_config(spec)
+        if "rgb" not in camera_output_channels(config["outputMode"]):
+            return None
+        return (config["height"], config["width"], 3)
+
     def sensor_observation(self, sensor_id, channel=None):
         del channel  # Sensor.observe selects a channel from the returned snapshot.
         import botlab_host
