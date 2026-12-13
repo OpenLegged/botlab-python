@@ -1341,6 +1341,10 @@ observeSensor = _runtime_only(
     "observeSensor",
     "Sensor.observe() requires the live simulation runtime; the offline packager never steps.",
 )
+publishRgbPreview = _runtime_only(
+    "publishRgbPreview",
+    "Sensor.preview_rgb() requires the live simulation runtime; the offline packager never steps.",
+)
 applyAction = _runtime_only(
     "applyAction",
     "Robot.apply_action() requires the live simulation runtime; the offline packager never steps.",
