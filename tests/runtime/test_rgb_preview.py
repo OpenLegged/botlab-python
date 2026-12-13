@@ -137,7 +137,8 @@ def test_preview_outside_a_step_is_refused_and_nothing_is_written(tmp_path):
     assert [p for p in after if p not in before and "__pycache__" not in p.parts] == []
 
 
-def test_contrast_zero_flattens_rgb_to_half_while_depth_keeps_its_structure(tmp_path, require_gl):
+@pytest.mark.usefixtures("require_gl")
+def test_contrast_zero_flattens_rgb_to_half_while_depth_keeps_its_structure(tmp_path):
     with open_headless(project_dir(tmp_path, CONTRAST_CONTROLLER)) as run:
         run.steps(3)
         assert np.var(run.latest_rgb_preview("rgbd")) > 0
