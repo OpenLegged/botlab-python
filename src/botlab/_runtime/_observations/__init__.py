@@ -719,6 +719,11 @@ def fill_observation(binding, context):
             "qvelOffset": binding.get("qvelOffset", 0),
             "snapshot": context.get("snapshot"),
             **(
+                {"nowSeconds": context["now_seconds"]}
+                if "now_seconds" in context
+                else {}
+            ),
+            **(
                 {"namePrefix": binding["namePrefix"]}
                 if binding.get("namePrefix")
                 else {}

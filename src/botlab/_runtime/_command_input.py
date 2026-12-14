@@ -33,7 +33,6 @@ ported; touch buttons are.
 import json
 import math
 import re
-import time
 
 import numpy as np
 
@@ -345,9 +344,6 @@ _INPUT = {
     "touch_buttons": frozenset(),
 }
 
-# 斜坡时钟；测试钉住用，生产取单调钟（与浏览器 performance.now() 同义）。
-_now_seconds = time.monotonic
-
 # 各命令节点的键盘 / 摇杆斜坡状态（插入序：摇杆自动连接按模块序挑第一个未用手柄）。
 _keyboard_states = {}
 _gamepad_runtimes = {}
@@ -356,6 +352,17 @@ _last_gamepads = ()
 # 各命令节点最近一次实体输入活跃状态（键盘按键/手柄轴偏置）：command_vector 每步
 # 计算时刷新，供 CLI/AI 占有期间的参数回读查询——实体输入激活的节点外部命令值让位。
 _manual_active_by_node = {}
+
+
+def _require_now_seconds(now_seconds, scope):
+    if (
+        isinstance(now_seconds, bool)
+        or not isinstance(now_seconds, (int, float))
+        or not math.isfinite(now_seconds)
+        or now_seconds < 0
+    ):
+        raise ValueError(f"[{scope}] nowSeconds must be a finite non-negative number")
+    return float(now_seconds)
 
 
 def set_pressed_keys(codes):
@@ -372,12 +379,6 @@ def set_touch(enabled, button_ids):
     _INPUT["touch_buttons"] = frozenset(button_ids)
 
 
-def set_clock(clock):
-    """Pin the ramp clock (tests replay the shared golden with fixed timestamps)."""
-    global _now_seconds
-    _now_seconds = clock
-
-
 def gamepads():
     """Every pad the page reported, connected or not (``navigator.getGamepads()``)."""
     return _INPUT["gamepads"]
@@ -388,13 +389,17 @@ def pressed_keys():
 
 
 def reset_input_state():
-    """What the browser drops on a reset: the per-node keyboard ramp states
-    (``resetKeyboardCommandState``) and the touch buttons (the script store's
-    ``reset``). The pressed-key snapshot is the page's to report (it clears its
-    own set on reset and forwards that). The stick ramps live in the page's
-    worker and are not touched by a reset: a stick held through a respawn keeps
-    its value there, so it does here (``command-input.json`` pins it)."""
+    """Drop per-episode interactive ramp states on reset (aligned with BotLab's
+    ``ControlCommandInputState.reset()``): keyboard ramps, gamepad stick ramps,
+    and touch buttons. The pressed-key / gamepad snapshots are the page's to
+    report."""
     _keyboard_states.clear()
+    for runtime in _gamepad_runtimes.values():
+        runtime.module.destroy()
+    _gamepad_runtimes.clear()
+    _gamepad_runtime_keys.clear()
+    global _last_gamepads
+    _last_gamepads = ()
     _INPUT["touch_enabled"] = False
     _INPUT["touch_buttons"] = frozenset()
 
@@ -498,7 +503,7 @@ def _move_linearly(current, target, max_step):
     return current + math.copysign(max_step, delta)
 
 
-def keyboard_command_vector(node_id, config, output):
+def keyboard_command_vector(node_id, config, output, now_seconds):
     dim = len(output)
     bindings = command_key_axis_bindings(config, dim)
 
@@ -507,7 +512,7 @@ def keyboard_command_vector(node_id, config, output):
     if not math.isfinite(ramp_rate) or ramp_rate < 0:
         raise ValueError("[keyboardCommands] rampRate must be a non-negative number")
 
-    now = _now_seconds()
+    now = _require_now_seconds(now_seconds, "keyboardCommands")
     binding_key = json.dumps(bindings, sort_keys=True)
     state = _keyboard_states.get(node_id)
     if state is None or len(state.values) != dim or state.binding_key != binding_key:
@@ -518,7 +523,12 @@ def keyboard_command_vector(node_id, config, output):
                 state.values[binding["index"]] = 0.0
         _keyboard_states[node_id] = state
 
-    dt = 0.0 if state.last_seconds is None else min(max(now - state.last_seconds, 0.0), 0.25)
+    if state.last_seconds is not None and now < state.last_seconds:
+        raise ValueError(
+            f"[keyboardCommands] nowSeconds moved backwards from "
+            f"{state.last_seconds} to {now} without resetting ramp state"
+        )
+    dt = 0.0 if state.last_seconds is None else min(now - state.last_seconds, 0.25)
     state.last_seconds = now
     max_step = math.inf if ramp_rate == 0 else ramp_rate * dt
 
@@ -954,6 +964,7 @@ def _slot_value(runtime, slot):
 def _sample_runtime(runtime, now_seconds):
     """``computeRuntime``: the node's vector from the latest snapshot; neutral
     unless a pad is connected."""
+    now = _require_now_seconds(now_seconds, "gamepadCommands")
     config = runtime.config
     pad = _connected_pad(runtime.module, _last_gamepads)
     if not runtime.module.is_connected() or pad is None:
@@ -961,12 +972,13 @@ def _sample_runtime(runtime, now_seconds):
         runtime.last_seconds = None
         return runtime.values
 
-    dt = (
-        0.0
-        if runtime.last_seconds is None
-        else min(max(now_seconds - runtime.last_seconds, 0.0), 0.25)
-    )
-    runtime.last_seconds = now_seconds
+    if runtime.last_seconds is not None and now < runtime.last_seconds:
+        raise ValueError(
+            f"[gamepadCommands] nowSeconds moved backwards from "
+            f"{runtime.last_seconds} to {now} without resetting ramp state"
+        )
+    dt = 0.0 if runtime.last_seconds is None else min(now - runtime.last_seconds, 0.25)
+    runtime.last_seconds = now
     max_step = math.inf if config["rampRate"] == 0 else config["rampRate"] * dt
     output = np.array(config["neutral"], dtype=np.float32)
 
@@ -982,16 +994,17 @@ def _sample_runtime(runtime, now_seconds):
     return output
 
 
-def gamepad_command_vector(node_id, config, output):
+def gamepad_command_vector(node_id, config, output, now_seconds):
     """``gamepadCommandVector``: upsert the node's config, sample every runtime
-    against the latest snapshot (the worker's rAF tick, done at the control
-    step), and copy this node's vector in."""
+    against the latest snapshot at the frozen step simulation time, and copy
+    this node's vector in."""
+    now = _require_now_seconds(now_seconds, "gamepadCommands")
     runtime = _configure_node(normalize_gamepad_command_config(node_id, config, output))
     global _last_gamepads
     _last_gamepads = _INPUT["gamepads"]
     _poll(_last_gamepads)
     for other in _gamepad_runtimes.values():
-        _sample_runtime(other, _now_seconds())
+        _sample_runtime(other, now)
     vector = runtime.values
     if runtime.module.is_connected() and len(vector) == len(output):
         output[:] = vector
@@ -1318,10 +1331,12 @@ def _required_command_node_id(node_id, mode):
     return node_id
 
 
-def _shared_keyboard_gamepad_command_vector(node_id, config, output):
+def _shared_keyboard_gamepad_command_vector(node_id, config, output, now_seconds):
     neutral = output.copy()
-    gamepad_output = gamepad_command_vector(node_id, config, output)
-    keyboard_output = keyboard_command_vector(f"{node_id}:keyboard", config, neutral.copy())
+    gamepad_output = gamepad_command_vector(node_id, config, output, now_seconds)
+    keyboard_output = keyboard_command_vector(
+        f"{node_id}:keyboard", config, neutral.copy(), now_seconds
+    )
     magnitude = command_magnitude_flags(config, len(output))
     for index in range(len(output)):
         if magnitude[index] and float(keyboard_output[index]) != 0:
@@ -1339,21 +1354,44 @@ def _shared_keyboard_gamepad_command_vector(node_id, config, output):
     return gamepad_output
 
 
-def _interactive_command_state(node_id, config, output):
+def _resolve_command_now_seconds(context, now_seconds):
+    explicit = now_seconds
+    sim_time = None
+    if isinstance(context, dict):
+        if explicit is None:
+            if "now_seconds" in context:
+                explicit = context["now_seconds"]
+            elif "nowSeconds" in context:
+                explicit = context["nowSeconds"]
+        data = context.get("data")
+        if data is not None and hasattr(data, "time"):
+            sim_time = _require_now_seconds(float(data.time), "mujocoObservations")
+    if explicit is not None:
+        resolved = _require_now_seconds(explicit, "mujocoObservations")
+        if sim_time is not None and resolved != sim_time:
+            raise ValueError(
+                f"[mujocoObservations] commandInput.nowSeconds ({resolved}) "
+                f"must equal step simTime ({sim_time})"
+            )
+        return resolved
+    return sim_time
+
+
+def _interactive_command_state(node_id, config, output, now_seconds):
     neutral = output.copy()
     command = output
     mode = config.get("commandMode")
     if mode == "keyboard":
         command = keyboard_command_vector(
-            _required_command_node_id(node_id, "keyboard"), config, output
+            _required_command_node_id(node_id, "keyboard"), config, output, now_seconds
         )
     if mode == "gamepad":
         command = gamepad_command_vector(
-            _required_command_node_id(node_id, "gamepad"), config, output
+            _required_command_node_id(node_id, "gamepad"), config, output, now_seconds
         )
     if mode == "keyboard-gamepad":
         command = _shared_keyboard_gamepad_command_vector(
-            _required_command_node_id(node_id, "keyboard-gamepad"), config, output
+            _required_command_node_id(node_id, "keyboard-gamepad"), config, output, now_seconds
         )
 
     keyboard_active = (
@@ -1425,7 +1463,7 @@ def _apply_touch_override(config, command, manual_active):
     return command
 
 
-def command_vector(config, node_id, context):
+def command_vector(config, node_id, context, *, now_seconds=None):
     """``commandVector``: the physical-input pipeline around the ported
     mapped / pose-velocity stages of ``_observations``."""
     config = config or {}
@@ -1446,7 +1484,8 @@ def command_vector(config, node_id, context):
     ):
         return obs._mapped_command_vector(config, output, context, node_id)
 
-    interactive = _interactive_command_state(node_id, config, output)
+    resolved_now = _resolve_command_now_seconds(context, now_seconds)
+    interactive = _interactive_command_state(node_id, config, output, resolved_now)
     return obs._pose_velocity_command_vector(
         config,
         node_id,

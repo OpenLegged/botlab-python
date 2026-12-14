@@ -498,6 +498,7 @@ class MujocoPhysics:
         context = {
             "model": self.model,
             "data": self.data,
+            "now_seconds": float(self.data.time),
             "last_action": last_action,
             "parameters": parameters,
             "height_scan": lambda spec: height_scan(self.model, self.data, spec),
