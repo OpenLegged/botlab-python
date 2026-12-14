@@ -1862,13 +1862,11 @@ class CommandInputTest(ReleasesCommandNodes):
 
     def setUp(self):
         self.model, self.data = make_forward_model()
-        self._saved_clock = command_input._now_seconds
         self.now = 100.0
-        command_input.set_clock(lambda: self.now)
+        self.data.time = self.now
         self.reset_input()
 
     def tearDown(self):
-        command_input.set_clock(self._saved_clock)
         self.reset_input()
 
     @staticmethod
@@ -1903,11 +1901,13 @@ class CommandInputTest(ReleasesCommandNodes):
         processor = obs.ObservationProcessor()
         processor.init({"dim": config["dim"]}, [])
         target = binding(node_id, "obs-commands", config, processor)
+        self.data.time = self.now
         obs.fill_observation(
             target,
             {
                 "model": self.model,
                 "data": self.data,
+                "now_seconds": self.now,
                 "last_action": None,
                 "parameters": parameters,
             },
@@ -2155,6 +2155,62 @@ class CommandInputTest(ReleasesCommandNodes):
         command_input.set_gamepads((self.pad(pressed=(2,)),))
         np.testing.assert_equal(self.fill(config, self.parameters()), [0.0, 0.0, 3.0])
         self.assertFalse(command_input.command_node_manual_active("cmd-node"))
+
+    def test_ramp_clock_hard_fails_and_reset_clears_keyboard_and_gamepad_ramps(self):
+        kb_config = {
+            "commandMode": "keyboard",
+            "dim": 3,
+            "rampRate": 2.0,
+            "values": [0.0, 0.0, 0.0],
+            "cmdMin": [-1.0, -1.0, -1.0],
+            "cmdMax": [1.0, 1.0, 1.0],
+        }
+        pad_config = {
+            "commandMode": "gamepad",
+            "dim": 3,
+            "rampRate": 2.0,
+            "values": [0.0, 0.0, 0.0],
+            "cmdMin": [-1.0, -1.0, -1.0],
+            "cmdMax": [1.0, 1.0, 1.0],
+        }
+
+        # 缺失 / 负值 / 非有限 / bool 均硬失败
+        for bad in (None, -0.01, float("nan"), float("inf"), True):
+            with self.assertRaisesRegex(ValueError, "finite non-negative"):
+                command_input.command_vector(kb_config, "kb-bad", None, now_seconds=bad)
+            with self.assertRaisesRegex(ValueError, "finite non-negative"):
+                command_input.command_vector(pad_config, "pad-bad", None, now_seconds=bad)
+
+        # now_seconds 与 data.time 不一致硬失败
+        self.data.time = 1.0
+        with self.assertRaisesRegex(ValueError, "must equal step simTime"):
+            command_input.command_vector(
+                kb_config, "kb-mismatch", {"data": self.data, "now_seconds": 1.5}
+            )
+
+        # 同 episode 内时间倒退硬失败（键盘与手柄）
+        command_input.set_pressed_keys(("KeyW",))
+        command_input.command_vector(kb_config, "kb-back", None, now_seconds=2.0)
+        with self.assertRaisesRegex(ValueError, "nowSeconds moved backwards"):
+            command_input.command_vector(kb_config, "kb-back", None, now_seconds=1.5)
+
+        command_input.set_gamepads((self.pad(axes=(0.0, -1.0, 0.0, 0.0)),))
+        command_input.command_vector(pad_config, "pad-back", None, now_seconds=2.0)
+        command_input.command_vector(pad_config, "pad-back", None, now_seconds=2.2)
+        with self.assertRaisesRegex(ValueError, "nowSeconds moved backwards"):
+            command_input.command_vector(pad_config, "pad-back", None, now_seconds=1.8)
+
+        # reset_input_state() 同时清空键盘与手柄斜坡，并允许非零起始仿真时间（无负 dt）
+        command_input.reset_input_state()
+        kb_after = command_input.command_vector(kb_config, "kb-back", None, now_seconds=0.5)
+        pad_after = command_input.command_vector(pad_config, "pad-back", None, now_seconds=0.5)
+        np.testing.assert_allclose(kb_after, [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(pad_after, [0.0, 0.0, 0.0], atol=1e-6)
+
+        kb_next = command_input.command_vector(kb_config, "kb-back", None, now_seconds=0.6)
+        pad_next = command_input.command_vector(pad_config, "pad-back", None, now_seconds=0.6)
+        np.testing.assert_allclose(kb_next, [0.2, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(pad_next, [0.2, 0.0, 0.0], atol=1e-6)
 
 
 class PoseVelocityCommandTest(unittest.TestCase):

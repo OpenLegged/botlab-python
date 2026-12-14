@@ -42,11 +42,9 @@ def display_pad(spec, index):
 
 class CommandInputGoldenTest(unittest.TestCase):
     def setUp(self):
-        self._saved_clock = command_input._now_seconds
         self.reset_input()
 
     def tearDown(self):
-        command_input.set_clock(self._saved_clock)
         self.reset_input()
 
     @staticmethod
@@ -61,7 +59,6 @@ class CommandInputGoldenTest(unittest.TestCase):
         pads_by_name = {pad["name"]: pad for pad in GOLDEN["gamepads"]}
         mismatches = []
         for index, step in enumerate(GOLDEN["steps"]):
-            command_input.set_clock(lambda t=step["t"]: t)
             if step["reset"]:
                 command_input.reset_input_state()
             command_input.set_pressed_keys(step["keys"])
@@ -71,7 +68,9 @@ class CommandInputGoldenTest(unittest.TestCase):
             )
             command_input.set_touch(step["touch"]["active"], step["touch"]["pressed"])
             for node in GOLDEN["nodes"]:
-                actual = command_input.command_vector(node["data"], node["id"], None)
+                actual = command_input.command_vector(
+                    node["data"], node["id"], None, now_seconds=step["t"]
+                )
                 expected = step["expected"][node["id"]]
                 if len(actual) != len(expected) or not np.allclose(
                     actual, expected, rtol=0, atol=1e-6

@@ -44,7 +44,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `robot.imu(order=, scale=)` | — | |
 | `robot.qpos(indices, default=, scale=)` / `qvel(...)` | len(indices) | 直接按 MuJoCo 索引读 |
 | `robot.mujoco(query, size, target=, start=, scale=)` | size | 逃生口：`sensor.data` 等原生查询，`size` 必填 |
-| `robot.commands(*names, ...)` | len(names) | 轴上下界来自参数 `range` |
+| `robot.commands(*names, ...)` | len(names) | 轴上下界来自参数 `range`；`ramp_rate` 为每仿真秒最大变化量（按仿真时间积分，`0` 关闭平滑） |
 | `robot.height_scan(points, *, body, frame=, lift=, max_distance=, geom_groups=)` | 点数 | 每个 (x, y) 点垂直向下投射，返回世界系地形高度 |
 | `robot.ray_scan(directions, *, body, offset=, max_distance, geom_groups=, exclude_tree=, sweep_steps=1)` | 射线数 | 挂载 `body` 坐标系下的单位方向；未命中 / 超量程读作 `max_distance`；见[射线扫描](#射线扫描与物理子步采样原生运行时) |
 | `robot.sensor_samples(name, *, size)` | 子步数 × size | 每个物理子步一行、从旧到新；子步数 = `physics_hz / control_hz`，注册时写入节点；见[物理子步采样](#射线扫描与物理子步采样原生运行时) |
