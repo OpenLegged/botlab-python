@@ -18,8 +18,8 @@ outside it.
 
     release.zip = 项目包 + 根级 compiled.json（{ manifest, compiledController }，由归档自己的文本编译得到）
 
-发布只要求工程能在编辑器里跑：``Signal.action(modify=...)`` 这类逐帧 Python 编译不出计划，
-项目包照样出；需要计划的读取端（独立站点）明确拒绝，不静默降级。
+发布只要求工程能在编辑器里跑：``Signal.action(modify=...)``、``compute()`` 节点这类逐帧 Python
+编译不出计划，项目包照样出；需要计划的读取端（独立站点）明确拒绝，不静默降级。
 
 ``compiled.json`` 不在清单的 ``files`` 里：工程目录 walker 在根级跳过它，所以把 release.zip
 解回工程目录再 build 一次，``files`` 与 ``project_digest`` 都不变。没有 ``revision`` 键——
@@ -341,9 +341,9 @@ def create_project_archive(project: LoadedProject) -> bytes:
 
     Sources and assets only — the same package the editor's save and publish
     write, with no compiled plan. A project whose action hook needs a live
-    runtime (``modify=...`` or a custom ``Controller``) packages the same way;
-    the readers that need a plan (standalone site) refuse the release, never
-    the package.
+    runtime (``modify=...``, a custom ``Controller`` or a ``compute()`` node)
+    packages the same way; the readers that need a plan (standalone site)
+    refuse the release, never the package.
     """
     return _package(project, plan=_compiled_plan(project), compiled_json=False)
 
@@ -360,9 +360,9 @@ def create_release_zip(project: LoadedProject) -> bytes:
     if plan is None:
         raise BotLabError(
             "Project archive carries no compiled plan (no compiled.json): this project runs "
-            "live Python (Signal.action(modify=...) or a custom Controller.step()), which the "
-            "embed runtime cannot execute. `botlab build` writes its project archive for the "
-            "BotLab editor; a site needs a plan."
+            "live Python (Signal.action(modify=...), a compute() node or a custom "
+            "Controller.step()), which the embed runtime cannot execute. `botlab build` writes "
+            "its project archive for the BotLab editor; a site needs a plan."
         )
     return _package(project, plan=plan, compiled_json=True)
 

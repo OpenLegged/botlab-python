@@ -4,6 +4,7 @@ Everything public is re-exported here; import names from ``botlab`` only.
 """
 
 from ._compat import create_proxy
+from ._computation import UserInput, compute, user_input
 from ._config import read_config
 from ._controllers import Controller, PolicyController, PositionController
 from ._declaration import (
@@ -101,6 +102,7 @@ __all__ = [
     "Sensor",
     "Signal",
     "Simulation",
+    "UserInput",
     "absolute",
     "action",
     "affine",
@@ -108,6 +110,7 @@ __all__ = [
     "any_of",
     "clip",
     "clock",
+    "compute",
     "concat",
     "constant",
     "control_profile",
@@ -168,6 +171,7 @@ __all__ = [
     "state_machine",
     "take",
     "tangent_normal",
+    "user_input",
     "waypoint_tracking",
     "where",
 ]

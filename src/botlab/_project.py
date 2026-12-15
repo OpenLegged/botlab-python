@@ -527,12 +527,13 @@ def _load_project(project_dir: Path) -> LoadedProject:
             "Simulation.run(...) with a PolicyController or a Controller."
         )
 
-    # A modify() hook or a custom Controller needs a live Python runtime: the
-    # editor debug loop runs it in Pyodide and `botlab run --native` / `--headless`
-    # run it locally. The project archive is still written (import-only), but
-    # without a compiled plan: the embed and `--site` have no Python and refuse
-    # it by name.
-    compiled_plan = None if (has_modifier or has_custom_controller) else plan
+    # A modify() hook, a custom Controller or a compute() node needs a live
+    # Python runtime: the editor debug loop runs it in Pyodide and
+    # `botlab run --native` / `--headless` run it locally. The project archive
+    # is still written (import-only), but without a compiled plan: the embed
+    # and `--site` have no Python and refuse it by name.
+    live_python = has_modifier or has_custom_controller or _plan_has_computation(plan)
+    compiled_plan = None if live_python else plan
 
     digest = python_release_project_digest(manifest, source_files)
     assets = _packaged_assets(project_dir, source_files, manifest)
@@ -556,6 +557,11 @@ def _required_node_types(plan: dict) -> list[str]:
             if isinstance(node, dict) and isinstance(node.get("type"), str):
                 types.add(node["type"])
     return sorted(types)
+
+
+def _plan_has_computation(plan: dict | None) -> bool:
+    """A ``compute()`` node (``proc-python``) is per-frame project Python."""
+    return plan is not None and "proc-python" in _required_node_types(plan)
 
 
 def _plan_entries(plan: dict) -> list[dict]:

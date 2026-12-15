@@ -94,6 +94,7 @@ EXPECTED_OBS_NODE_TYPES = [
     "obs-height-scan",
     "obs-ray-scan",
     "obs-sensor-samples",
+    "obs-user-input",
 ]
 
 HALF_SQRT2 = math.sqrt(2) / 2

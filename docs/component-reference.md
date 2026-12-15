@@ -55,6 +55,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `sensor.thermal(max_age=)` | 相机宽×高 | `outputMode: thermal`，每像素摄氏度（不归一化） |
 | `camera.gimbal_angles(max_age=)` | 2 | preset 带 `gimbal` 的相机：该帧实际的 `[pan, tilt]`（弧度） |
 | 相机 preset 字段 | — | 语义 / 热成像 / 排除 / 投影 / 云台见[相机](#相机输出模式排除投影与云台原生运行时) |
+| `user_input(keys)` | len(keys) + 84 | 键码（`KeyboardEvent.code`）去重后按声明顺序取按下标志，再接 4 个手柄槽位（各 4 轴 + 17 按钮）；无设备读 0；用 `UserInput(values, keys)` 解读，见[逐帧 Python 计算节点](#逐帧-python-计算节点compute) |
 
 ## 处理/组合节点（Signal → Signal）
 
@@ -78,6 +79,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `resize(src, input_size=(w,h), output_size=(w,h), layout=, flip_x=, flip_y=)` | 图像缩放 | 尺寸顺序恒为 (width, height) |
 | `rule_index(src, rules, default=0)` | 规则分类 | 首个匹配的整数值；rules 用比较节点构造 |
 | `one_hot(src, size)` / `one_hot_index(src, threshold=, default=)` | 独热 | |
+| `compute(name, *, inputs, outputs, run, reset=None)` | 逐帧 Python 计算节点（`proc-python`） | 命名输入 Signal、固定输出维度；**每个控制步只执行一次 `run`，结果由所有消费者共享**；见[逐帧 Python 计算节点](#逐帧-python-计算节点compute) |
 | `motion_reference(...)` | motion 参考信号 | 见 Robot/Controller API 文档 |
 
 ## 控制流（每帧分支的唯一合法形态）
@@ -98,7 +100,7 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 | 调用 | 用途 | 关键契约 |
 |------|------|---------|
 | `model(*inputs, input_name=, output_name=, constants=, control_decimation=, call_id=)` | 单模型推理 | 输出宽度来自 ONNX session；同模型多调用共享 session |
-| `policy_bank(mode, inputs= 或 sources=, policies=[], control_decimation=, call_id=)` | 多策略调度 | 每 mode 唯一；`sources`+`fields` 是高层写法 |
+| `policy_bank(mode, inputs= 或 sources=, policies=[], control_decimation=, call_id=, enabled=)` | 多策略调度 | 每 mode 唯一；`sources`+`fields` 是高层写法；`enabled=` 接一维 Signal：值 > 0 才推理，否则输出全零并把降频计数归零（上游特征照常计算） |
 | `sig.action(*, modify=None)` | 标记动作 | **全计划有且仅有一个**；`modify` 见限制章节 |
 | `PolicyController(robot, *, target= 或 control=, kp=, kd=, effort_limit=)` | 输出段 | 二选一；`target`=平台 PD，`control`=直通 actuator |
 | `PositionController(robot, kp=, kd=, effort_limit=, target=)` | 定值保持 | 无策略的静止/调试工程 |
@@ -113,7 +115,55 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 
 `require_vector`、`clip`、`reorder`、`affine`、`quaternion_yaw`、`inverse_rotate`、
 `projected_gravity`（四元数版）、`waypoint_tracking`、`policy_inputs`（policy_bank 低层
-拆分）、`Frame`、`HistoryBuffer`、`Controller`（自定义基类）、`Simulation`。
+拆分）、`Frame`、`HistoryBuffer`、`Controller`（自定义基类）、`Simulation`、`UserInput`
+（解读 `user_input()` 向量）。
+
+自定义 `Controller.step()` 专用的运行时读取（只在运行期有效）：
+
+| 调用 | 用途 | 关键契约 |
+|------|------|---------|
+| `robot.observe()` | 当前控制步的观测字典 | `step` 内读到的是本步开始前冻结的快照；`step` 外实时读取当前状态 |
+| `robot.bind_observations(**named_signals)` | 给观测字典加字段 | 在 `create_controller` 里绑定**直接的** `robot.mujoco()` / `body_position()` 等查询 Signal；名称不得覆盖 `qpos` 等基础字段，同一机器人内唯一；绑定值与基础字段同帧采样 |
+| `robot.read(query, *, target=, start=, length=)` | 读任意 MuJoCo 查询 | 查询名同 `robot.mujoco()`，返回 `list[float]`；读的是调用时刻的值，不是冻结快照 |
+| `sim.emit_scene(event)` / `sim.scene_events` | 控制图与场景模块之间的事件 | `emit_scene` 发可 JSON 化的字典；`scene_events` 在场景回调里读本步事件。依赖仿真器侧的场景模块（浏览器编辑器），本地 `botlab run` 没有场景模块时明确报错 |
+
+## 逐帧 Python 计算节点（compute）
+
+逐帧 Python 扩展点只有两种：`Signal.action(modify=fn)`（一个计划只能有一个，挂在动作
+通路上）和 `compute()`（计划节点 `proc-python`，可以有多个）。标准 RL 链已有 TS 原语的
+环节（history、encoder、actor、mapping、PD）不得改用 `compute` 重写——控制循环的这部分
+留在引擎热路径里，不逐帧回 Python。
+
+```python
+from botlab import UserInput, compute, user_input
+
+def player_input():
+    keys = ["Space"]
+
+    def decide(values, frame):
+        controls = UserInput(values["controls"], keys)
+        shoot = controls.key_pressed("Space") or controls.gamepad_pressed(0, gamepad=0)
+        return {"shoot": [float(shoot)]}
+
+    intent = compute("intent", inputs={"controls": user_input(keys)},
+                     outputs={"shoot": 1}, run=decide)
+    return intent["shoot"]
+```
+
+- `inputs` 是具名 Signal，`outputs` 声明各输出的正整数维度；`run(values, frame)` 每步
+  收到输入向量的**拷贝**（普通 `list`），返回 `{输出名: 向量}`，名称、维度、有限性必须
+  完全匹配。`run` 可同步可异步（`async def`）；同一控制步里无论多少分支读它的输出，
+  只执行一次，所有消费者拿到同一份结果。
+- 节点名在项目内唯一。各自持有历史的分支用各自的节点名和状态，并通过同步、无参的
+  `reset()` 复位（每个 episode 开始时调用一次；期间没运行过的节点不重复复位）。
+- 这是逐帧项目 Python：网页仿真在浏览器执行计算节点，发布包因此**不带**编译计划——
+  `botlab build` 照常产出项目包供编辑器导入运行，`--site` 明确拒绝。
+- 含 `compute` 的工程在 `botlab run --native/--headless` 下由原生运行时执行：`run` 在
+  会话的事件循环上完成，异步 `run` 的写法与浏览器一致。
+
+跨机器人读观测：直接用目标机器人的句柄（`other.body_position("pelvis")`）。这样的观测
+节点在计划里带 `robot` 字段指明被读的机器人，运行时在该机器人的命名空间与 qpos/qvel
+偏移里采样；`last_action()` 只能读当前输出分支所属机器人自己的上一拍动作。
 
 ---
 

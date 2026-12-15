@@ -81,6 +81,14 @@ def _reusable_pd_vector(values, size):
     )
 
 
+# observe() 的基础字段：bind_observations 的具名字段不得覆盖它们。
+_RESERVED_OBSERVATIONS = frozenset({
+    "qpos", "qvel", "joint_position", "joint_velocity", "joint_torque",
+    "base_position", "base_quaternion", "base_velocity",
+    "__proto__", "constructor", "prototype",
+})
+
+
 class Robot:
     def __init__(self, source, *, preset=None, config=None, name=None):
         self.id = _declare_resource(
@@ -98,6 +106,34 @@ class Robot:
         return handle
 
     # -- raw state, for controllers that run their own Python step ----------
+
+    def _observation(self, kind, label, data):
+        """An observation Signal that reads this robot, whoever's plan uses it."""
+        signal = Signal(kind, label, data)
+        signal._robot_id = self.id
+        return signal
+
+    def bind_observations(self, **named_signals):
+        """Declare additional fields for this robot's custom Controller.step.
+
+        In create_controller, bind direct MuJoCo signals, for example
+        robot.bind_observations(pelvis_xquat=robot.body_quaternion("pelvis")).
+        Every step receives observation["pelvis_xquat"] as a list sampled
+        alongside the built-in fields, also available from robot.observe()
+        inside the step (the frame frozen at the step's start). Outside a step
+        observe() keeps reading the live state, the bound fields included.
+        """
+        if not named_signals:
+            raise ValueError("bind_observations requires at least one named signal")
+        bindings = {}
+        for name, signal in named_signals.items():
+            if not name or name.strip() != name or name in _RESERVED_OBSERVATIONS:
+                raise ValueError(f"bind_observations invalid or reserved field {name!r}")
+            if (not isinstance(signal, Signal) or signal._type != "obs-mujoco-query"
+                    or signal._inputs or signal._modify is not None or signal._output_slot != 0):
+                raise TypeError(f"bind_observations field {name!r} requires a direct MuJoCo query Signal")
+            bindings[name] = {"type": signal._type, "data": dict(signal._data)}
+        botlab_host.registerObservations(self.id, bindings)
 
     def observe(self):
         return _host_snapshot(botlab_host.observe(self.id))
@@ -230,7 +266,7 @@ class Robot:
     # -- observation signals -----------------------------------------------
 
     def base_angular_velocity(self, *, scale=None, source="root", imu_sensors=None):
-        return Signal("obs-base-ang-vel", "base-angular-velocity", _observation_data(
+        return self._observation("obs-base-ang-vel", "base-angular-velocity", _observation_data(
             _with_imu_sensors({
                 "dim": 3,
                 "velocitySource": _non_empty_string(source, "velocity source"),
@@ -240,7 +276,7 @@ class Robot:
         ))
 
     def base_linear_velocity(self, *, scale=None, source="root", imu_sensors=None):
-        return Signal("obs-base-lin-vel", "base-linear-velocity", _observation_data(
+        return self._observation("obs-base-lin-vel", "base-linear-velocity", _observation_data(
             _with_imu_sensors(
                 {"dim": 3, "velocitySource": _non_empty_string(source, "velocity source")},
                 imu_sensors,
@@ -253,10 +289,10 @@ class Robot:
         data = {"dim": 3, "targetKind": "root" if target == "root" else "body"}
         if target != "root":
             data["target"] = target
-        return Signal("obs-projected-gravity", "projected-gravity", _with_imu_sensors(data, imu_sensors))
+        return self._observation("obs-projected-gravity", "projected-gravity", _with_imu_sensors(data, imu_sensors))
 
     def base_height(self):
-        return Signal("obs-base-height", "base-height", {"dim": 1})
+        return self._observation("obs-base-height", "base-height", {"dim": 1})
 
     def _entity_signal(self, query, targets, width):
         signals = [self.mujoco(query, width, target=str(target)) for target in _entity_targets(targets)]
@@ -307,7 +343,7 @@ class Robot:
         first one after a reset, has no physics step behind it yet: every row then holds the
         reading of the current state.
         """
-        return Signal(
+        return self._observation(
             "obs-sensor-samples",
             "sensor-samples",
             {
@@ -328,7 +364,7 @@ class Robot:
         `order` is `"policy"` (this robot's calibrated policy joint order),
         `"native"` (the model's own order), or an explicit index sequence.
         """
-        return Signal("obs-dof-pos", _label, _observation_data(
+        return self._observation("obs-dof-pos", _label, _observation_data(
             {"dim": self.action_dimension()},
             order=self._joint_order(order),
             default=default,
@@ -336,7 +372,7 @@ class Robot:
         ))
 
     def joint_velocity(self, *, order="policy", default=None, scale=None, _label="joint-velocity"):
-        return Signal("obs-dof-vel", _label, _observation_data(
+        return self._observation("obs-dof-vel", _label, _observation_data(
             {"dim": self.action_dimension()},
             order=self._joint_order(order),
             default=default,
@@ -353,7 +389,7 @@ class Robot:
     def imu(self, *, order=None, scale=None, imu_sensors=None):
         """Root orientation quaternion followed by base angular velocity."""
         indices = None if order is None else list(order)
-        return Signal("obs-imu", "imu", _observation_data(
+        return self._observation("obs-imu", "imu", _observation_data(
             _with_imu_sensors({"dim": 7 if indices is None else len(indices)}, imu_sensors),
             order=indices,
             scale=scale,
@@ -368,7 +404,7 @@ class Robot:
         selected = list(indices)
         if not selected:
             raise ValueError("qpos indices must not be empty")
-        return Signal("obs-qpos", "qpos", _observation_data(
+        return self._observation("obs-qpos", "qpos", _observation_data(
             {"dim": len(selected)},
             order=selected,
             default=default,
@@ -380,7 +416,7 @@ class Robot:
         selected = list(indices)
         if not selected:
             raise ValueError("qvel indices must not be empty")
-        return Signal("obs-qvel", "qvel", _observation_data(
+        return self._observation("obs-qvel", "qvel", _observation_data(
             {"dim": len(selected)},
             order=selected,
             default=default,
@@ -402,7 +438,7 @@ class Robot:
             data["target"] = _non_empty_string(str(target), "mujoco target")
         if start is not None:
             data["start"] = _non_negative_integer(start, "mujoco start")
-        return Signal("obs-mujoco-query", f"mujoco-{query}", _observation_data(data, scale=scale))
+        return self._observation("obs-mujoco-query", f"mujoco-{query}", _observation_data(data, scale=scale))
 
     def height_scan(
         self,
@@ -454,7 +490,7 @@ class Robot:
             if len(groups) != 6 or any(value not in (0, 1) for value in groups):
                 raise ValueError("height_scan geom_groups must be six 0/1 flags")
             data["geomGroups"] = groups
-        return Signal(
+        return self._observation(
             "obs-height-scan",
             "height-scan",
             _observation_data(data, scale=scale),
@@ -539,7 +575,7 @@ class Robot:
                 f"ray_scan sweep_steps {steps} needs at least {steps} directions, got {dim}"
             )
         data["sweepSteps"] = steps
-        return Signal(
+        return self._observation(
             "obs-ray-scan",
             "ray-scan",
             _observation_data(data, scale=scale),
@@ -564,7 +600,7 @@ class Robot:
 
     def last_action(self):
         """The previous frame's Signal.action() value."""
-        return Signal("obs-actions", "last-action", {"dim": self.action_dimension()})
+        return self._observation("obs-actions", "last-action", {"dim": self.action_dimension()})
 
     def key_pressed(self, code):
         """Whether an interactive command key is currently held down.
@@ -949,7 +985,7 @@ class Robot:
             # 常量轴与 waypoint 兼容：跟踪器按 cmdMin/cmdMax 钉住该轴（如横移恒
             # 0 的航点巡航策略），布局槽位照样不占参数。
             data.update(waypoint)
-        return Signal("obs-commands", "commands", data)
+        return self._observation("obs-commands", "commands", data)
 
 
 def _command_axis(item, label):

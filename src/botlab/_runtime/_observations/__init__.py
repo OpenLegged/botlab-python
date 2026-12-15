@@ -49,6 +49,9 @@ pipeline to native ``mujoco`` + ``numpy``, one source file per counterpart:
   in ``_camera_wide`` and the rate-limited gimbal (``cameraGimbal.ts``) in
   ``_camera_gimbal``. Deliberate differences are documented on
   ``camera_frames``.
+- ``_user_input`` mirrors ``userInput.ts`` (``obs-user-input``): the keys a
+  ``user_input()`` node declares and the four gamepad slots, read from the
+  same interactive input snapshot ``obs-commands`` reads.
 
 Deliberate differences, all documented in place:
 
@@ -148,6 +151,8 @@ from ._ray_scan import scoped_body_index as scoped_body_index
 from ._sensor_samples import SENSOR_SAMPLES_NODE_TYPE as SENSOR_SAMPLES_NODE_TYPE
 from ._sensor_samples import prepare_sensor_sampler as prepare_sensor_sampler
 from ._sensor_samples import sensor_sample_request as sensor_sample_request
+from ._user_input import USER_INPUT_NODE_TYPE as USER_INPUT_NODE_TYPE
+from ._user_input import user_input_vector as user_input_vector
 from ._values import (
     _error,
     _finite_copy,
@@ -298,6 +303,7 @@ REGISTRY = {
         HEIGHT_SCAN_NODE_TYPE,
         RAY_SCAN_NODE_TYPE,
         SENSOR_SAMPLES_NODE_TYPE,
+        USER_INPUT_NODE_TYPE,
     )
 }
 
@@ -485,6 +491,7 @@ _OBSERVATION_READERS = {
         ),
         context.get("nodeData"),
     ),
+    "obs-user-input": lambda context: user_input_vector(context.get("nodeData")),
 }
 
 

@@ -167,6 +167,18 @@ class Simulation:
         self.overlay = OverlayChannel("updateOverlay")
         self.controls_hud = ControlsHudChannel("updateControlsHud")
 
+    def emit_scene(self, event):
+        """Send a JSON object to this tick's simulator-side scene module."""
+        if not isinstance(event, dict):
+            raise TypeError("emit_scene requires an event dictionary")
+        botlab_host.emitScene(event)
+
+    @property
+    def scene_events(self):
+        """Events produced by the current graph step, available inside a scene."""
+        events = botlab_host.sceneEvents()
+        return events.to_py() if hasattr(events, "to_py") else events
+
     def model(self, path):
         """The ONNX model this project declared at `path`.
 

@@ -641,6 +641,56 @@ class TestModelProcessorFakes(unittest.TestCase):
             processor.output_buffers[0], np.zeros(2, np.float32)
         )
 
+    def test_policy_bank_enabled_must_be_the_last_scalar_input(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"]],
+        )
+        walk_path = self.attach(walk)
+        policies = [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}]
+        # The gate is the last input and one value wide; anything else is refused.
+        for input_dims, slot in (([1, 2, 2], 2), ([1, 2, 1], 1), ([1, 2], 2)):
+            with self.assertRaisesRegex(ValueError, "enabled must be a scalar input"):
+                self.init_policy_processor(policies, input_dims, enabledSlot=slot)
+        # And it belongs to a policy bank, not to a single model node.
+        with self.assertRaisesRegex(ValueError, "enabled must be a scalar input"):
+            self.init_processor(walk, [2, 1], enabledSlot=1)
+
+    def test_policy_bank_enabled_gate_skips_inference_and_restarts_decimation(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"] * 2.0],
+        )
+        walk_path = self.attach(walk)
+        processor = self.init_policy_processor(
+            [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}],
+            [1, 2, 1],
+            enabledSlot=2,
+            controlDecimation=2,
+        )
+        mode = np.array([0.0], np.float32)
+        obs = np.array([1.0, 2.0], np.float32)
+
+        def step(enabled):
+            processor.compute([mode, obs, np.array([enabled], np.float32)])
+            return processor.output_buffers[0].copy()
+
+        processor.output_buffers[0][:] = 7.0
+        # Disabled: the stale output is cleared and nothing is inferred.
+        np.testing.assert_array_equal(step(0.0), [0.0, 0.0])
+        self.assertEqual(len(walk.runs), 0)
+        # The decimation counter restarted with the gate: the first enabled
+        # step infers, the second is the skipped one.
+        np.testing.assert_allclose(step(1.0), [2.0, 4.0])
+        np.testing.assert_allclose(step(1.0), [2.0, 4.0])
+        self.assertEqual(len(walk.runs), 1)
+        # Disabling in between restarts the counter again.
+        np.testing.assert_array_equal(step(-0.5), [0.0, 0.0])
+        np.testing.assert_allclose(step(0.25), [2.0, 4.0])
+        self.assertEqual(len(walk.runs), 2)
+
     def test_policy_bank_reuses_one_session_for_shared_resource(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", [1, 2])],

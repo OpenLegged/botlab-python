@@ -46,7 +46,11 @@ class SpyPhysics:
         self.calls = []
         self.resets = []
         self.applied = []
-        self.observations = {"robot-1": [1.0, 2.0, 3.0]}
+        self.observations = {"robot-1": {"joint_position": [1.0, 2.0, 3.0]}}
+        # (robot id, bindings) of every robot_observation call; ``bound`` is what
+        # the spy answers for a bound field.
+        self.observation_requests = []
+        self.bound = [7.0, 8.0, 9.0]
         self.stop_after = stop_after
         self.control_steps = 0
 
@@ -82,9 +86,13 @@ class SpyPhysics:
     def place_body(self, body_id, offset):
         self.calls.append(("place", body_id, list(offset)))
 
-    def robot_observation(self, robot_id):
+    def robot_observation(self, robot_id, bindings=None):
         self.calls.append(("observe", robot_id))
-        return self.observations[robot_id]
+        self.observation_requests.append((robot_id, bindings))
+        observation = self.observations[robot_id]
+        if bindings:
+            return {**observation, **{name: list(self.bound) for name in bindings}}
+        return observation
 
     def apply_action(self, robot_id, action):
         self.calls.append(("apply", robot_id, list(action)))
@@ -208,7 +216,7 @@ class HostThreeStateTest(unittest.TestCase):
         session = _host_runtime.LocalRuntimeSession(SpyPhysics())
         self.addCleanup(session.close)
         botlab_host.set_runtime_session(session)
-        self.assertEqual(botlab_host.observe("robot-1"), [1.0, 2.0, 3.0])
+        self.assertEqual(botlab_host.observe("robot-1"), {"joint_position": [1.0, 2.0, 3.0]})
         botlab_host.applyAction("robot-1", [9.0])
         self.assertEqual(session._physics.applied, [[9.0]])
         self.assertEqual(
@@ -424,12 +432,110 @@ class SessionCustomLoopTest(unittest.TestCase):
         session.registerStep(step_callback, ["robot-1"])
         steps = session.run()
         self.assertEqual(steps, 2)
-        self.assertEqual(seen[0], ([1.0, 2.0, 3.0], 0.02, 0.0, 0))
+        self.assertEqual(seen[0], ({"joint_position": [1.0, 2.0, 3.0]}, 0.02, 0.0, 0))
         self.assertEqual(physics.applied, [[0.0], [1.0]])
         self.assertEqual(
             physics.calls[:5],
             ["reset", ("observe", "robot-1"), ("apply", "robot-1", [0.0]), ("step", 4, None, None), "after"],
         )
+
+
+class SessionObservationBindingTest(unittest.TestCase):
+    """Robot.bind_observations() on the native session: bound before the run,
+    sampled with the base state, and frozen for the step's controllers."""
+
+    QUERY = {"type": "obs-mujoco-query", "data": {"query": "site.xpos", "target": "tool", "dim": 3}}
+    BASE = {"joint_position": [1.0, 2.0, 3.0]}
+    WITH_TOOL = {"joint_position": [1.0, 2.0, 3.0], "tool": [7.0, 8.0, 9.0]}
+
+    def tearDown(self):
+        botlab_host.set_runtime_session(None)
+        botlab_host.project_state().reset()
+
+    def make_session(self, **kwargs):
+        physics = SpyPhysics(stop_after=2)
+        session = _host_runtime.LocalRuntimeSession(physics, registry=FAKE_REGISTRY, **kwargs)
+        self.addCleanup(session.close)
+        return session, physics
+
+    def test_bindings_are_validated_and_bound_before_the_controller(self):
+        session, _physics = self.make_session()
+        session.registerObservations("robot-1", {"tool": self.QUERY})
+        session.registerObservations("robot-1", {"load": self.QUERY})
+        self.assertEqual(sorted(session._observation_bindings["robot-1"]), ["load", "tool"])
+        # A stored copy: a later edit of the caller's dict never reaches a step.
+        self.assertIsNot(session._observation_bindings["robot-1"]["tool"], self.QUERY)
+        with self.assertRaisesRegex(ValueError, "invalid or duplicate observation 'tool'"):
+            session.registerObservations("robot-1", {"tool": self.QUERY})
+        with self.assertRaisesRegex(ValueError, "invalid or duplicate observation 'qpos'"):
+            session.registerObservations("robot-1", {"qpos": self.QUERY})
+        with self.assertRaisesRegex(ValueError, "requires a direct MuJoCo query Signal"):
+            session.registerObservations("robot-1", {"bad": {"type": "obs-dof-pos", "data": {"dim": 1}}})
+        with self.assertRaisesRegex(ValueError, "requires named signals"):
+            session.registerObservations("robot-1", {})
+        _declare_robot()
+        session.registerStep(lambda dt, time, index: session.applyAction("robot-1", [0.0]), ["robot-1"])
+        with self.assertRaisesRegex(RuntimeError, "before Simulation.run"):
+            session.registerObservations("robot-1", {"late": self.QUERY})
+        # Nor once a native plan registered.
+        session, _physics = self.make_session()
+        session.registerPolicyController(simple_plan())
+        with self.assertRaisesRegex(RuntimeError, "before Simulation.run"):
+            session.registerObservations("robot-1", {"late": self.QUERY})
+        self.assertNotIn("robot-1", session._observation_bindings)
+
+    def test_bindings_for_a_robot_without_controller_are_explicit(self):
+        session, _physics = self.make_session()
+        session.registerObservations("ghost", {"tool": self.QUERY})
+        _declare_robot()
+        with self.assertRaisesRegex(RuntimeError, "observations for unknown robots: \\['ghost'\\]"):
+            session.registerStep(lambda dt, time, index: None, ["robot-1"])
+
+    def test_step_reads_one_frozen_frame_with_the_bound_fields(self):
+        session, physics = self.make_session()
+        session.registerObservations("robot-1", {"tool": self.QUERY})
+        _declare_robot()
+        seen = []
+
+        def step_callback(dt, time, index):
+            first = session.observe("robot-1")
+            first["tool"].append(99.0)
+            first["joint_position"][0] = -1.0
+            seen.append(session.observe("robot-1"))
+            session.applyAction("robot-1", [0.0])
+
+        session.registerStep(step_callback, ["robot-1"])
+        self.assertEqual(session.run(), 2)
+        # Every read of a step returns the frame frozen before the callback,
+        # bound fields included, each read its own copy.
+        self.assertEqual(seen, [self.WITH_TOOL, self.WITH_TOOL])
+        self.assertEqual(
+            physics.observation_requests,
+            [("robot-1", {"tool": self.QUERY})] * 2,
+        )
+
+    def test_observe_outside_a_step_reads_the_live_state(self):
+        session, physics = self.make_session()
+        session.registerObservations("robot-1", {"tool": self.QUERY})
+        _declare_robot()
+        # No step is running: the public live read keeps its behaviour, bound
+        # fields sampled off the same state.
+        self.assertEqual(session.observe("robot-1"), self.WITH_TOOL)
+        physics.bound = [4.0, 5.0, 6.0]
+        self.assertEqual(session.observe("robot-1")["tool"], [4.0, 5.0, 6.0])
+        self.assertEqual(physics.observation_requests[-1], ("robot-1", {"tool": self.QUERY}))
+
+    def test_observe_without_bindings_reads_the_base_state_live(self):
+        session, physics = self.make_session()
+        self.assertEqual(session.observe("robot-1"), self.BASE)
+        self.assertEqual(physics.observation_requests, [("robot-1", None)])
+
+    def test_scene_events_need_a_simulator_side_scene(self):
+        session, _physics = self.make_session()
+        with self.assertRaisesRegex(RuntimeError, "emit_scene.*scene module"):
+            session.emitScene({"kind": "ball"})
+        with self.assertRaisesRegex(RuntimeError, "scene_events.*scene module"):
+            session.sceneEvents()
 
 
 class SessionDelegationTest(unittest.TestCase):
@@ -937,7 +1043,7 @@ class PooledModelRuntimePathTest(unittest.TestCase):
         async def step_callback(dt, time, index):
             await asyncio.sleep(0)
             observation = await session_loop_probe(session)
-            session.applyAction("robot-1", [float(observation[0]) + index])
+            session.applyAction("robot-1", [float(observation["joint_position"][0]) + index])
 
         async def session_loop_probe(current_session):
             return current_session.observe("robot-1")
@@ -1065,6 +1171,16 @@ def _declare_two_robots():
             "robot", rid, f"{rid}.xml", None, None,
             {"actionDimension": 2, "jointQposOffset": 7, "jointQvelOffset": 6},
         )
+
+
+def _declare_robot(robot_id="robot-1"):
+    import tempfile
+
+    botlab_host.project_state().reset(tempfile.mkdtemp(prefix="botlab-robot-test-"))
+    botlab_host.declareResource(
+        "robot", robot_id, f"{robot_id}.xml", None, None,
+        {"actionDimension": 3, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
 
 
 class ImuSensorsPlanLoadTest(unittest.TestCase):
@@ -1234,6 +1350,63 @@ class SessionGroupLoopTest(unittest.TestCase):
         session.registerPolicyController({"version": 1, "controllers": plans})
         binding = session._groups[1]["executor"].observation_bindings[0]
         self.assertEqual((binding["qposOffset"], binding["qvelOffset"]), (0, 0))
+
+    def test_single_plan_robot_reference_selects_its_scope(self):
+        _declare_two_robots()
+        session, _physics = self.make_session()
+        plan = _group_plan("first", [1.0, 2.0])
+        plan["nodes"].insert(0, {"id": "obs", "type": "obs-stub", "data": {"dim": 2, "robot": "second"}})
+        plan["edges"] = [
+            {"id": "e1", "source": "c", "target": "obs"},
+            {"id": "e2", "source": "obs", "target": "sink"},
+        ]
+        session.registerPolicyController(plan)
+        binding = session._executor.observation_bindings[0]
+        self.assertEqual(
+            (binding["qposOffset"], binding["qvelOffset"], binding["namePrefix"]),
+            (15, 13, "r1_"),
+        )
+        self.assertEqual(binding["scanKey"], "obs")
+
+    def test_group_registration_closes_observation_binding(self):
+        _declare_two_robots()
+        session, _physics = self.make_session()
+        session.registerPolicyController({"version": 1, "controllers": [
+            _group_plan("first", [1.0, 2.0]), _group_plan("second", [1.0, 2.0]),
+        ]})
+        with self.assertRaisesRegex(RuntimeError, "before Simulation.run"):
+            session.registerObservations("first", {"late": {"type": "obs-mujoco-query", "data": {}}})
+
+    def test_single_plan_unresolvable_robot_reference_is_explicit(self):
+        _declare_two_robots()
+        session, _physics = self.make_session()
+        plan = _group_plan("first", [1.0, 2.0])
+        plan["nodes"].insert(0, {"id": "obs", "type": "obs-stub", "data": {"dim": 2, "robot": "missing"}})
+        plan["edges"] = [
+            {"id": "e1", "source": "c", "target": "obs"},
+            {"id": "e2", "source": "obs", "target": "sink"},
+        ]
+        with self.assertRaisesRegex(
+            RuntimeError, 'references robot "missing", which has no scene offsets'
+        ):
+            session.registerPolicyController(plan)
+
+    def test_single_plan_without_a_reference_reads_the_origin(self):
+        # No data.robot anywhere: nothing asks the physics for a scope, and the
+        # binding keeps the origin offsets exactly as before the robot reference.
+        session = _host_runtime.LocalRuntimeSession(
+            SpyPhysics(), registry={**FAKE_REGISTRY, "obs-stub": ObsStub}
+        )
+        self.addCleanup(session.close)
+        plan = _group_plan("first", [1.0, 2.0])
+        plan["nodes"].insert(0, {"id": "obs", "type": "obs-stub", "data": {"dim": 2}})
+        plan["edges"] = [
+            {"id": "e1", "source": "c", "target": "obs"},
+            {"id": "e2", "source": "obs", "target": "sink"},
+        ]
+        session.registerPolicyController(plan)
+        binding = session._executor.observation_bindings[0]
+        self.assertEqual((binding["qposOffset"], binding["qvelOffset"], binding["namePrefix"]), (0, 0, ""))
 
     def test_group_requires_full_coverage(self):
         _declare_two_robots()

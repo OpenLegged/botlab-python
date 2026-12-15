@@ -81,6 +81,25 @@ DUAL_HINGE_XML = """
 </mujoco>
 """
 
+# The hinge robot with a free-joint ball behind it in qpos / qvel.
+HINGE_AND_BALL_XML = """
+<mujoco>
+  <worldbody>
+    <body name="arm" pos="0 0 0.5">
+      <joint name="hinge" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom name="arm_geom" type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="1"/>
+    </body>
+    <body name="ball" pos="1 0 0.1">
+      <freejoint name="ball_root"/>
+      <geom name="ball_geom" type="sphere" size="0.1" mass="0.35"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hinge_motor" joint="hinge" gear="1"/>
+  </actuator>
+</mujoco>
+"""
+
 
 def robot_resource(**config):
     return {
@@ -262,6 +281,40 @@ class MujocoPhysicsTest(unittest.TestCase):
         })
         physics.step_substeps(20)
         self.assertGreater(float(physics.data.qpos[0]), before)
+
+    def test_robot_observation_keeps_the_whole_state_and_adds_bound_fields(self):
+        physics = _physics.MujocoPhysics.from_xml_string(
+            HINGE_AND_BALL_XML,
+            mujoco,
+            resources=[robot_resource()],
+            initial_qpos=[0.25, 1.0, 0.0, 0.1, 1.0, 0.0, 0.0, 0.0],
+            initial_qvel=[0.0] * 7,
+        )
+        base = physics.robot_observation("robot")
+        # qpos / qvel are the complete model vectors, the scene's ball included;
+        # the joint fields are the robot's own explicit slice.
+        self.assertEqual(len(base["qpos"]), physics.model.nq)
+        self.assertEqual(len(base["qvel"]), physics.model.nv)
+        self.assertEqual(base["qpos"][:1], [0.25])
+        self.assertEqual(base["joint_position"], [0.25])
+        self.assertEqual(base["joint_velocity"], [0.0])
+
+        bound = physics.robot_observation("robot", {
+            "scaled_angle": {"type": "obs-mujoco-query",
+                             "data": {"query": "qpos", "start": 0, "length": 1, "dim": 1, "scale": 2}},
+            "arm_xmat": {"type": "obs-mujoco-query",
+                         "data": {"query": "body.xmat", "target": "arm", "length": 9, "dim": 9}},
+            "ball_pos": {"type": "obs-mujoco-query",
+                         "data": {"query": "body.xpos", "target": "ball", "length": 3, "dim": 3}},
+        })
+        self.assertEqual({name: bound[name] for name in base}, base)
+        self.assertEqual(bound["scaled_angle"], [0.5])
+        np.testing.assert_allclose(bound["arm_xmat"], np.asarray(physics.data.body("arm").xmat).ravel())
+        np.testing.assert_allclose(bound["ball_pos"], [1.0, 0.0, 0.1])
+        with self.assertRaisesRegex(ValueError, "invalid observation 'wrong_size'"):
+            physics.robot_observation("robot", {
+                "wrong_size": {"type": "obs-mujoco-query", "data": {"query": "qpos", "dim": 2}},
+            })
 
     def test_custom_position_pd_respects_actuator_joint_order(self):
         physics = _physics.MujocoPhysics.from_xml_string(
