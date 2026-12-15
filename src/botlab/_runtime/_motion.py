@@ -17,12 +17,14 @@ names files on the TS side either).
 """
 
 import io
+import json
 import struct
 import zipfile
 from collections import namedtuple
 
 import numpy as np
 
+MOTION_METADATA_FILE = "metadata.json"
 MOTION_REQUIRED_FILES = (
     "body_pos_w.bin",
     "body_quat_w.bin",
@@ -125,8 +127,8 @@ def load_motion_folder(files, source="inline:motion"):
     Mirrors the inline branch of loadMotionData in motionReference.ts: the
     six channel buffers must be float ('f') .bin arrays with consistent
     frame/body/dof shapes, fps must be a single int64 ('l') value, and every
-    buffer value must be finite. The folder variant carries no names —
-    joint_names/body_names never appear in its output, like on the TS side.
+    buffer value must be finite. An optional metadata.json names the bodies
+    and joints (applyMotionMetadata) without changing the seven-file loading.
     """
     arrays = {}
     for file_name in MOTION_REQUIRED_FILES:
@@ -167,13 +169,32 @@ def load_motion_folder(files, source="inline:motion"):
     for _, output_key, label in _FOLDER_FLOAT_FILES:
         _assert_finite(buffers[output_key], label)
 
-    return {
+    result = {
         "frame_count": frame_count,
         "body_count": body_count,
         "dof_count": dof_count,
         "fps": fps_value,
         **buffers,
     }
+    if MOTION_METADATA_FILE in files:
+        metadata = json.loads(bytes(files[MOTION_METADATA_FILE]).decode("utf-8"))
+        if not isinstance(metadata, dict):
+            raise ValueError("[motionReference] metadata.json must be an object")
+        for key, count in (("body_names", body_count), ("joint_names", dof_count)):
+            if key not in metadata:
+                continue
+            names = metadata[key]
+            if (
+                not isinstance(names, list)
+                or len(names) != count
+                or any(not isinstance(name, str) or not name.strip() for name in names)
+                or len(set(names)) != len(names)
+            ):
+                raise ValueError(
+                    f"[motionReference] metadata {key} must contain {count} unique non-empty names"
+                )
+            result[key] = names
+    return result
 
 
 def _read_npy(payload, source):

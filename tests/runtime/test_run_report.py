@@ -303,6 +303,19 @@ class SessionRecordingTest(unittest.TestCase):
         np.testing.assert_array_equal(arrays[model["step"]], [-1])  # outside the loop
         np.testing.assert_array_equal(arrays[model["outputs"][0]["array"]], [[[3.0, 6.0]]])
 
+    def test_metrics_follow_the_browser_contract(self):
+        session = _host_runtime.LocalRuntimeSession(SinkingFreeBody(), registry=REGISTRY)
+        self.addCleanup(session.close)
+        session.updateMetrics({"speed": 0.5, "count": np.float32(2)})
+        for metrics, message in (
+            ({"speed": float("nan")}, 'Metric "speed" must be finite'),
+            ({"speed": "fast"}, 'Metric "speed" must be a number'),
+            ([1.0], "expects a mapping"),
+        ):
+            with self.subTest(metrics=metrics), self.assertRaises(ValueError) as ctx:
+                session.updateMetrics(metrics)
+            self.assertIn(message, str(ctx.exception))
+
     def test_unreported_session_leaves_every_observer_unset(self):
         physics = SinkingFreeBody()
         models = _host_runtime.PooledModelRuntime(pool=object())
@@ -417,6 +430,46 @@ class ReportConfigurationTest(unittest.TestCase):
                 (frame["file"], frame["line"], frame["function"]), (project_file, 2, "step")
             )
             self.assertIsNone(_report._project_frame(ValueError("no traceback"), directory))
+
+
+class RunnerTimestepTest(unittest.TestCase):
+    """The runner mirrors the browser worker: physics_hz owns the substep."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="botlab-runner-timestep-")
+        self.addCleanup(shutil.rmtree, self.root)
+        self.project = os.path.join(self.root, "pendulum")
+        os.makedirs(self.project)
+        for name, text in (
+            ("controller.py", PENDULUM_CONTROLLER),
+            ("main.py", STANDARD_MAIN),
+        ):
+            with open(os.path.join(self.project, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+    def run_with_timestep(self, timestep):
+        with open(os.path.join(self.project, "robot.xml"), "w", encoding="utf-8") as handle:
+            handle.write(PENDULUM_XML.replace("<mujoco>", f'<mujoco><option timestep="{timestep}"/>', 1))
+        return subprocess.run(
+            [sys.executable, "-m", "botlab._runtime.run", self.project],
+            env=_runner_env(BOTLAB_STEPS="2"),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+    def test_matching_asset_timestep_is_kept_silently(self):
+        result = self.run_with_timestep(0.005)  # physics_hz=200 in the project
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("completed 2 control steps", result.stderr)
+        self.assertNotIn("was overridden", result.stderr)
+
+    def test_a_declared_timestep_that_disagrees_with_physics_hz_is_an_explicit_error(self):
+        # Unlike BotLab's own runner copy, which only warns and overrides, a
+        # declared non-default timestep is a configuration conflict here.
+        result = self.run_with_timestep(0.003)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the model declares timestep=0.003 but project physics_hz=200", result.stderr)
 
 
 def _runner_env(**extra):

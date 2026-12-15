@@ -912,6 +912,8 @@ class LocalRuntimeSession:
         write_result_file(self._project_directory, path, content)
 
     def updateMetrics(self, metrics):
+        if not isinstance(metrics, Mapping):
+            raise ValueError("[botlab] metrics.update() expects a mapping of {name: number}")
         # Same contract as the browser: every value maps to a finite number or
         # the step fails.
         values = {}
