@@ -565,6 +565,40 @@ class MujocoPhysics:
             ],
         )
 
+    def floating_base(self, robot_id=None):
+        """The free joint that opens a robot's qpos slice, or None for a
+        fixed-base robot.
+
+        Without ``robot_id`` this is the free joint at the start of qpos (the
+        primary robot of a composed model). MuJoCo free-joint layout: qpos =
+        world position of the body origin + wxyz quaternion; qvel = world-frame
+        linear velocity of the body origin + body-frame angular velocity.
+        """
+        model = self.model
+        mujoco = self._mujoco
+        if robot_id is None:
+            qpos_address, qvel_address = 0, 0
+        else:
+            scope = self.robot_scope(robot_id)
+            qpos_address = int(scope["qpos_start"])
+            qvel_address = int(scope["qvel_start"])
+        for joint in range(model.njnt):
+            if (
+                int(model.jnt_qposadr[joint]) != qpos_address
+                or int(model.jnt_dofadr[joint]) != qvel_address
+            ):
+                continue
+            if model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_FREE:
+                return None
+            body = int(model.jnt_bodyid[joint])
+            return {
+                "joint": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint),
+                "body": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body),
+                "qpos_address": qpos_address,
+                "qvel_address": qvel_address,
+            }
+        return None
+
     def robot_layout(self, robot_id):
         """Scope-resolved control layout for host-side payload composition."""
         resource, dimension, abs_qpos, abs_qvel, scope = self._robot_layout(robot_id)

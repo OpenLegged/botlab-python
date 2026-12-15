@@ -52,6 +52,7 @@ class _SessionRuntime:
 
     __slots__ = (
         "session",
+        "resource_id",
         "input_name",
         "input_names",
         "input_metadata",
@@ -61,9 +62,10 @@ class _SessionRuntime:
         "output_dim",
     )
 
-    def __init__(self, session, input_names, input_metadata, output_names, output_metadata,
-                 output_dim):
+    def __init__(self, session, resource_id, input_names, input_metadata, output_names,
+                 output_metadata, output_dim):
         self.session = session
+        self.resource_id = resource_id
         self.input_names = input_names
         self.input_metadata = input_metadata
         self.output_names = output_names
@@ -131,6 +133,9 @@ class ModelProcessor:
     def __init__(self, session_pool=None):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
         self._pool = session_pool if session_pool is not None else shared_session_pool()
+        # observer(node_id, resource_id, feeds, outputs); None unless a run
+        # report records model I/O.
+        self.inference_observer = None
         self._node_id = ""
         self._resource_id = ""
         self._model_path = ""
@@ -577,6 +582,7 @@ class ModelProcessor:
         )
         return _SessionRuntime(
             session,
+            resource_id,
             input_names,
             input_metadata,
             output_names,
@@ -827,6 +833,8 @@ class ModelProcessor:
             [runtime.output_name] + [state.output_name for state in recurrent_states]
         )
         results = dict(zip(fetch_names, runtime.session.run(fetch_names, feeds)))
+        if self.inference_observer is not None:
+            self.inference_observer(self._node_id, runtime.resource_id, feeds, results)
         return self._copy_outputs(
             runtime, results, recurrent_states, output_buffer
         )

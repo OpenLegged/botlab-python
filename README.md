@@ -362,6 +362,24 @@ new `{ws}`; both require the session token as `X-Botlab-Native-Token` and
 editor's file set, 500 `{error, exitCode, log}` when the subprocess fails to
 come up (the editor shows the reason and the stderr tail).
 
+### Run report
+
+`botlab run <dir> --native --report run.json` (or `BOTLAB_REPORT=run.json`) writes
+the machine-readable **`botlab-run-report` v1** document on completion, error and
+Ctrl+C alike: the project, how the run ended (with the project-code frame of a
+failure), the primary robot's floating-base series at control rate, every
+`sim.metrics` update and every requested reset with its reason. A relative
+path resolves against the directory the command is run from; a request that
+cannot be honored (a missing parent directory, `BOTLAB_REPORT_IO=1` without a
+report) exits 2 before anything runs. `BOTLAB_REPORT_IO=1` additionally records
+every ONNX input/output and the policy-order action into `<report stem>.io.npz`.
+
+The schema is the contract in BotLab's `docs/local-python-runtime.md`
+(§运行报告). This repository also runs multi-robot projects, so their reports
+carry one extra field: `robots`, a floating-base section per declared robot in
+the same shape as `base` (which stays the primary robot's). A single-robot
+report has no `robots` key and is exactly the documented layout.
+
 ## Documentation
 
 - [Project setup guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/project-setup.md)
