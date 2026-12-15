@@ -1,5 +1,5 @@
 """The page's input -> obs-commands vector, replayed from the fixture BotLab's
-browser pipeline exported too (``scripts/sync_sdk.py`` mirrors BotLab's
+browser pipeline exported too (``scripts/sync_botlab_data.py`` mirrors BotLab's
 ``scripts/fixtures/command-input.json`` byte for byte; BotLab replays it in
 ``commandInputGolden.test.ts``).
 

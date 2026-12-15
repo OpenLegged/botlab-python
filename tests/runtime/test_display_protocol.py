@@ -1,5 +1,5 @@
 """Display socket wire contract, replayed from the fixture BotLab's editor
-test replays too (``scripts/sync_sdk.py`` mirrors BotLab's
+test replays too (``scripts/sync_botlab_data.py`` mirrors BotLab's
 ``scripts/fixtures/display-protocol.json`` byte for byte).
 
 The runner writes the meta frame, the ``[t, *qpos, *qvel]`` float32 frames and
