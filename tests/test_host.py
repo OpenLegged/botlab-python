@@ -27,6 +27,17 @@ def test_declare_project_requires_integer_frequency_ratio(session):
         session.declare_project("Test", 50, 201, {})
 
 
+def test_declare_project_rejects_non_positive_or_non_integer_physics_hz():
+    # BotLab's former runner copy refused these at load time ("physics_hz must
+    # be a positive number"); here the guard is at the declaration, so the
+    # manifest the runner reads can never carry one. project() is one-shot even
+    # when it fails, hence a fresh session per value.
+    for value in (0, -200, True, 1.5, "200"):
+        session = _host.begin_project_declaration(lambda preset_id: None)
+        with pytest.raises(BotLabError, match="project physics_hz must be a positive integer"):
+            session.declare_project("Test", 50, value, {})
+
+
 def test_declare_project_rejects_unknown_parameter_fields(session):
     session.declare_resource(
         "robot", "Robot", "assets/robot/scene.xml", None, None,

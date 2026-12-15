@@ -2646,6 +2646,69 @@ class BadInputTest(ReleasesCommandNodes):
             self.value("obs-commands", node_data), [0.25, -0.5], atol=1e-7
         )
 
+    def test_headless_interactive_modes_use_explicit_neutral_input_state(self):
+        # 交互模式按节点 id 跟踪输入状态（与浏览器一致）：显式给一个 id。
+        for mode in ("keyboard", "gamepad", "keyboard-gamepad"):
+            with self.subTest(mode=mode):
+                np.testing.assert_allclose(
+                    self.value(
+                        "obs-commands",
+                        {"dim": 3, "commandMode": mode, "values": [0.2, -0.1, 0.3]},
+                        nodeId="cmd-node",
+                    ),
+                    [0.2, -0.1, 0.3],
+                    atol=1e-7,
+                )
+        for mode in (
+            "keyboard-buttons",
+            "gamepad-buttons",
+            "keyboard-gamepad-buttons",
+        ):
+            with self.subTest(mode=mode):
+                np.testing.assert_array_equal(
+                    self.value("obs-commands", {"commandMode": mode}), [0.0]
+                )
+        with self.assertRaises(ValueError) as ctx:
+            self.value("obs-commands", {"dim": 2, "poseVelocityCommand": True})
+        self.assertIn(
+            "poseVelocityCommand requires command dim >= 3",
+            str(ctx.exception),
+        )
+
+    def test_unnamed_axis_mapped_command_rests_at_cmd_min(self):
+        # mappings 形态（离散指令是控制量不是参数）：无名轴 + cmdMin 静息码，
+        # 无按键时向量停在 rest，不落到任何映射值。
+        node_data = {
+            "dim": 1,
+            "parameterNames": [""],
+            "cmdMin": [0.0],
+            "commandMode": "static",
+            "commandEncoding": "mapped",
+            "commandMappings": [{"key": "KeyX", "values": [1.0]}],
+        }
+        from botlab._runtime._observations import _write_command_parameters
+
+        _write_command_parameters(node_data, {"parameters": lambda name: 0.0})
+        np.testing.assert_allclose(
+            self.value("obs-commands", node_data), [0.0], atol=1e-7
+        )
+
+    def test_mapped_encoding_gates_gamepad_buttons_without_a_device(self):
+        # gamepad mappings 的 button 触发器在无手柄的本地输入状态下不激活
+        # （浏览器侧 commandMappingActive 同一 gate），否则 rest 会被第一条
+        # 按钮映射无条件覆盖。
+        node_data = {
+            "dim": 1,
+            "commandEncoding": "mapped",
+            "commandMappings": [
+                {"key": "KeyX", "values": [1.0]},
+                {"button": "A", "values": [2.0]},
+            ],
+        }
+        np.testing.assert_allclose(
+            self.value("obs-commands", node_data), [0.0], atol=1e-7
+        )
+
     def test_mapped_encoding_still_validates_key_gate_shape(self):
         with self.assertRaises(ValueError) as ctx:
             self.value("obs-commands", {
