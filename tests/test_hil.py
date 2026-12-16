@@ -259,6 +259,14 @@ def test_builtin_ort_configures_optional_xnnpack_provider(monkeypatch):
     class SessionOptions:
         intra_op_num_threads = None
         inter_op_num_threads = None
+        execution_mode = None
+        graph_optimization_level = None
+
+        def __init__(self):
+            self.configs = {}
+
+        def add_session_config_entry(self, key, value):
+            self.configs[key] = value
 
     class Input:
         name = "x"
@@ -287,10 +295,12 @@ def test_builtin_ort_configures_optional_xnnpack_provider(monkeypatch):
     fake = types.SimpleNamespace(
         SessionOptions=SessionOptions,
         InferenceSession=Session,
+        ExecutionMode=types.SimpleNamespace(ORT_SEQUENTIAL=0),
+        GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL=99),
         get_available_providers=lambda: ["XnnpackExecutionProvider", "CPUExecutionProvider"],
     )
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
-    backend = create_backend("onnxruntime", {"threads": 3, "provider": "xnnpack"})
+    backend = create_backend("onnxruntime", {"threads": 3, "provider": "xnnpack", "io_binding": False})
     assert backend.describe()["provider"] == "XnnpackExecutionProvider"
     assert backend.describe()["intra_op_threads"] == 3
     backend.load(Path(__file__).parent / "assets" / "identity.onnx")
@@ -298,8 +308,9 @@ def test_builtin_ort_configures_optional_xnnpack_provider(monkeypatch):
         ("XnnpackExecutionProvider", {"intra_op_num_threads": 3}),
         "CPUExecutionProvider",
     ]
-    assert created["options"].intra_op_num_threads == 3
+    assert created["options"].intra_op_num_threads == 1
     assert created["options"].inter_op_num_threads == 1
+    assert created["options"].configs["session.intra_op.allow_spinning"] == "0"
 
 
 @pytest.mark.parametrize("message", [b"\x3a\x03\x2a\x01\x68", b"\x3a\xff", b"\x00"])

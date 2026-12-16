@@ -366,7 +366,11 @@ def _validate_backend_options(options) -> None:
 
 
 def _backend_options(options) -> dict:
-    return {"threads": options.ort_threads, "provider": options.ort_provider}
+    return {
+        "threads": options.ort_threads,
+        "provider": options.ort_provider,
+        "allow_spinning": getattr(options, "ort_spinning", False),
+    }
 
 
 def _connect(options) -> int:
@@ -439,7 +443,8 @@ def _install(options) -> int:
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
          "--root", str(root), "--backend", options.backend,
-         "--ort-threads", str(options.ort_threads), "--ort-provider", options.ort_provider],
+         "--ort-threads", str(options.ort_threads), "--ort-provider", options.ort_provider,
+         *(["--ort-spinning"] if getattr(options, "ort_spinning", False) else [])],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
     _report_install(summary)
@@ -485,6 +490,8 @@ def main(argv=None):
                             help="ONNX Runtime intra-op threads (default: 2)")
         parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
                             help="ONNX Runtime execution provider (default: cpu)")
+        parser.add_argument("--ort-spinning", action="store_true", default=False,
+                            help="Allow ORT intra-op threads to busy-spin between runs (default: off to avoid starving sshd/gateway/agent)")
         parser.add_argument("--retry-interval", type=float, default=5.0,
                             help="seconds between gateway reconnection attempts; a normal "
                                  "coordinator release redials immediately; 0 exits on loss")
@@ -509,6 +516,8 @@ def main(argv=None):
                                 help="ONNX Runtime intra-op threads (default: 2)")
             parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
                                 help="ONNX Runtime execution provider (default: cpu)")
+            parser.add_argument("--ort-spinning", action="store_true", default=False,
+                                help="Allow ORT intra-op threads to busy-spin between runs (default: off)")
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
@@ -538,6 +547,8 @@ def main(argv=None):
                         help="ONNX Runtime intra-op threads (default: 2)")
     parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
                         help="ONNX Runtime execution provider (default: cpu)")
+    parser.add_argument("--ort-spinning", action="store_true", default=False,
+                        help="Allow ORT intra-op threads to busy-spin between runs (default: off)")
     options = parser.parse_args(argv)
     try:
         _validate_backend_options(options)
