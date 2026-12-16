@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 from .backends import create_backend
-from .protocol import HilError
+from .protocol import TIMING, HilError
 
 
 def _serve(connection, backend_name):
@@ -19,13 +19,19 @@ def _serve(connection, backend_name):
         while True:
             op, args = connection.recv()
             try:
+                response = None
                 if op == "load":
                     handle, inputs, outputs = backend.load(Path(args[0]))
                     identity = max(handles, default=0) + 1
                     handles[identity] = handle
                     value = identity, inputs, outputs
                 elif op == "infer":
-                    value = backend.infer(handles[args[0]], args[1])
+                    if TIMING and callable(getattr(backend, "infer_timed", None)):
+                        timing = {}
+                        value = backend.infer_timed(handles[args[0]], args[1], timing)
+                        response = {"ok": True, "value": value, "timing": timing}
+                    else:
+                        value = backend.infer(handles[args[0]], args[1])
                 elif op == "close":
                     handle = handles.pop(args[0], None)
                     if handle is not None:
@@ -33,7 +39,7 @@ def _serve(connection, backend_name):
                     value = None
                 else:
                     raise HilError("Unknown inference worker operation")
-                connection.send({"ok": True, "value": value})
+                connection.send(response if response is not None else {"ok": True, "value": value})
             except Exception as exc:
                 connection.send({"ok": False, "error": str(exc) or type(exc).__name__})
     except (EOFError, OSError):
@@ -67,10 +73,10 @@ class WorkerBackend:
     def _read(self, connection, timeout):
         if not connection.poll(timeout):
             raise HilError("Inference worker timed out; its process was terminated")
-        value = connection.recv()
-        if not value.get("ok"):
-            raise HilError(value.get("error") or "Inference worker failed")
-        return value["value"]
+        response = connection.recv()
+        if not response.get("ok"):
+            raise HilError(response.get("error") or "Inference worker failed")
+        return response
 
     def _start(self):
         context = multiprocessing.get_context("spawn")
@@ -81,13 +87,13 @@ class WorkerBackend:
         try:
             process.start()
             child.close()
-            self.metadata = self._read(parent, self.load_timeout)
+            self.metadata = self._read(parent, self.load_timeout)["value"]
         except Exception:
             child.close()
             self.reset()
             raise
 
-    def _call(self, op, args, timeout, generation=None):
+    def _call(self, op, args, timeout, generation=None, timing=None):
         with self.lock:
             if generation is not None and generation != self.generation:
                 raise HilError("Inference worker session has been released")
@@ -99,10 +105,12 @@ class WorkerBackend:
             current = self.generation
             try:
                 connection.send((op, args))
-                result = self._read(connection, timeout)
+                response = self._read(connection, timeout)
                 if current != self.generation:
                     raise HilError("Inference worker session has been released")
-                return result
+                if timing is not None and isinstance(response.get("timing"), dict):
+                    timing.update(response["timing"])
+                return response["value"]
             except (OSError, EOFError, TypeError, HilError) as exc:
                 self.reset()
                 raise HilError(str(exc) or "Inference worker disconnected") from exc
@@ -117,6 +125,10 @@ class WorkerBackend:
     def infer(self, handle, inputs):
         generation, identity = handle
         return self._call("infer", [identity, inputs], self.inference_timeout, generation)
+
+    def infer_timed(self, handle, inputs, timing):
+        generation, identity = handle
+        return self._call("infer", [identity, inputs], self.inference_timeout, generation, timing=timing)
 
     def close(self, handle):
         generation, identity = handle

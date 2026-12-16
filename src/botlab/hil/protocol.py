@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import socket
 import struct
+import time
 from urllib.parse import urlsplit
 
 VERSION = 1
+# Opt-in stage timing for the local HIL benchmark (scripts/hil_sim). Off by
+# default: the production hot path keeps its single JSON encode/decode pass.
+TIMING = os.environ.get("BOTLAB_HIL_TIMING") == "1"
 MAX_MODEL_BYTES = 32 * 1024 * 1024
 MAX_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_FRAME_BYTES = 48 * 1024 * 1024
@@ -83,21 +88,43 @@ def _read(sock: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def receive(sock: socket.socket) -> dict:
+def receive(sock: socket.socket, timing: dict | None = None) -> dict:
     size = struct.unpack("!I", _read(sock, 4))[0]
     if not 0 < size <= MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
+    raw = _read(sock, size)
+    if timing is not None:
+        timing["rx"] = time.time()
+        started = time.perf_counter()
     try:
-        result = json.loads(_read(sock, size), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        result = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     except (ValueError, UnicodeError) as exc:
         raise HilError("Malformed HIL JSON") from exc
+    if timing is not None:
+        timing["decode_ms"] = (time.perf_counter() - started) * 1000
     if not isinstance(result, dict) or result.get("version") != VERSION:
         raise HilError("Unsupported HIL protocol version (expected 1)")
     return result
 
 
-def send(sock: socket.socket, value: dict) -> None:
+def send(sock: socket.socket, value: dict, timing: dict | None = None) -> None:
+    if timing is None:
+        payload = json.dumps({**value, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
+        if len(payload) > MAX_FRAME_BYTES:
+            raise HilError("HIL message exceeds the frame limit")
+        sock.sendall(struct.pack("!I", len(payload)) + payload)
+        return
+    # Benchmark-only: serialize once with placeholders for the two values that
+    # are only known after serialization, then patch the same-length tokens.
+    timing["encode_ms"] = 0.0
+    timing["tx"] = 0.0
+    started = time.perf_counter()
     payload = json.dumps({**value, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
+    elapsed = (time.perf_counter() - started) * 1000
+    tx = time.time()
+    timing["encode_ms"], timing["tx"] = elapsed, tx
+    payload = payload.replace(b'"encode_ms":0.0', f'"encode_ms":{elapsed:.6f}'.encode(), 1)
+    payload = payload.replace(b'"tx":0.0', f'"tx":{tx:.6f}'.encode(), 1)
     if len(payload) > MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
     sock.sendall(struct.pack("!I", len(payload)) + payload)

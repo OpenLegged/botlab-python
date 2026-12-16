@@ -6,6 +6,7 @@ returns named tensors. Only explicit --backend module:factory imports plugin cod
 from __future__ import annotations
 
 import importlib
+import time
 from pathlib import Path
 
 from ._onnx import require_embedded_tensors
@@ -41,12 +42,30 @@ class OnnxRuntimeBackend:
             return result
         return session, ports(session.get_inputs()), ports(session.get_outputs())
 
-    def infer(self, handle, inputs):
-        feeds = {name: self.np.asarray(v["data"], dtype=self.np.float32).reshape(v["shape"])
-                 for name, v in inputs.items()}
-        values = handle.run(None, feeds)
+    def _feeds(self, inputs):
+        return {name: self.np.asarray(v["data"], dtype=self.np.float32).reshape(v["shape"])
+                for name, v in inputs.items()}
+
+    def _outputs(self, handle, values):
         return {meta.name: {"dtype": "float32", "shape": list(value.shape), "data": value.ravel().tolist()}
                 for meta, value in zip(handle.get_outputs(), values, strict=True)}
+
+    def infer(self, handle, inputs):
+        feeds = self._feeds(inputs)
+        values = handle.run(None, feeds)
+        return self._outputs(handle, values)
+
+    def infer_timed(self, handle, inputs, timing):
+        started = time.perf_counter()
+        feeds = self._feeds(inputs)
+        unboxed = time.perf_counter()
+        values = handle.run(None, feeds)
+        ran = time.perf_counter()
+        result = self._outputs(handle, values)
+        boxed = time.perf_counter()
+        timing.update(unbox_ms=(unboxed - started) * 1000, run_ms=(ran - unboxed) * 1000,
+                      box_ms=(boxed - ran) * 1000)
+        return result
 
     def close(self, handle):
         pass  # Removing the final handle releases the ORT session.

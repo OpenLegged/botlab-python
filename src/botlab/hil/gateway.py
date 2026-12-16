@@ -27,9 +27,16 @@ import os
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
-from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
+from .protocol import (
+    GATEWAY_LOOPBACK_HOSTS,
+    LEASE_RELEASE_CLOSE_CODE,
+    MAX_FRAME_BYTES,
+    TIMING,
+    HilError,
+)
 
 RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
@@ -52,10 +59,18 @@ class _Agent:
 
 
 class Gateway:
-    def __init__(self, token: str):
+    def __init__(self, token: str, timing_path: str | None = None):
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
+        self.timing = open(timing_path, "a") if timing_path else None
+        self.timing_lock = threading.Lock()
+
+    def record(self, direction, size, rx, done):
+        line = json.dumps({"dir": direction, "bytes": size, "rx": rx, "done": done}) + "\n"
+        with self.timing_lock:
+            self.timing.write(line)
+            self.timing.flush()
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -137,7 +152,10 @@ class Gateway:
                     websocket.close(1008, "agent spoke before pairing")
                     break
                 try:
+                    rx = time.time() if self.timing is not None else 0.0
                     host.send(message)
+                    if self.timing is not None:
+                        self.record("down", len(message), rx, time.time())
                 except Exception:
                     break
         finally:
@@ -181,7 +199,10 @@ class Gateway:
                     websocket.close(1008, "binary frames required")
                     break
                 try:
+                    rx = time.time() if self.timing is not None else 0.0
                     agent.websocket.send(message)
+                    if self.timing is not None:
+                        self.record("up", len(message), rx, time.time())
                 except Exception:
                     break
         finally:
@@ -277,7 +298,8 @@ def main(argv=None) -> int:
     except ImportError as exc:
         raise HilError("The gateway needs the websockets package; install botlab-python[gateway]") from exc
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
-    gateway = Gateway(token)
+    timing_path = os.environ.get("BOTLAB_HIL_GATEWAY_TIMING_FILE") if TIMING else None
+    gateway = Gateway(token, timing_path)
     try:
         server = serve(gateway.handler, options.host, options.port,
                        max_size=MAX_FRAME_BYTES, compression=None,

@@ -84,9 +84,9 @@ class AgentState:
                 self.loaded = self.project_owner = None
             self.store.cancel_stagings(owner)
 
-    def dispatch(self, owner, request):
+    def dispatch(self, owner, request, timing=None):
         if request.get("op") == "infer":
-            return self._infer(owner, request)
+            return self._infer(owner, request, timing)
         with self.lock:
             op = request.get("op")
             if op == "hello":
@@ -178,7 +178,7 @@ class AgentState:
             return self.store.remove(project_id, build_id)
         raise HilError("Unknown project operation")
 
-    def _infer(self, owner, request):
+    def _infer(self, owner, request, timing=None):
         with self.lock:
             if self.owner is not owner or not self.session or request.get("session") != self.session:
                 raise HilError("Stale or inactive HIL session")
@@ -189,18 +189,30 @@ class AgentState:
             if model not in self.models:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
+            validate_started = time.perf_counter() if timing is not None else 0.0
             feed = tensors(request.get("inputs"), inputs)
+            if timing is not None:
+                timing["validate_in_ms"] = (time.perf_counter() - validate_started) * 1000
             self.sequence = seq
             session = self.session
         # Native backend execution must never hold the management lock. The CLI
         # backend is a killable process with a bounded inference deadline.
         started = time.perf_counter()
-        result = self.backend.infer(handle, feed)
+        if timing is not None and callable(getattr(self.backend, "infer_timed", None)):
+            timing["worker"] = {}
+            result = self.backend.infer_timed(handle, feed, timing["worker"])
+        else:
+            result = self.backend.infer(handle, feed)
         elapsed = (time.perf_counter() - started) * 1000
+        if timing is not None:
+            timing["ipc_ms"] = elapsed
         with self.lock:
             if self.session != session or self.owner is not owner:
                 raise HilError("Inference finished after its session was stopped")
+            validate_started = time.perf_counter() if timing is not None else 0.0
             result = tensors(result, outputs)
+            if timing is not None:
+                timing["validate_out_ms"] = (time.perf_counter() - validate_started) * 1000
             self.calls += 1
             return {"session": session, "seq": seq, "outputs": result,
                     "inference_ms": elapsed, "calls": self.calls}
@@ -277,18 +289,24 @@ class AgentServer(socketserver.ThreadingTCPServer):
 
 def serve_stream(state: AgentState, stream) -> None:
     """Run the dispatch loop over any socket-shaped stream (TCP or gateway)."""
+    from .protocol import TIMING
+
     stream.settimeout(120)
     while True:
+        timing = {} if TIMING else None
         try:
-            message = receive(stream)
+            message = receive(stream, timing)
         except TimeoutError:
             # Idle keep-alive: a coordinator may compile for minutes before its
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
         try:
-            result = state.dispatch(stream, message)
-            send(stream, {"ok": True, **result})
+            result = state.dispatch(stream, message, timing)
+            reply = {"ok": True, **result}
+            if timing is not None:
+                reply["timing"] = timing
+            send(stream, reply, timing)
         except Exception as exc:
             # Management ops validate their candidates before touching ownership
             # (selection before lease swap, staging before blob writes), so a
