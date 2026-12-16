@@ -16,10 +16,30 @@ The schedule is bound once at compile: every step keeps its processor and the
 ``(source processor, source slot, target slot)`` links to read inputs from.
 A processor may replace its output buffers, so each step still reads the
 current source slot instead of caching the buffer object.
+
+Plan execution kernels
+----------------------
+
+A kernel is an alternative executor of the built-in node types (typically
+native). Register one with :func:`register_plan_kernel`; every plan compiled
+afterwards is described (:mod:`botlab._runtime._plan_description`) and handed
+to it. A kernel that takes the plan returns a runner that ``step`` uses; one
+that declines — returns ``None`` or raises :class:`PlanKernelUnsupported` —
+leaves the plan to Python, and ``PlanExecutor.kernel`` says so with the
+reason. Nothing declines silently: a caller that needs a kernel reads
+``executor.kernel.accelerated`` and fails when it is False.
 """
 
 import re
 from contextlib import contextmanager
+from dataclasses import replace
+
+from ._plan_description import (
+    PLAN_DESCRIPTION_VERSION,
+    PlanDescription,
+    PlanLink,
+    describe_step,
+)
 
 SIGNAL_SEND_NODE_TYPE = "proc-signal-send"
 SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
@@ -170,6 +190,92 @@ def _output_execution_key(node_id, slot):
     return node_id if slot == 0 else f"{node_id}_out-{slot}"
 
 
+class PlanKernelUnsupported(Exception):
+    """A registered plan kernel cannot execute the description it was given.
+
+    ``reason`` is reported to the caller through ``PlanExecutor.kernel``:
+    an unsupported description version, an operation the kernel does not
+    implement, a parameter outside what it can take over."""
+
+
+class PlanKernel:
+    """The protocol of a plan execution kernel (duck-typed; not imported).
+
+    ``name`` identifies it in reports. ``compile(description)`` receives the
+    :class:`botlab._runtime._plan_description.PlanDescription` of a compiled
+    plan and returns a *runner* — an object whose ``run(frame,
+    execution_data)`` has the contract of ``PlanExecutor.step`` and whose
+    optional ``dispose()`` is called with the executor — or ``None`` to leave
+    this plan to Python. It raises :class:`PlanKernelUnsupported` to decline
+    with a reason. The kernel checks ``description.version`` first.
+
+    A runner reads inputs through the steps' ``links`` (the current source
+    buffers, every step) and writes through the processors' own output
+    buffers, so the rest of the runtime — observations filled into them,
+    outputs read from them, ``execution_data`` keys, ``reset()`` — sees the
+    same state as the Python executor. Before it relies on a step's
+    ``operation`` it rechecks ``step.still_described()`` and falls back to
+    ``step.run(inputs, frame)`` for a step that changed.
+    """
+
+
+_KERNEL = None
+
+
+def register_plan_kernel(kernel):
+    """Install the process-wide plan execution kernel (``None`` removes it).
+
+    Plans compiled from now on are handed to it; plans compiled before keep
+    running the way they were built. The kernel is checked: it must be
+    named and callable-compiling, so a broken registration fails here rather
+    than leaving every plan on Python without a word.
+    """
+    global _KERNEL
+    if kernel is not None:
+        if not isinstance(getattr(kernel, "name", None), str) or not kernel.name:
+            raise TypeError("[botlab] a plan kernel needs a non-empty 'name'")
+        if not callable(getattr(kernel, "compile", None)):
+            raise TypeError("[botlab] a plan kernel needs a callable 'compile(description)'")
+    _KERNEL = kernel
+
+
+def registered_plan_kernel():
+    """The kernel registered with :func:`register_plan_kernel`, or None."""
+    return _KERNEL
+
+
+class KernelBinding:
+    """How a plan is executed: by the registered kernel, or by Python with
+    the reason the kernel did not take it."""
+
+    def __init__(self, accelerated, reason, description, kernel=None):
+        self.accelerated = accelerated
+        self.reason = reason
+        self.description = description
+        self.kernel = kernel
+
+    def __repr__(self):
+        state = "kernel" if self.accelerated else "python"
+        return f"<KernelBinding {state} reason={self.reason!r}>"
+
+
+def _describe_schedule(steps):
+    """Describe ``(node_id, kind, processor, links, inputs)`` steps, links
+    pointing at the description of the step they read from."""
+    described = [
+        describe_step(index, node_id, kind, processor, (), len(inputs))
+        for index, (node_id, kind, processor, _links, inputs) in enumerate(steps)
+    ]
+    by_processor = {id(step.processor): step for step in described}
+    return tuple(
+        replace(step, links=tuple(
+            PlanLink(by_processor[id(source)], source_slot, target_slot)
+            for source, source_slot, target_slot in links
+        ))
+        for step, (_node_id, _kind, _processor, links, _inputs) in zip(described, steps, strict=True)
+    )
+
+
 class PlanExecutor:
     """Compiles a plan once and executes it across control steps."""
 
@@ -179,6 +285,10 @@ class PlanExecutor:
         # ``(node_id, kind, processor, links, inputs)`` in execution order;
         # ``links`` are ``(source processor, source slot, target slot)``.
         self._steps = ()
+        # The description of every step, made once at compile.
+        self._descriptions = ()
+        self._kernel_plan = None
+        self._kernel_binding = KernelBinding(False, "plan not compiled yet", None)
         self._id_to_index = {}
         self._observation_bindings = []
 
@@ -186,6 +296,47 @@ class PlanExecutor:
     def observation_bindings(self):
         """Mirror of the engine's observation bindings (fill each step)."""
         return self._observation_bindings
+
+    @property
+    def kernel(self):
+        """The :class:`KernelBinding` of this plan: whether the registered
+        kernel executes it, and if not, why."""
+        return self._kernel_binding
+
+    @property
+    def description(self):
+        """The :class:`PlanDescription` of the schedule that runs now (the
+        whole plan, or the reduced one inside ``available_metrics``)."""
+        if not self._descriptions:
+            return PlanDescription(PLAN_DESCRIPTION_VERSION, ())
+        described = {id(step.processor): step for step in self._descriptions}
+        return PlanDescription(
+            PLAN_DESCRIPTION_VERSION,
+            tuple(described[id(step[2])] for step in self._steps),
+        )
+
+    def _bind_kernel(self):
+        """Hand the schedule that runs now to the registered kernel."""
+        kernel = registered_plan_kernel()
+        self._kernel_plan = None
+        if kernel is None:
+            self._kernel_binding = KernelBinding(False, "no plan kernel registered", None)
+            return
+        description = self.description
+        try:
+            runner = kernel.compile(description)
+        except PlanKernelUnsupported as error:
+            self._kernel_binding = KernelBinding(False, f"{kernel.name}: {error}", description)
+            return
+        if runner is None:
+            self._kernel_binding = KernelBinding(False, f"{kernel.name} declined the plan", description)
+            return
+        if not callable(getattr(runner, "run", None)):
+            raise TypeError(
+                f"[botlab] plan kernel {kernel.name!r} returned a runner without a callable run()"
+            )
+        self._kernel_plan = runner
+        self._kernel_binding = KernelBinding(True, None, description, kernel.name)
 
     def compile(self, nodes, edges, observed_node_ids=()):
         steps = []
@@ -299,6 +450,8 @@ class PlanExecutor:
             # An in-flight call owns this schedule even if a callback disposes
             # the executor. Only the input lists and processor state can change.
             self._steps = tuple(steps)
+            self._descriptions = _describe_schedule(self._steps)
+            self._bind_kernel()
         except Exception:
             try:
                 self.dispose()
@@ -344,16 +497,20 @@ class PlanExecutor:
             yield needed
             return
 
-        saved = self._steps, self._observation_bindings
-        indices = [i for i, step in enumerate(self._steps) if id(step[2]) in needed]
-        self._steps = tuple(self._steps[i] for i in indices)
+        saved = (self._steps, self._observation_bindings,
+                 self._kernel_plan, self._kernel_binding)
+        self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
         self._observation_bindings = [
             b for b in self._observation_bindings if id(b["processor"]) in needed
         ]
         try:
+            # The reduced schedule is described and bound again: a kernel's
+            # plan covers exactly the steps that run.
+            self._bind_kernel()
             yield needed
         finally:
-            self._steps, self._observation_bindings = saved
+            (self._steps, self._observation_bindings,
+             self._kernel_plan, self._kernel_binding) = saved
 
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.
@@ -362,6 +519,8 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
+        if self._kernel_plan is not None:
+            return self._kernel_plan.run(frame, execution_data)
         for node_id, kind, processor, links, inputs in self._steps:
             if not links:
                 inputs = []
@@ -399,8 +558,18 @@ class PlanExecutor:
                 except Exception as error:
                     errors.append(error)
 
+        runner, self._kernel_plan = self._kernel_plan, None
+        if runner is not None:
+            dispose = getattr(runner, "dispose", None)
+            if dispose is not None:
+                try:
+                    dispose()
+                except Exception as error:
+                    errors.append(error)
         self._compiled_nodes = []
         self._steps = ()
+        self._descriptions = ()
+        self._kernel_binding = KernelBinding(False, "plan disposed", None)
         self._id_to_index = {}
         self._observation_bindings = []
 

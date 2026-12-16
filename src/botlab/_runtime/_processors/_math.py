@@ -253,6 +253,8 @@ class VectorMathProcessor:
         apply = self._OPERATIONS.get(operation) if isinstance(operation, str) else None
         if apply is None:
             raise _error(label, f"operation must be one of {', '.join(self._OPERATIONS)}")
+        # Kept by name for the plan description (the kernel's opcode).
+        self._operation = operation
         self._apply = apply
         self._left_dim = left
         self._right_dim = right
