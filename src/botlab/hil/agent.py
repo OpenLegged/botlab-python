@@ -26,13 +26,25 @@ from .protocol import (
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
     SHA256,
+    VERSION,
     HilError,
+    Message,
+    decode_tensors,
     gateway_endpoint,
+    pack_tensors,
     ports,
     receive,
     send,
     tensors,
 )
+
+
+class InferReply(dict):
+    """Inference reply header with its ordered binary tensor sections attached."""
+
+    def __init__(self, header: dict, sections: list[bytes]):
+        super().__init__(header)
+        self.sections = sections
 
 
 class AgentState:
@@ -52,7 +64,7 @@ class AgentState:
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
-                "protocol": 1, "calls": self.calls, **self.backend.describe(),
+                "protocol": VERSION, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
                 "loaded": self.loaded,
                 "state": "running" if self.session else "loaded" if self.loaded else "idle"}
@@ -190,7 +202,8 @@ class AgentState:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
             validate_started = time.perf_counter() if timing is not None else 0.0
-            feed = tensors(request.get("inputs"), inputs)
+            raw = request.binary if isinstance(request, Message) else memoryview(b"")
+            feed = decode_tensors(request.get("inputs"), raw, inputs)
             if timing is not None:
                 timing["validate_in_ms"] = (time.perf_counter() - validate_started) * 1000
             self.sequence = seq
@@ -211,11 +224,12 @@ class AgentState:
                 raise HilError("Inference finished after its session was stopped")
             validate_started = time.perf_counter() if timing is not None else 0.0
             result = tensors(result, outputs)
+            descriptors, sections = pack_tensors(result, outputs)
             if timing is not None:
                 timing["validate_out_ms"] = (time.perf_counter() - validate_started) * 1000
             self.calls += 1
-            return {"session": session, "seq": seq, "outputs": result,
-                    "inference_ms": elapsed, "calls": self.calls}
+            return InferReply({"session": session, "seq": seq, "outputs": descriptors,
+                               "inference_ms": elapsed, "calls": self.calls}, sections)
 
     def _blob_get(self, request):
         digest, offset, length = request.get("sha256"), request.get("offset", 0), request.get("length")
@@ -301,12 +315,21 @@ def serve_stream(state: AgentState, stream) -> None:
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        except HilError as exc:
+            # Protocol/version failures are terminal; answer once so a newer
+            # coordinator can surface the actionable upgrade hint.
+            try:
+                send(stream, {"ok": False, "error": str(exc)})
+            except OSError:
+                pass
+            return
         try:
             result = state.dispatch(stream, message, timing)
+            sections = getattr(result, "sections", ())
             reply = {"ok": True, **result}
             if timing is not None:
                 reply["timing"] = timing
-            send(stream, reply, timing)
+            send(stream, reply, timing, sections)
         except Exception as exc:
             # Management ops validate their candidates before touching ownership
             # (selection before lease swap, staging before blob writes), so a
@@ -335,6 +358,15 @@ class AgentHandler(socketserver.BaseRequestHandler):
             self.server.state.disconnect(self.request)
 
 
+def _validate_backend_options(options) -> None:
+    if type(options.ort_threads) is not int or not 1 <= options.ort_threads <= 64:
+        raise HilError("--ort-threads must be an integer between 1 and 64")
+
+
+def _backend_options(options) -> dict:
+    return {"threads": options.ort_threads, "provider": options.ort_provider}
+
+
 def _connect(options) -> int:
     """Resident outbound mode: dial the gateway and serve frames over WebSocket."""
     from .worker import WorkerBackend
@@ -342,7 +374,8 @@ def _connect(options) -> int:
 
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
@@ -403,7 +436,8 @@ def _install(options) -> int:
         _agent_unit(root), f"BotLab HIL gateway agent ({options.device})",
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
-         "--root", str(root), "--backend", options.backend],
+         "--root", str(root), "--backend", options.backend,
+         "--ort-threads", str(options.ort_threads), "--ort-provider", options.ort_provider],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
     _report_install(summary)
@@ -445,12 +479,17 @@ def main(argv=None):
         parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
         parser.add_argument("--inference-timeout", type=float, default=3.0,
                             help="Backend inference deadline in seconds")
+        parser.add_argument("--ort-threads", type=int, default=2,
+                            help="ONNX Runtime intra-op threads (default: 2)")
+        parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
+                            help="ONNX Runtime execution provider (default: cpu)")
         parser.add_argument("--retry-interval", type=float, default=5.0,
                             help="seconds between gateway reconnection attempts; a normal "
                                  "coordinator release redials immediately; 0 exits on loss")
         options = parser.parse_args(argv[1:])
         try:
             options.gateway = gateway_endpoint(options.gateway)
+            _validate_backend_options(options)
         except HilError as exc:
             print(f"botlab-agent connect: {exc}", file=sys.stderr)
             return 1
@@ -464,6 +503,10 @@ def main(argv=None):
             parser.add_argument("--gateway", required=True, help="ws:// gateway origin (loopback only)")
             parser.add_argument("--device", required=True, help="device ID to register as")
             parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+            parser.add_argument("--ort-threads", type=int, default=2,
+                                help="ONNX Runtime intra-op threads (default: 2)")
+            parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
+                                help="ONNX Runtime execution provider (default: cpu)")
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
@@ -471,6 +514,10 @@ def main(argv=None):
                             help="Agent and project storage root (keys the unit name)")
         options = parser.parse_args(argv[1:])
         try:
+            if install:
+                _validate_backend_options(options)
+            else:
+                options.ort_threads, options.ort_provider = 2, "cpu"
             return (_install if install else _uninstall)(options)
         except HilError as exc:
             print(f"botlab-agent {argv[0]}: {exc}", file=sys.stderr)
@@ -485,11 +532,20 @@ def main(argv=None):
     parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
     parser.add_argument("--inference-timeout", type=float, default=3.0,
                         help="Backend inference deadline in seconds")
+    parser.add_argument("--ort-threads", type=int, default=2,
+                        help="ONNX Runtime intra-op threads (default: 2)")
+    parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
+                        help="ONNX Runtime execution provider (default: cpu)")
     options = parser.parse_args(argv)
+    try:
+        _validate_backend_options(options)
+    except HilError as exc:
+        parser.error(str(exc))
     from .worker import WorkerBackend
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     with AgentServer((options.host, options.port), state) as server:
         print(f"BotLab HIL agent: {options.host}:{server.server_address[1]} ({options.backend})", flush=True)
         try:

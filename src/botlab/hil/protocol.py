@@ -1,6 +1,16 @@
-"""BotLab HIL v1: bounded length-framed JSON and float32 tensor contracts."""
+"""BotLab HIL v2: length-framed JSON plus KServe/Triton binary tensors.
+
+Wire messages are a big-endian u32 frame length followed by a JSON object
+(`version` injected by `send`) and, for inference, the Open Inference Protocol
+v2 binary tensor data extension: each tensor is a descriptor carrying
+`datatype: "FP32"`, `shape` and `parameters.binary_data_size`, with the raw
+little-endian float32 bytes appended after the JSON header in descriptor order.
+The header is padded with spaces to a 4-byte boundary so clients can view the
+binary sections without copying. No inline JSON tensor `data` is accepted.
+"""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -10,15 +20,20 @@ import struct
 import time
 from urllib.parse import urlsplit
 
-VERSION = 1
+VERSION = 2
 # Opt-in stage timing for the local HIL benchmark (scripts/hil_sim). Off by
-# default: the production hot path keeps its single JSON encode/decode pass.
+# default: the production hot path keeps its single encode/decode pass.
 TIMING = os.environ.get("BOTLAB_HIL_TIMING") == "1"
 MAX_MODEL_BYTES = 32 * 1024 * 1024
 MAX_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_FRAME_BYTES = 48 * 1024 * 1024
 MAX_TENSOR_ELEMENTS = 1_000_000
+MAX_TENSOR_RANK = 16
+MAX_PORTS = 128
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+DATATYPE = "FP32"
+FLOAT32_MAX = 3.4028234663852886e38
+UPGRADE_HINT = "请升级板端 botlab-python / 刷新页面"
 # Gateway→agent lease signal: the agent channel closes with this code when the
 # coordinator disconnects normally, so the resident agent redials at once —
 # the retry interval only guards against hammering a gateway that is down.
@@ -36,12 +51,30 @@ class HilError(ValueError):
         self.password_attempted = password_attempted
 
 
+class Message(dict):
+    """Decoded JSON header plus the trailing binary tensor section (zero-copy)."""
+
+    def __init__(self, header: dict, binary: memoryview | None = None):
+        super().__init__(header)
+        self.binary = binary if binary is not None else memoryview(b"")
+
+    def __deepcopy__(self, memo):
+        # The binary view is a borrowed buffer; operation snapshots only need
+        # the JSON header as a plain dict.
+        return copy.deepcopy(dict(self), memo)
+
+
 def error_details(error) -> dict:
     """Only public recovery metadata; never expose credentials or exception internals."""
     if isinstance(error, HilError) and error.error_code == "ssh_auth_required":
         return {"error_code": error.error_code, "target_id": error.target_id,
                 "password_attempted": error.password_attempted is True}
     return {}
+
+
+def version_error(version) -> HilError:
+    return HilError(
+        f"Unsupported HIL protocol version {version!r} (expected {VERSION}): {UPGRADE_HINT}")
 
 
 def endpoint_address(endpoint: str) -> tuple[str, int]:
@@ -88,67 +121,153 @@ def _read(sock: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def receive(sock: socket.socket, timing: dict | None = None) -> dict:
+def _json_end(body: bytes) -> int:
+    """Return the end offset of the leading JSON object, or raise HilError."""
+    if not body or body[0] != 0x7B:
+        raise HilError("Malformed HIL JSON")
+    depth = 0
+    in_string = False
+    escaped = False
+    for index, byte in enumerate(body):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte == 0x7B:
+            depth += 1
+        elif byte == 0x7D:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    raise HilError("Malformed HIL JSON")
+
+
+def _decode(body: bytes, timing: dict | None = None) -> Message:
+    if timing is not None:
+        started = time.perf_counter()
+    try:
+        end = _json_end(body)
+        header = json.loads(
+            body[:end].decode("utf-8"),
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError()),
+        )
+    except HilError:
+        raise
+    except (ValueError, UnicodeError) as exc:
+        raise HilError("Malformed HIL JSON") from exc
+    if not isinstance(header, dict):
+        raise HilError("Malformed HIL JSON")
+    if header.get("version") != VERSION:
+        raise version_error(header.get("version"))
+    start = end
+    if end < len(body):
+        while start % 4 and start < len(body) and body[start] == 0x20:
+            start += 1
+        if start % 4:
+            raise HilError("Binary HIL header is not padded to 4 bytes")
+    if timing is not None:
+        timing["decode_ms"] = (time.perf_counter() - started) * 1000
+    raw = memoryview(body)[start:] if start < len(body) else memoryview(b"")
+    return Message(header, raw)
+
+
+def receive(sock: socket.socket, timing: dict | None = None) -> Message:
     size = struct.unpack("!I", _read(sock, 4))[0]
     if not 0 < size <= MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
-    raw = _read(sock, size)
+    body = _read(sock, size)
     if timing is not None:
         timing["rx"] = time.time()
-        started = time.perf_counter()
-    try:
-        result = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-    except (ValueError, UnicodeError) as exc:
-        raise HilError("Malformed HIL JSON") from exc
-    if timing is not None:
-        timing["decode_ms"] = (time.perf_counter() - started) * 1000
-    if not isinstance(result, dict) or result.get("version") != VERSION:
-        raise HilError("Unsupported HIL protocol version (expected 1)")
-    return result
+    return _decode(body, timing)
 
 
-def send(sock: socket.socket, value: dict, timing: dict | None = None) -> None:
+def _serialize(value: dict, timing: dict | None) -> bytes:
     if timing is None:
-        payload = json.dumps({**value, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
-        if len(payload) > MAX_FRAME_BYTES:
-            raise HilError("HIL message exceeds the frame limit")
-        sock.sendall(struct.pack("!I", len(payload)) + payload)
-        return
-    # Benchmark-only: serialize once with placeholders for the two values that
-    # are only known after serialization, then patch the same-length tokens.
+        return json.dumps({**value, "version": VERSION}, allow_nan=False,
+                          separators=(",", ":")).encode()
     timing["encode_ms"] = 0.0
     timing["tx"] = 0.0
     started = time.perf_counter()
-    payload = json.dumps({**value, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
+    header = json.dumps({**value, "version": VERSION}, allow_nan=False,
+                        separators=(",", ":")).encode()
     elapsed = (time.perf_counter() - started) * 1000
     tx = time.time()
     timing["encode_ms"], timing["tx"] = elapsed, tx
-    payload = payload.replace(b'"encode_ms":0.0', f'"encode_ms":{elapsed:.6f}'.encode(), 1)
-    payload = payload.replace(b'"tx":0.0', f'"tx":{tx:.6f}'.encode(), 1)
-    if len(payload) > MAX_FRAME_BYTES:
+    header = header.replace(b'"encode_ms":0.0', f'"encode_ms":{elapsed:.6f}'.encode(), 1)
+    return header.replace(b'"tx":0.0', f'"tx":{tx:.6f}'.encode(), 1)
+
+
+def send(sock: socket.socket, value: dict, timing: dict | None = None,
+         sections: list[bytes] | tuple[bytes, ...] = ()) -> None:
+    header = _serialize(value, timing)
+    if sections:
+        header += b" " * ((-len(header)) % 4)
+    body_size = len(header) + sum(len(section) for section in sections)
+    if body_size > MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
-    sock.sendall(struct.pack("!I", len(payload)) + payload)
+    if sections:
+        sock.sendall(struct.pack("!I", body_size) + header + b"".join(sections))
+    else:
+        sock.sendall(struct.pack("!I", body_size) + header)
 
 
-def tensor(value: object, spec: dict | None = None) -> dict:
-    if not isinstance(value, dict) or value.get("dtype") != "float32":
-        raise HilError("HIL v1 accepts float32 tensors only")
-    shape, data = value.get("shape"), value.get("data")
-    if not isinstance(shape, list) or len(shape) > 16 or any(type(n) is not int or n < 0 for n in shape):
-        raise HilError("Tensor shape must contain non-negative integer dimensions")
+def _np():
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise HilError("Install numpy on the target to use HIL inference") from exc
+    return np
+
+
+def shape_elements(shape: object) -> int:
+    if (not isinstance(shape, list) or len(shape) > MAX_TENSOR_RANK
+            or any(type(n) is not int or n <= 0 for n in shape)):
+        raise HilError("HIL requires static, positive tensor dimensions")
     size = math.prod(shape)
-    if size > MAX_TENSOR_ELEMENTS or not isinstance(data, list) or len(data) != size:
+    if size > MAX_TENSOR_ELEMENTS:
         raise HilError("Tensor data length does not match shape or exceeds limit")
-    if any(type(n) not in (int, float) or abs(n) > 3.4028234663852886e38 or not math.isfinite(n) for n in data):
-        raise HilError("Tensor values must be finite float32 numbers")
-    if spec:
-        expected = spec["shape"]
-        if spec["dtype"] != "float32" or len(shape) != len(expected) or any(
-            isinstance(n, int) and n >= 0 and n != actual
-            for n, actual in zip(expected, shape, strict=True)
-        ):
-            raise HilError(f"Tensor shape does not match port {spec['name']}: expected {expected}, got {shape}")
-    return {"dtype": "float32", "shape": shape, "data": data}
+    return size
+
+
+def _check_spec(shape: list[int], spec: dict | None) -> None:
+    if not spec:
+        return
+    expected = spec["shape"]
+    if spec["dtype"] != "float32" or len(shape) != len(expected) or any(
+        isinstance(n, int) and n >= 0 and n != actual
+        for n, actual in zip(expected, shape, strict=True)
+    ):
+        raise HilError(f"Tensor shape does not match port {spec['name']}: expected {expected}, got {shape}")
+
+
+def tensor(value: object, spec: dict | None = None):
+    """Validate one tensor value (ndarray or Python sequence) as finite float32."""
+    np = _np()
+    if isinstance(value, np.ndarray):
+        if value.dtype != np.float32:
+            raise HilError("HIL v2 accepts float32 tensors only")
+        if not np.isfinite(value).all():
+            raise HilError("Tensor values must be finite float32 numbers")
+        result = value
+    else:
+        try:
+            raw = np.asarray(value)
+        except (ValueError, TypeError) as exc:
+            raise HilError("Tensor values must be a numeric float32 array") from exc
+        if raw.dtype.kind not in "if":
+            raise HilError("Tensor values must be finite float32 numbers")
+        wide = raw.astype(np.float64, copy=False)
+        if not np.isfinite(wide).all() or bool((np.abs(wide) > FLOAT32_MAX).any()):
+            raise HilError("Tensor values must be finite float32 numbers")
+        result = wide.astype(np.float32)
+    shape_elements(list(result.shape))
+    _check_spec(list(result.shape), spec)
+    return result
 
 
 def tensors(values: object, specs: list[dict]) -> dict:
@@ -157,9 +276,84 @@ def tensors(values: object, specs: list[dict]) -> dict:
     return {spec["name"]: tensor(values[spec["name"]], spec) for spec in specs}
 
 
+def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], int, int]:
+    if not isinstance(tensor_obj, dict) or "data" in tensor_obj:
+        raise HilError("HIL v2 tensors use the KServe binary_data_size extension only")
+    if set(tensor_obj) != {"name", "shape", "datatype", "parameters"}:
+        raise HilError("HIL tensor descriptor must carry name, shape, datatype and parameters")
+    name, shape, datatype = tensor_obj["name"], tensor_obj["shape"], tensor_obj["datatype"]
+    if not isinstance(name, str) or not name:
+        raise HilError("Tensor descriptor requires a non-empty name")
+    if datatype != DATATYPE:
+        raise HilError("HIL v2 accepts FP32 tensors only")
+    count = shape_elements(shape)
+    _check_spec(shape, spec)
+    parameters = tensor_obj["parameters"]
+    if (not isinstance(parameters, dict) or set(parameters) != {"binary_data_size"}
+            or type(parameters["binary_data_size"]) is not int):
+        raise HilError("HIL tensor descriptor requires parameters.binary_data_size")
+    size = parameters["binary_data_size"]
+    if size != 4 * count:
+        raise HilError("Tensor binary_data_size does not match its shape")
+    return name, shape, count, size
+
+
+def decode_tensors(descriptors: object, raw: memoryview | bytes, specs: list[dict]) -> dict:
+    """Decode KServe binary tensor descriptors + trailing raw bytes into ndarrays."""
+    np = _np()
+    if not isinstance(descriptors, list) or len(descriptors) != len(specs):
+        raise HilError("HIL inference tensors must match the model ports")
+    expected = {spec["name"]: spec for spec in specs}
+    seen = set()
+    offset = 0
+    raw_view = memoryview(raw)
+    result = {}
+    for item in descriptors:
+        name, shape, count, size = _descriptor(item, expected.get(item.get("name") if isinstance(item, dict) else None))
+        spec = expected.get(name)
+        if spec is None:
+            raise HilError("Tensor names do not match the model ports")
+        if name in seen:
+            raise HilError("Model port names must be nonempty and unique")
+        seen.add(name)
+        if offset + size > len(raw_view):
+            raise HilError("Tensor binary data length does not match shape or payload")
+        try:
+            values = np.frombuffer(raw_view, dtype="<f4", count=count, offset=offset).reshape(shape)
+        except (ValueError, TypeError) as exc:
+            raise HilError("Tensor binary data does not match its shape") from exc
+        if not np.isfinite(values).all():
+            raise HilError("Tensor values must be finite float32 numbers")
+        result[name] = values.astype(np.float32, copy=False)
+        offset += size
+    if offset != len(raw_view):
+        raise HilError("Tensor binary data length does not match shape or payload")
+    return result
+
+
+def pack_tensors(values: dict, specs: list[dict]) -> tuple[list[dict], list[bytes]]:
+    """Build KServe descriptors + ordered raw sections from already validated ndarrays."""
+    np = _np()
+    descriptors, sections = [], []
+    for spec in specs:
+        array = values[spec["name"]]
+        section = np.ascontiguousarray(array, dtype="<f4").tobytes(order="C")
+        descriptors.append({
+            "name": spec["name"], "shape": list(array.shape), "datatype": DATATYPE,
+            "parameters": {"binary_data_size": len(section)},
+        })
+        sections.append(section)
+    return descriptors, sections
+
+
+def encode_tensors(values: object, specs: list[dict]) -> tuple[list[dict], list[bytes]]:
+    """Validate named ndarrays and build KServe descriptors + ordered raw sections."""
+    return pack_tensors(tensors(values, specs), specs)
+
+
 def ports(value: object) -> list[dict]:
     """Validate backend-provided metadata before exposing it to consumers."""
-    if not isinstance(value, list) or not value or len(value) > 128:
+    if not isinstance(value, list) or not value or len(value) > MAX_PORTS:
         raise HilError("Models require 1–128 named ports")
     names = set()
     for spec in value:
@@ -169,8 +363,8 @@ def ports(value: object) -> list[dict]:
         if not isinstance(name, str) or not name or len(name) > 1024 or name in names:
             raise HilError("Model port names must be nonempty and unique")
         names.add(name)
-        if spec.get("dtype") != "float32" or not isinstance(shape, list) or len(shape) > 16:
-            raise HilError("HIL v1 requires float32 ports with valid shapes")
+        if spec.get("dtype") != "float32" or not isinstance(shape, list) or len(shape) > MAX_TENSOR_RANK:
+            raise HilError("HIL v2 requires float32 ports with valid shapes")
         if any(not (n is None or type(n) is int and n >= 0 or isinstance(n, str)) for n in shape):
             raise HilError("Invalid model port dimension")
     return value

@@ -1,17 +1,13 @@
-"""HIL latency benchmark client: a Python stand-in for the browser coordinator.
+"""HIL v2 latency benchmark client: a Python stand-in for the browser coordinator.
 
 Drives the production inference path with real template ONNX models —
 SSH local forward -> botlab-hil-gateway -> agent -> inference worker — and
 records per-request stage timings. The client-side codec mirrors BotLab
 `src/domain/hil/hilWire.ts` step by step (same bytes on the wire, same
-validation steps), so its encode/decode figures stand in for the browser main
-thread; see scripts/hil_sim/README.md for what they do and do not prove.
-
-  --client old   v1 JSON tensors only, never announces an encoding: the
-                 browser build before tensor-encoding negotiation.
-  --client new   negotiates: binary float32 frames when the agent's hello
-                 advertises `capabilities.tensorEncoding`, announced in start;
-                 v1 JSON otherwise, exactly like talking to an older agent.
+validation steps): the browser main thread builds KServe/Triton v2 binary
+tensor descriptors, appends raw little-endian float32 sections and decodes
+replies into zero-copy Float32Array views. See scripts/hil_sim/README.md for
+what these numbers do and do not prove.
 """
 from __future__ import annotations
 
@@ -27,14 +23,19 @@ import time
 from array import array
 from pathlib import Path
 
-from botlab.hil.protocol import MAX_FRAME_BYTES, VERSION, HilError, receive, send
+from botlab.hil.protocol import (
+    MAX_FRAME_BYTES,
+    MAX_TENSOR_ELEMENTS,
+    MAX_TENSOR_RANK,
+    UPGRADE_HINT,
+    VERSION,
+    HilError,
+    receive,
+    send,
+)
 from botlab.hil.wsstream import connect_gateway
 
-# Binary tensor frame layout (mirrors protocol.py / hilWire.ts): big-endian
-# u32 total length, u8 tag, u32 header length, JSON header padded with spaces
-# so the raw little-endian float32 sections start 4-byte aligned.
-BINARY_TAG = 0
-BINARY_HEADER_OFFSET = 9
+DATATYPE = "FP32"
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -42,30 +43,115 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
 
-def check_list_tensor(data: list) -> None:
-    """Element rule of hilWire.validateTensor for JSON tensors."""
-    try:
-        array("f", data)  # rejects non-numbers and float32 overflow (Math.fround)
-    except (TypeError, OverflowError) as exc:
-        raise HilError("HIL tensor values must be finite float32 numbers") from exc
-    if not all(map(math.isfinite, data)):
+def shape_size(shape: list) -> int:
+    if (not isinstance(shape, list) or len(shape) > MAX_TENSOR_RANK
+            or any(type(n) is not int or n <= 0 for n in shape)):
+        raise HilError("HIL requires static, positive tensor dimensions")
+    count = math.prod(shape)
+    if count > MAX_TENSOR_ELEMENTS:
+        raise HilError("HIL tensor is too large")
+    return count
+
+
+def validate_feed(port: dict, shape: list, values: array) -> int:
+    """Mirror hilWire.validateTensor for one browser Float32Array feed."""
+    count = shape_size(port["shape"])
+    if port.get("dtype") != "float32" or shape != port["shape"] or len(values) != count:
+        raise HilError(f"HIL tensor {port['name']!r} does not match its float32 shape/data contract")
+    if not all(map(math.isfinite, values)):
         raise HilError("HIL tensor values must be finite float32 numbers")
+    return count
 
 
-def encode_json(message: dict) -> bytes:
-    payload = json.dumps({**message, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
-    if len(payload) > MAX_FRAME_BYTES:
+def encode_frame(message: dict, sections: list[bytes]) -> bytes:
+    """Mirror hilWire.encodeHilMessage: u32 + padded JSON header + raw sections."""
+    header = json.dumps({**message, "version": VERSION}, allow_nan=False,
+                        separators=(",", ":")).encode()
+    if sections:
+        header += b" " * ((-len(header)) % 4)
+    body_size = len(header) + sum(map(len, sections))
+    if body_size > MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
-    return struct.pack("!I", len(payload)) + payload
+    return struct.pack("!I", body_size) + header + b"".join(sections)
 
 
-def encode_binary(message: dict, sections: list[bytes]) -> bytes:
-    header = json.dumps({**message, "version": VERSION}, allow_nan=False, separators=(",", ":")).encode()
-    header += b" " * (-(BINARY_HEADER_OFFSET + len(header))) % 4
-    total = BINARY_HEADER_OFFSET - 1 + len(header) + sum(map(len, sections))
-    if total > MAX_FRAME_BYTES:
-        raise HilError("HIL message exceeds the frame limit")
-    return struct.pack("!IBI", total, BINARY_TAG, len(header)) + header + b"".join(sections)
+def json_end(body: bytes) -> int:
+    """Mirror hilWire/json scanner: byte offset just past the leading JSON object."""
+    if not body or body[0] != 0x7B:
+        raise HilError("Malformed HIL JSON")
+    depth, in_string, escaped = 0, False, False
+    for index, byte in enumerate(body):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte == 0x7B:
+            depth += 1
+        elif byte == 0x7D:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    raise HilError("Malformed HIL JSON")
+
+
+def decode_frame(body: bytes) -> tuple[dict, memoryview]:
+    end = json_end(body)
+    try:
+        header = json.loads(body[:end])
+    except (ValueError, UnicodeError) as exc:
+        raise HilError("Malformed HIL JSON") from exc
+    if not isinstance(header, dict):
+        raise HilError("Malformed HIL JSON")
+    if header.get("version") != VERSION:
+        raise HilError(
+            f"Unsupported HIL protocol version {header.get('version')!r} "
+            f"(expected {VERSION}): {UPGRADE_HINT}")
+    start = end
+    if end < len(body):
+        while start % 4 and body[start] == 0x20:
+            start += 1
+        if start % 4:
+            raise HilError("Binary HIL header is not padded to 4 bytes")
+    return header, memoryview(body)[start:]
+
+
+def decode_outputs(descriptors: object, raw: memoryview, ports: list[dict]) -> dict[str, memoryview]:
+    """Mirror hilWire.unpackTensors: descriptors + trailing bytes -> Float32Array views."""
+    if not isinstance(descriptors, list) or len(descriptors) != len(ports):
+        raise HilError("HIL inference tensors must match the model ports")
+    expected = {port["name"]: port for port in ports}
+    seen, offset, outputs = set(), 0, {}
+    for item in descriptors:
+        if (not isinstance(item, dict) or set(item) != {"name", "shape", "datatype", "parameters"}
+                or not isinstance(item.get("parameters"), dict)
+                or set(item["parameters"]) != {"binary_data_size"}):
+            raise HilError("HIL inference tensor descriptor is invalid")
+        name, shape, datatype = item["name"], item["shape"], item["datatype"]
+        if (not isinstance(name, str) or name not in expected or name in seen
+                or datatype != DATATYPE or shape != expected[name]["shape"]):
+            raise HilError("HIL inference tensor descriptor is invalid")
+        size = item["parameters"]["binary_data_size"]
+        count = shape_size(shape)
+        if type(size) is not int or size != 4 * count:
+            raise HilError("Tensor binary_data_size does not match its shape")
+        if offset + size > len(raw):
+            raise HilError("Tensor binary data length does not match shape or payload")
+        if offset % 4:
+            raise HilError("Tensor binary section is not 4-byte aligned")
+        values = raw[offset:offset + size].cast("f")
+        if not all(map(math.isfinite, values)):
+            raise HilError("Tensor values must be finite float32 numbers")
+        seen.add(name)
+        outputs[name] = values
+        offset += size
+    if offset != len(raw):
+        raise HilError("Tensor binary data length does not match shape or payload")
+    return outputs
 
 
 def read_frame(stream) -> bytes:
@@ -81,54 +167,6 @@ def read_frame(stream) -> bytes:
     return bytes(body)
 
 
-def decode_json(body: bytes) -> dict:
-    message = json.loads(body)
-    if not isinstance(message, dict) or message.get("version") != VERSION:
-        raise HilError("Unsupported HIL protocol version (expected 1)")
-    return message
-
-
-def decode_binary(body: bytes) -> tuple[dict, memoryview]:
-    if body[0] != BINARY_TAG:
-        raise HilError("Expected a binary tensor frame")
-    header_length = struct.unpack("!I", body[1:BINARY_HEADER_OFFSET])[0]
-    header = json.loads(body[BINARY_HEADER_OFFSET:BINARY_HEADER_OFFSET + header_length])
-    if not isinstance(header, dict) or header.get("version") != VERSION:
-        raise HilError("Unsupported HIL protocol version (expected 1)")
-    start = BINARY_HEADER_OFFSET + header_length
-    if start % 4:
-        raise HilError("Binary tensor sections must start 4-byte aligned")
-    return header, memoryview(body)[start:]
-
-
-def read_outputs_json(message: dict) -> dict[str, array]:
-    outputs = {}
-    for name, tensor in message["outputs"].items():
-        check_list_tensor(tensor["data"])
-        if len(tensor["data"]) != math.prod(tensor["shape"]):
-            raise HilError("HIL tensor data length does not match shape")
-        outputs[name] = array("f", tensor["data"])  # Float32Array.from
-    return outputs
-
-
-def read_outputs_binary(message: dict, raw: memoryview) -> dict[str, array]:
-    outputs = {}
-    for name, tensor in message["outputs"].items():
-        if "data" in tensor or tensor.get("dtype") != "float32":
-            raise HilError("Binary tensor frames reference data by offset")
-        offset, length = tensor["offset"], tensor["length"]
-        size = 4 * math.prod(tensor["shape"])
-        if (type(offset) is not int or type(length) is not int or offset % 4
-                or 4 * length != size or offset + size > len(raw)):
-            raise HilError("Binary tensor section does not match its shape")
-        values = array("f")
-        values.frombytes(raw[offset:offset + size])
-        if not all(map(math.isfinite, values)):
-            raise HilError("HIL tensor values must be finite float32 numbers")
-        outputs[name] = values
-    return outputs
-
-
 def load_model(rpc, session: str, path: Path) -> dict:
     content = path.read_bytes()
     reply = rpc({"op": "load", "session": session, "sha256": hashlib.sha256(content).hexdigest(),
@@ -138,7 +176,7 @@ def load_model(rpc, session: str, path: Path) -> dict:
     return reply
 
 
-def random_feeds(ports: list[dict], variants: int, seed: int) -> list[dict[str, array]]:
+def random_feeds(ports: list[dict], variants: int, seed: int) -> list[dict[str, tuple[list, array]]]:
     """Float32 feeds like the browser's ONNX input tensors: a few variants cycled per request."""
     import random
 
@@ -148,7 +186,7 @@ def random_feeds(ports: list[dict], variants: int, seed: int) -> list[dict[str, 
         feed = {}
         for spec in ports:
             values = array("f", [rng.uniform(-1, 1) for _ in range(math.prod(spec["shape"]))])
-            feed[spec["name"]] = (spec["shape"], values)
+            feed[spec["name"]] = (list(spec["shape"]), values)
         result.append(feed)
     return result
 
@@ -167,22 +205,17 @@ def run(options) -> dict:
         return reply
 
     hello = rpc({"op": "hello"})["device"]
-    capability = (hello.get("capabilities") or {}).get("tensorEncoding")
-    binary = capability == 1
-    if options.encoding == "json":
-        binary = False
-    elif options.encoding == "binary" and not binary:
-        raise HilError("--encoding binary needs an agent advertising capabilities.tensorEncoding")
-    if options.client == "old":
-        start = rpc({"op": "start"})
-    else:
-        start = rpc({"op": "start", "tensorEncoding": 1 if binary else 0})
-    session = start["session"]
+    if hello.get("protocol") != VERSION:
+        raise HilError(
+            f"Unsupported HIL protocol version {hello.get('protocol')!r} "
+            f"(expected {VERSION}): {UPGRADE_HINT}")
+    session = rpc({"op": "start"})["session"]
     models = []
     for path in options.model:
         reply = load_model(rpc, session, path)
         models.append({"path": path, "sha256": reply["sha256"], "inputs": reply["inputs"],
-                       "outputs": reply["outputs"], "feeds": random_feeds(reply["inputs"], 8, len(models))})
+                       "outputs": reply["outputs"],
+                       "feeds": random_feeds(reply["inputs"], 8, len(models))})
     requests, steps = [], []
     sequence = 0
     try:
@@ -191,25 +224,22 @@ def run(options) -> dict:
             for index, model in enumerate(models):
                 feed = model["feeds"][(step + index) % len(model["feeds"])]
                 started = time.perf_counter()
-                # hilWire: Array.from(Float32Array) + validateTensor per input port.
-                tensors = {name: {"dtype": "float32", "shape": shape, "data": list(values)}
-                           for name, (shape, values) in feed.items()}
-                for tensor in tensors.values():
-                    check_list_tensor(tensor["data"])
+                # hilWire.packTensors: validate Float32Array feeds + build descriptors.
+                descriptors, sections, elements = [], [], 0
+                for port in model["inputs"]:
+                    shape, values = feed[port["name"]]
+                    count = validate_feed(port, shape, values)
+                    section = values.tobytes()
+                    descriptors.append({
+                        "name": port["name"], "shape": shape, "datatype": DATATYPE,
+                        "parameters": {"binary_data_size": len(section)},
+                    })
+                    sections.append(section)
+                    elements += count
                 validated = time.perf_counter()
                 message = {"op": "infer", "session": session, "seq": sequence,
-                           "model": model["sha256"], "inputs": tensors}
-                if binary:
-                    sections, packed, offset = [], {}, 0
-                    for name, tensor in tensors.items():
-                        packed[name] = {"dtype": "float32", "shape": tensor["shape"],
-                                        "offset": offset, "length": len(tensor["data"])}
-                        sections.append(feed[name][1].tobytes())
-                        offset += len(sections[-1])
-                    message["inputs"] = packed
-                    frame = encode_binary(message, sections)
-                else:
-                    frame = encode_json(message)
+                           "model": model["sha256"], "inputs": descriptors}
+                frame = encode_frame(message, sections)
                 encoded = time.perf_counter()
                 sent = time.time()
                 sent_perf = time.perf_counter()
@@ -217,12 +247,8 @@ def run(options) -> dict:
                 body = read_frame(stream)
                 received_perf = time.perf_counter()
                 received = time.time()
-                if binary:
-                    reply, raw = decode_binary(body)
-                    outputs = read_outputs_binary(reply, raw)
-                else:
-                    reply = decode_json(body)
-                    outputs = read_outputs_json(reply)
+                reply, raw = decode_frame(body)
+                outputs = decode_outputs(reply.get("outputs"), raw, model["outputs"])
                 if reply.get("ok") is not True:
                     raise HilError(f"Gateway agent rejected the operation: {reply.get('error')}")
                 if reply.get("session") != session or reply.get("seq") != sequence:
@@ -231,8 +257,8 @@ def run(options) -> dict:
                 if step >= options.warmup:
                     requests.append({
                         "step": step - options.warmup, "model": index, "seq": sequence,
-                        "encoding": "binary" if binary else "json",
-                        "elements_in": sum(len(t["data"]) for t in tensors.values()),
+                        "encoding": "kserve-binary",
+                        "elements_in": elements,
                         "bytes_out": len(frame), "bytes_in": len(body) + 4,
                         "sent": sent, "received": received,
                         "validate_in_ms": (validated - started) * 1000,
@@ -254,9 +280,9 @@ def run(options) -> dict:
         finally:
             stream.close()
     result = {
-        "meta": {"endpoint": options.endpoint, "device": options.device, "client": options.client,
-                 "encoding": "binary" if binary else "json", "tensor_encoding_capability": capability,
-                 "agent": hello,                 "models": [{"path": str(m["path"]), "sha256": m["sha256"], "inputs": m["inputs"],
+        "meta": {"endpoint": options.endpoint, "device": options.device,
+                 "encoding": "kserve-binary", "agent": hello,
+                 "models": [{"path": str(m["path"]), "sha256": m["sha256"], "inputs": m["inputs"],
                              "outputs": m["outputs"]} for m in models],
                  "warmup": options.warmup, "steps": options.steps, "label": options.label},
         "requests": requests,
@@ -281,8 +307,6 @@ def main(argv=None) -> int:
     parser.add_argument("--device", required=True)
     parser.add_argument("--model", type=Path, action="append", required=True,
                         help="ONNX file, in control-step order (repeatable)")
-    parser.add_argument("--client", choices=["old", "new"], default="old")
-    parser.add_argument("--encoding", choices=["auto", "json", "binary"], default="auto")
     parser.add_argument("--steps", type=int, default=1000, help="recorded control steps")
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--label", default="")

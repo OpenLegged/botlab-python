@@ -1,6 +1,6 @@
 """Deterministic project builds and atomic, content-addressed target deployments.
 
-The HIL v1 deployment manifest declares the project's resources — models and
+The HIL deployment manifest declares the project's resources — models and
 data assets alike — as content-addressed blobs. Blob bytes live exactly once in
 a shared objects/ store; releases are manifest-only directories. Simulation and
 the Python controller continue to execute on the host.

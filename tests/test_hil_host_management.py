@@ -1414,10 +1414,10 @@ def test_lease_preserved_response_cannot_suppress_other_rpc_failures(management,
     host, agent, api = management
     prepare_loaded_project(api)
     original_dispatch = agent.dispatch
-    def invalid_unload_response(owner, request):
+    def invalid_unload_response(owner, request, timing=None):
         if request["op"] == "projects.unload":
             return {"ok": False, "error": "Unexpected unload failure", "lease_preserved": True}
-        return original_dispatch(owner, request)
+        return original_dispatch(owner, request, timing)
     monkeypatch.setattr(agent, "dispatch", invalid_unload_response)
     with pytest.raises(HilError, match="Unexpected unload failure"):
         host._rpc({"op": "projects.unload"})

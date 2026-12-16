@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from botlab.hil.agent import AgentState, serve_stream
@@ -23,7 +24,16 @@ from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway
 from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
-from botlab.hil.protocol import LEASE_RELEASE_CLOSE_CODE, HilError, gateway_endpoint, receive, send
+from botlab.hil.protocol import (
+    LEASE_RELEASE_CLOSE_CODE,
+    VERSION,
+    HilError,
+    decode_tensors,
+    encode_tensors,
+    gateway_endpoint,
+    receive,
+    send,
+)
 from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
@@ -47,9 +57,7 @@ class EchoBackend:
         return object(), spec, spec
 
     def infer(self, handle, inputs):
-        return {name: {"dtype": "float32", "shape": v["shape"],
-                       "data": [value * 2 for value in v["data"]]}
-                for name, v in inputs.items()}
+        return {name: value * 2 for name, value in inputs.items()}
 
     def close(self, handle):
         pass
@@ -159,6 +167,21 @@ def run_inference(host: HilHost, digest: str, seq: int):
         "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
 
 
+ECHO_PORTS = [{"name": "x", "dtype": "float32", "shape": [2]}]
+
+
+def wire_infer(session: str, digest: str, seq: int, data: list[float]):
+    descriptors, sections = encode_tensors(
+        {"x": np.array(data, dtype=np.float32)}, ECHO_PORTS)
+    return {"op": "infer", "session": session, "seq": seq, "model": digest,
+            "inputs": descriptors}, sections
+
+
+def decode_echo(reply):
+    raw = getattr(reply, "binary", b"")
+    return decode_tensors(reply.get("outputs"), raw, ECHO_PORTS)["x"].tolist()
+
+
 def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketStream:
     return WebSocketStream(ws_connect(
         f"{endpoint}/device/{device}",
@@ -249,7 +272,7 @@ class AgentReplies:
                 if not isinstance(message, bytes):
                     self.done.set()
                     return
-                payload = json.dumps({"ok": True, "version": 1}).encode()
+                payload = json.dumps({"ok": True, "version": VERSION}).encode()
                 raw.send(struct.pack("!I", len(payload)) + payload)
 
         threading.Thread(target=run, daemon=True).start()
@@ -380,9 +403,9 @@ def test_gateway_text_frame_auth(board, gateway):
         send(stream, {"op": "load", "session": session, "sha256": digest,
                       "data": base64.b64encode(content).decode()})
         assert receive(stream)["ok"] is True
-        send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
-        assert receive(stream)["outputs"]["x"]["data"] == [2.0, 5.0]
+        request, sections = wire_infer(session, digest, 0, [1.0, 2.5])
+        send(stream, request, sections=sections)
+        assert decode_echo(receive(stream)) == pytest.approx([2.0, 5.0])
     finally:
         stream.close()
 
@@ -470,9 +493,8 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
             assert receive(stream)["ok"] is True
-            send(stream, {"op": "infer", "session": stale_session, "seq": 99,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [0, 0]}}})
+            request, sections = wire_infer(stale_session, digest, 99, [0, 0])
+            send(stream, request, sections=sections)
             result = receive(stream)
             assert result["ok"] is False and "Stale" in result["error"]
         finally:
@@ -493,10 +515,9 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
             assert receive(stream)["ok"] is True
-            send(stream, {"op": "infer", "session": session, "seq": 0,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1, 1]}}})
-            assert receive(stream)["outputs"]["x"]["data"] == [2.0, 2.0]
+            request, sections = wire_infer(session, digest, 0, [1, 1])
+            send(stream, request, sections=sections)
+            assert decode_echo(receive(stream)) == pytest.approx([2.0, 2.0])
         finally:
             stream.close()
             fresh.close()

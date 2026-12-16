@@ -675,14 +675,14 @@ def hello():
         return False
     with connection:
         connection.settimeout(1)
-        payload = json.dumps({'version': 1, 'op': 'hello'}).encode()
+        payload = json.dumps({'version': 2, 'op': 'hello'}).encode()
         connection.sendall(struct.pack('!I', len(payload))+payload)
         def read(size):
             data = bytearray()
             while len(data) < size:
                 part = connection.recv(size-len(data))
                 if not part:
-                    raise RuntimeError('Agent closed its readiness connection')
+                    raise RuntimeError('Agent closed its readiness connection: 请升级板端 botlab-python / 刷新页面')
                 data.extend(part)
             return data
         try:
@@ -690,7 +690,9 @@ def hello():
             if not 0 < size <= 1024*1024:
                 raise RuntimeError('Target port is occupied by an incompatible service')
             result = json.loads(read(size))
-            if result.get('version') != 1 or result.get('ok') is not True or not isinstance(result.get('device'), dict):
+            if result.get('version') != 2:
+                raise RuntimeError('Target Agent version mismatch: 请升级板端 botlab-python / 刷新页面')
+            if result.get('ok') is not True or not isinstance(result.get('device'), dict):
                 raise RuntimeError('Target port is occupied by an incompatible service')
             return True
         except (socket.timeout, OSError) as exc:

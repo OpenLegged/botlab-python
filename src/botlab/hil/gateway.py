@@ -1,4 +1,4 @@
-"""Device gateway for hosted HIL: relays opaque HIL v1 frames between the
+"""Device gateway for hosted HIL: relays opaque HIL v2 frames between the
 local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the

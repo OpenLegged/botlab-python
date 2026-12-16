@@ -1,4 +1,4 @@
-"""WebSocket transport for HIL v1: a socket-shaped view over one connection.
+"""WebSocket transport for HIL v2: a socket-shaped view over one connection.
 
 The device gateway relays opaque protocol bytes, so both endpoints keep using
 ``protocol.receive``/``send`` unchanged. ``websockets`` is imported lazily —

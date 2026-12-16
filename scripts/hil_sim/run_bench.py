@@ -94,12 +94,14 @@ class Sim:
         (board_work / "ssh/authorized_keys").write_text((state / "ssh/id_ed25519.pub").read_text())
         laptop_work.mkdir(parents=True, exist_ok=True)
         self.remove()  # A previous run of this harness that was not cleaned up.
+        self.started = time.time()
         self.docker("network", "create", self.network)
         env = {"BOTLAB_HIL_GATEWAY_TOKEN": self.token, "BOTLAB_HIL_TOKEN": self.token}
         if options.timing:
             env["BOTLAB_HIL_TIMING"] = "1"
             env["BOTLAB_HIL_GATEWAY_TIMING_FILE"] = "/work/run/gateway-timing.jsonl"
-        agent_args = [part for arg in options.agent_arg for part in ("--agent-arg", arg)]
+        # argparse needs --opt=value when the value itself starts with a dash.
+        agent_args = [f"--agent-arg={arg}" for arg in options.agent_arg]
         mounts = ["-v", f"{REPO / 'src'}:/opt/botlab-src:ro", "-v", f"{HERE}:/opt/hil_sim:ro",
                   "-e", "PYTHONPATH=/opt/botlab-src"]
         self.docker("run", "-d", "--name", self.board, "--label", f"{LABEL}={self.network}",
@@ -131,10 +133,17 @@ class Sim:
     def wait_ready(self, logs: Path):
         deadline = time.time() + 90
         while time.time() < deadline:
-            gateway = (logs / "gateway.log").read_text() if (logs / "gateway.log").exists() else ""
-            agent = (logs / "agent.log").read_text() if (logs / "agent.log").exists() else ""
+            gateway_path, agent_path = logs / "gateway.log", logs / "agent.log"
+            # The work directory is shared across tags: require logs written by this board.
+            fresh = all(path.is_file() and path.stat().st_mtime >= self.started
+                        for path in (gateway_path, agent_path))
+            gateway = gateway_path.read_text() if fresh else ""
+            agent = agent_path.read_text() if fresh else ""
             if "ws://" in gateway and "registered as" in agent:
                 return
+            status = self.docker("inspect", "-f", "{{.State.Status}}", self.board, check=False)
+            if status and status not in ("created", "running"):
+                raise RuntimeError(f"board {self.board} exited ({status}); see {logs}")
             time.sleep(0.25)
         raise RuntimeError(f"board did not come up; see {logs}")
 
@@ -228,11 +237,11 @@ def run_case(sim: Sim, options, netem: dict, template: str, out: Path) -> dict:
     before = {host: sim.cpu_snapshot(host) for host in ("board", "laptop")}
     sim.gateway_timing(reset=True)
     command = ["python3", "/opt/hil_sim/bench_client.py", "--endpoint", f"ws://127.0.0.1:{options.local_port}",
-               "--device", DEVICE, "--client", options.client, "--encoding", options.encoding,
+               "--device", DEVICE,
                "--steps", str(options.steps), "--warmup", str(options.warmup), "--label", label,
                "--out", f"/laptop/{label}.json", *[part for path in TEMPLATES[template]
                                                    for part in ("--model", f"/opt/templates/{template}/{path}")]]
-    print(f"== {label} (client={options.client})", flush=True)
+    print(f"== {label} (HIL v2 KServe binary)", flush=True)
     sim.exec("laptop", *command, env=(f"BOTLAB_HIL_TOKEN={sim.token}",))
     written = sim.state / "laptop" / f"{label}.json"
     record = json.loads(written.read_text())
@@ -330,8 +339,8 @@ def render(summary: dict) -> str:
         return segment.get("p50") if segment else None
 
     lines = [
-        "| template | one-way netem | model (encoding) | elems in/out | bytes out/in | client encode | net up | gw up | "
-        "agent link | agent decode | validate in | IPC | unbox | ORT run | box | validate out | encode | agent link | "
+        "| template | one-way netem | model (encoding) | elems in/out | bytes out/in | client validate/encode | net up | gw up | "
+        "agent link up | agent decode | validate in | IPC | unbox | ORT run | box | validate out | encode | agent link down | "
         "gw down | net down | client decode | rtt p50/p95/p99 | e2e p50/p95 | step p50/p95 ms · Hz |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for key, entry in summary.items():
@@ -342,7 +351,8 @@ def render(summary: dict) -> str:
             lines.append(
                 f"| {key.split('@')[0]} | {netem['delay_ms']}±{netem['jitter_ms']} | {model['name']} ({entry['encoding']}) | "
                 f"{model['elements_in']}/{model['output_elements']} | {model['bytes_out']}/{model['bytes_in']} | "
-                f"{fmt(p50(client.get('encode_ms')))} | {fmt(p50(path.get('net_up_ms')))} | {fmt(p50(path.get('gateway_up_ms')))} | "
+                f"{fmt(p50(client.get('validate_in_ms')))}/{fmt(p50(client.get('encode_ms')))} | "
+                f"{fmt(p50(path.get('net_up_ms')))} | {fmt(p50(path.get('gateway_up_ms')))} | "
                 f"{fmt(p50(path.get('loopback_up_ms')))} | "
                 f"{fmt(p50(agent.get('decode_ms')))} | {fmt(p50(agent.get('validate_in_ms')))} | "
                 f"{fmt(p50(model.get('worker', {}).get('ipc_overhead_ms')))} | "
@@ -385,8 +395,6 @@ def main(argv=None) -> int:
     parser.add_argument("--templates", default=",".join(TEMPLATES))
     parser.add_argument("--steps", type=int, default=1000, help="recorded control steps per case")
     parser.add_argument("--warmup", type=int, default=100)
-    parser.add_argument("--client", choices=["old", "new"], default="old")
-    parser.add_argument("--encoding", choices=["auto", "json", "binary"], default="auto")
     parser.add_argument("--agent-arg", action="append", default=[], help="extra botlab-agent connect argument")
     parser.add_argument("--timing", action=argparse.BooleanOptionalAction, default=True,
                         help="enable the opt-in agent/gateway stage timing (default: on)")
