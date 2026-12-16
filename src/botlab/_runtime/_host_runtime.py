@@ -2081,7 +2081,8 @@ class LocalRuntimeSession:
         dt = 1.0 / self._control_hz
         self._current_step = inputs.index
         self._defer_reset = inputs.reset is not None
-        self._snapshot_from_physics = inputs.fill_observations is self._sample_native
+        # Bound methods are created per attribute access: compare by equality.
+        self._snapshot_from_physics = inputs.fill_observations == self._sample_native
         last_action = inputs.last_action
         data = None
         for attempt in range(2):

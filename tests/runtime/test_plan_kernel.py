@@ -575,3 +575,16 @@ class KernelInjectionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_array_operations_compare_by_value() -> None:
+    # Python 3.13 no longer short-circuits tuple equality on identity, so a
+    # dataclass-generated __eq__ over ndarray fields raised on arrays.
+    from botlab._runtime._plan_description import ClampOp
+
+    low = np.array([-1.0, -2.0], dtype=np.float32)
+    high = np.array([1.0, 2.0], dtype=np.float32)
+    assert ClampOp(low, high) == ClampOp(low.copy(), high.copy())
+    assert ClampOp(low, high) != ClampOp(low, high * 2)
+    assert ClampOp(low, high) != ClampOp(low.astype(np.float64), high)
+    assert ClampOp(low, high) != ClampOp(low[:1], high[:1])

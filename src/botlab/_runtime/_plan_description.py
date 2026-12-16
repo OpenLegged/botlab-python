@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import sys
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -43,6 +43,38 @@ if TYPE_CHECKING:
 #: Bumped whenever an operation type, a field or its meaning changes.
 #: Kernels refuse descriptions of a version they were not written for.
 PLAN_DESCRIPTION_VERSION = 1
+
+
+def _same_value(a, b) -> bool:
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return (
+            isinstance(a, np.ndarray) and isinstance(b, np.ndarray)
+            and a.dtype == b.dtype and a.shape == b.shape
+            and bool(np.array_equal(a, b, equal_nan=True))
+        )
+    return a == b
+
+
+def _array_op(cls):
+    """A frozen operation with ndarray fields, compared field by field.
+
+    The dataclass-generated ``__eq__`` compares fields as a tuple, which for
+    ndarray fields relies on identity short-circuiting before Python 3.13 and
+    raises "truth value of an array is ambiguous" from 3.13 on. Equality here
+    is exact: same dtype, same shape, same elements (NaN equal to NaN).
+    Operations holding arrays are not hashable.
+    """
+    cls = dataclass(frozen=True, eq=False)(cls)
+    names = tuple(field.name for field in fields(cls))
+
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return all(_same_value(getattr(self, n), getattr(other, n)) for n in names)
+
+    cls.__eq__ = __eq__
+    cls.__hash__ = None
+    return cls
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +109,7 @@ class ScalarOp:
     offset: float
 
 
-@dataclass(frozen=True)
+@_array_op
 class AffineOp:
     """``output = input * scale + offset`` elementwise (float64 operands,
     float32 store)."""
@@ -93,14 +125,14 @@ class VectorMathOp:
     right_dim: int
 
 
-@dataclass(frozen=True)
+@_array_op
 class ClampOp:
     """``output = clip(input, minimum, maximum)`` (float32 or float64 limits)."""
     minimum: np.ndarray
     maximum: np.ndarray
 
 
-@dataclass(frozen=True)
+@_array_op
 class ReorderOp:
     """``output[i] = input[indices[i]]``."""
     indices: np.ndarray  # int64, the source index of every output element
@@ -113,7 +145,7 @@ class MuxOp:
     offsets: tuple[int, ...]  # per input slot
 
 
-@dataclass(frozen=True)
+@_array_op
 class MotionSampleOp:
     """One row of ``frames`` by the frame coordinate, nearest or linear
     between two rows, through ``columns`` (a half-open column span)."""
@@ -124,7 +156,7 @@ class MotionSampleOp:
     column_stop: int
 
 
-@dataclass(frozen=True)
+@_array_op
 class HistoryOp:
     """A whole-ring history: the output is the ring buffer read oldest first
     from the next write slot (isaacgym, oldest-first, no sampling offsets)."""
@@ -135,7 +167,7 @@ class HistoryOp:
     sample_decimation: int
 
 
-@dataclass(frozen=True)
+@_array_op
 class PositionPdOp:
     """``tau = clip((target - qpos) * kps - qvel * kds, effort_min, effort_max)``
     for ``dof_count`` joints, fixed gains."""
