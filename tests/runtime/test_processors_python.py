@@ -222,6 +222,9 @@ class _StoppingPhysics:
     def __init__(self):
         self.steps = 0
 
+    def robot_scope(self, robot_id):
+        return {"qpos_start": 0, "qvel_start": 0, "name_prefix": ""}
+
     def fill_observations(self, executor, last_action=None, parameters=None):
         import numpy as np
 

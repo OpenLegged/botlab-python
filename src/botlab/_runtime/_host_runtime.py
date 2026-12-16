@@ -319,6 +319,7 @@ class LocalRuntimeSession:
         # of the process-wide command input (ramp states, readback), released
         # on close so the next session in the process starts clean.
         self._command_node_ids = ()
+        self._command_plans = []
         self._published_readback = None
         self._queried_keys = set()
         self._published_claimed = None
@@ -388,7 +389,7 @@ class LocalRuntimeSession:
         if self._models is not None:
             yield self._models
         plans = [(self._executor, self._plan_nodes)] if self._executor is not None else []
-        plans.extend((entry["executor"], entry["nodes"]) for entry in self._groups)
+        plans.extend((entry["executor"], entry["local_nodes"]) for entry in self._groups)
         for executor, nodes in plans:
             for node in nodes:
                 if node.get("type") != "model-onnx":
@@ -508,7 +509,7 @@ class LocalRuntimeSession:
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
         self._bind_plan_metrics(executor, metrics)
         self._observe_plan_models(executor, nodes)
-        self._scope_observation_bindings(executor, None, "")
+        self._scope_observation_bindings(executor, plan.get("robot"), "")
         self._executor = executor
         self._plan_nodes = nodes
         self._plan_output = plan.get("output") or {}
@@ -648,23 +649,35 @@ class LocalRuntimeSession:
         them exactly as the browser bridge does for a local run. Without a
         display the nodes are still remembered: they own this session's share
         of the command input."""
-        def command_nodes(nodes):
-            return [
-                {"id": node.get("id"), "type": node["type"], "data": node.get("data") or {}}
-                for node in nodes
-                if node.get("type") == "obs-commands"
-            ]
-
         if self._groups:
-            plans = [
-                {"owner": entry["robot_id"], "nodes": command_nodes(entry["nodes"])}
-                for entry in self._groups
-            ]
+            sources = [(entry["robot_id"], entry["nodes"]) for entry in self._groups]
         elif self._plan_nodes is not None:
-            plans = [{"owner": None, "nodes": command_nodes(self._plan_nodes)}]
+            sources = [(None, self._plan_nodes)]
         else:
+            sources = []
+        plans = [
+            {
+                "owner": owner,
+                "nodes": [
+                    {
+                        "id": node.get("id"),
+                        "type": node["type"],
+                        "data": deepcopy(node.get("data") or {}),
+                    }
+                    for node in nodes
+                    if node.get("type") == "obs-commands"
+                ],
+            }
+            for owner, nodes in sources
+        ]
+        if not plans:
             self._command_node_ids = ()
+            self._command_plans = []
             return
+        # Snapshot the declaration at registration: the runtime writes the
+        # evaluated command vector into the compiled node's data, which must
+        # not leak into the page's subscription or introspection.
+        self._command_plans = plans
         self._command_node_ids = tuple(
             dict.fromkeys(node["id"] for plan in plans for node in plan["nodes"])
         )
@@ -732,36 +745,50 @@ class LocalRuntimeSession:
             if item["kind"] == "robot"
         ]
 
-    def _scope_observation_bindings(self, executor, default_robot, namespace, declared=None):
+    def _scope_observation_bindings(
+        self, executor, robot_id, namespace, declared=None, *, node_id_owner=None
+    ):
         """Point every observation binding at the robot it reads
         (SimulationEngine.compile with ``robotOffsets``): an explicit
         ``data.robot`` reference must name a declared robot, a node without
-        one reads ``default_robot`` — or the origin robot when that is None,
-        like a single plan's own nodes in the browser. ``declared`` is looked
-        up only when a node carries a reference.
+        one reads the plan's own robot (``robot_id``; no scope when the plan
+        names none). ``obs-actions`` may not read another robot. As in the
+        browser's ``parseNode``, every observation node is stamped with the
+        robot it observes in ``data.robot``.
+
+        A controller group member qualifies its public node ids with the robot
+        whose plan compiled it (``node_id_owner``); its scan key keeps the
+        plan-local node id behind the group namespace.
         """
         for binding in executor.observation_bindings:
-            reference = _observation_robot_reference(binding["data"])
+            local_node_id = binding["nodeId"]
+            data = binding["data"]
+            reference = _observation_robot_reference(data)
             if reference is not None:
                 if declared is None:
                     declared = self._declared_robots()
                 if reference not in declared:
                     raise RuntimeError(
-                        f'[SimulationEngine] observation node "{binding["nodeId"]}" '
+                        f'[SimulationEngine] observation node "{local_node_id}" '
                         f'references robot "{reference}", which has no scene offsets'
                     )
-            if binding["type"] == "obs-actions" and reference is not None and reference != default_robot:
+            if binding["type"] == "obs-actions" and reference is not None and reference != robot_id:
                 raise RuntimeError("[botlab] obs-actions may only read its own robot's last action")
-            robot_id = default_robot if reference is None else reference
-            if robot_id is not None:
-                scope = self._physics.robot_scope(robot_id)
+            observed_robot = robot_id if reference is None else reference
+            if observed_robot is not None:
+                scope = self._physics.robot_scope(observed_robot)
                 binding["qposOffset"] = scope["qpos_start"]
                 binding["qvelOffset"] = scope["qvel_start"]
                 binding["namePrefix"] = scope["name_prefix"]
-            binding["scanKey"] = namespace + binding["nodeId"]
+                if not isinstance(data, dict):
+                    data = {}
+                    binding["data"] = data
+                data["robot"] = observed_robot
+            binding["nodeId"] = scoped_node_id(node_id_owner, local_node_id)
+            binding["scanKey"] = namespace + local_node_id
             # The robot whose plan compiled the node: whose last action an
             # ``obs-actions`` node reads when the snapshot carries one per robot.
-            binding["owner"] = default_robot
+            binding["owner"] = robot_id
 
     def _register_machines(self, executor, nodes, namespace):
         """Remember the ``proc-state-machine`` nodes by the namespaced id the
@@ -824,17 +851,25 @@ class LocalRuntimeSession:
                 # The bridge namespaces a group's node ids (``controller-N:``);
                 # the scans filed for this plan use the same key.
                 namespace = f"controller-{index}:"
-                self._scope_observation_bindings(executor, robot_id, namespace, declared)
+                self._scope_observation_bindings(
+                    executor, robot_id, namespace, declared, node_id_owner=robot_id
+                )
                 groups.append({
                     "robot_id": robot_id,
                     "executor": executor,
-                    "nodes": nodes,
+                    # Public introspection sees owner-qualified node ids; the
+                    # executor and its scan declarations stay plan-local.
+                    "nodes": [
+                        {**node, "id": scoped_node_id(robot_id, node["id"])}
+                        for node in nodes
+                    ],
+                    "local_nodes": nodes,
                     "output": sub_plan.get("output") or {},
                 })
                 scan_plans.append((namespace, robot_id, nodes))
             for entry, modify in zip(groups, modifiers or (None,) * len(groups), strict=True):
                 if modify is not None:
-                    self._attach_action_hook(modify, entry["executor"], entry["nodes"])
+                    self._attach_action_hook(modify, entry["executor"], entry["local_nodes"])
         except Exception:
             for entry in groups:
                 entry["executor"].dispose()
@@ -846,7 +881,7 @@ class LocalRuntimeSession:
         }
         self._machines.clear()
         for index, entry in enumerate(groups, start=1):
-            self._register_machines(entry["executor"], entry["nodes"], f"controller-{index}:")
+            self._register_machines(entry["executor"], entry["local_nodes"], f"controller-{index}:")
         self._report_controller("policy")
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
@@ -1632,9 +1667,20 @@ class LocalRuntimeSession:
         observations itself: one entry per robot for a controller group, a
         single entry (``robot_id`` None) for one plan, nothing for a custom
         controller. ``executor.observation_bindings`` are the bindings to
-        fill; ``nodes`` and ``output`` describe the plan as registered."""
+        fill; ``nodes`` and ``output`` describe the plan as registered. A
+        controller group member's node ids carry their owner
+        (``"<robot>:<id>"``), matching its bindings; a single plan keeps its
+        plan-local ids."""
         if self._groups:
-            return tuple(self._groups)
+            return tuple(
+                {
+                    "robot_id": entry["robot_id"],
+                    "executor": entry["executor"],
+                    "nodes": entry["nodes"],
+                    "output": entry["output"],
+                }
+                for entry in self._groups
+            )
         if self._executor is None:
             return ()
         return ({"robot_id": None, "executor": self._executor,
@@ -1668,16 +1714,12 @@ class LocalRuntimeSession:
     def command_plans(self):
         """The registered ``obs-commands`` nodes by owner, as the page's
         controls HUD, claimed keys, touch buttons and parameter rows derive
-        from them (the browser bridge's ``commandNodes`` intro frame)."""
-        def command_nodes(nodes):
-            return [
-                {"id": node.get("id"), "type": node["type"], "data": deepcopy(node.get("data") or {})}
-                for node in nodes
-                if node.get("type") == "obs-commands"
-            ]
-
-        return [{"owner": plan["robot_id"], "nodes": command_nodes(plan["nodes"])}
-                for plan in self.compiled_plans()]
+        from them (the browser bridge's ``commandNodes`` intro frame). A
+        controller group member's node ids carry their owner
+        (``"<robot>:<id>"``). The returned data is the declaration captured at
+        registration, without the runtime command vector (``values``) that a
+        step writes into the compiled node."""
+        return deepcopy(self._command_plans)
 
     @contextmanager
     def available_metrics(self, unavailable):

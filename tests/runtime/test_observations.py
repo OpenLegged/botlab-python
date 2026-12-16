@@ -575,7 +575,9 @@ class ImuSensorsPlanLoadEndToEndTest(unittest.TestCase):
         from botlab._runtime._physics import MujocoPhysics
         from botlab._runtime._processors import build_registry
 
-        physics = MujocoPhysics.from_xml_string(MJCF, mujoco)
+        physics = MujocoPhysics.from_xml_string(
+            MJCF, mujoco, resources=[{"id": "g1", "kind": "robot"}]
+        )
         physics.data.qpos[3:7] = [HALF_SQRT2, 0, 0, HALF_SQRT2]
         physics.data.qvel[:] = [0.2, 0, 0, 0.1, 0, 0, 0]
         mujoco.mj_forward(physics.model, physics.data)

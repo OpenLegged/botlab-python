@@ -229,8 +229,10 @@ def test_two_robot_group_scans_each_probe_in_its_own_namespace(tmp_path: Path):
         # the second one's, a metre ahead of and 1.5 m beside the first.
         np.testing.assert_allclose(first_scan, [1.9], rtol=0, atol=1e-6)
         np.testing.assert_allclose(second_scan, [0.9], rtol=0, atol=1e-6)
-        assert first_binding["scanKey"] == f"controller-1:{first_binding['nodeId']}"
-        assert second_binding["scanKey"] == f"controller-2:{second_binding['nodeId']}"
+        assert first_binding["nodeId"] == "first:ray-scan"
+        assert second_binding["nodeId"] == "second:ray-scan"
+        assert first_binding["scanKey"] == "controller-1:ray-scan"
+        assert second_binding["scanKey"] == "controller-2:ray-scan"
         np.testing.assert_allclose(physics.ray_scan(first_binding["scanKey"]), [1.9], rtol=0, atol=1e-6)
         np.testing.assert_allclose(physics.ray_scan(second_binding["scanKey"]), [0.9], rtol=0, atol=1e-6)
 

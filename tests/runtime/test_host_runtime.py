@@ -38,6 +38,13 @@ class Sink:
         self.received.append([list(values) for values in inputs])
 
 
+class CommandSource(ConstantSource):
+    is_observation = True
+
+    def init(self, config, input_dims):
+        self.output_buffers = [list(config.get("values", [0.0] * config["dim"]))]
+
+
 FAKE_REGISTRY = {"obs-constant": ConstantSource, "out-scope": Sink}
 
 
@@ -74,6 +81,14 @@ class SpyPhysics:
 
     def robot_layout(self, robot_id):
         return self.layouts.get(robot_id, dict(self.LAYOUT))
+
+    def robot_scope(self, robot_id):
+        layout = self.robot_layout(robot_id)
+        return {
+            "qpos_start": layout.get("qpos_start", 0),
+            "qvel_start": layout.get("qvel_start", 0),
+            "name_prefix": layout.get("name_prefix", ""),
+        }
 
     def fill_bindings(self, bindings, last_action=None, parameters=None):
         self.calls.append("fill_bindings")
@@ -1297,7 +1312,10 @@ class SessionGroupLoopTest(unittest.TestCase):
     def make_session(self, **kwargs):
         physics = GroupSpyPhysics(GROUP_LAYOUTS, **kwargs.pop("physics_kwargs", {}))
         session = _host_runtime.LocalRuntimeSession(
-            physics, registry={**FAKE_REGISTRY, "obs-stub": ObsStub},
+            physics,
+            registry=kwargs.pop(
+                "registry", {**FAKE_REGISTRY, "obs-stub": ObsStub}
+            ),
             control_hz=kwargs.pop("control_hz", 50),
             physics_hz=kwargs.pop("physics_hz", 200),
             **kwargs,
@@ -1378,6 +1396,101 @@ class SessionGroupLoopTest(unittest.TestCase):
         self.assertEqual(binding["qposOffset"], 15)
         self.assertEqual(binding["qvelOffset"], 13)
         self.assertEqual(binding["namePrefix"], "r1_")
+        self.assertEqual(binding["nodeId"], "second:obs")
+        self.assertEqual(binding["owner"], "second")
+        self.assertEqual(binding["data"]["robot"], "second")
+        self.assertEqual(binding["scanKey"], "controller-2:obs")
+        # Public introspection carries the owner-qualified id; the executor
+        # keeps the plan-local id.
+        compiled = session.compiled_plans()
+        self.assertEqual(
+            [node["id"] for node in compiled[0]["nodes"]],
+            ["first:obs", "first:c", "first:sink"],
+        )
+        self.assertEqual(
+            [node["id"] for node in compiled[1]["nodes"]],
+            ["second:obs", "second:c", "second:sink"],
+        )
+        self.assertEqual(compiled[1]["executor"].get_processor("obs") is not None, True)
+        command_plans = session.command_plans()
+        self.assertEqual(command_plans, [
+            {"owner": "first", "nodes": []}, {"owner": "second", "nodes": []},
+        ])
+
+    def test_group_command_nodes_carry_owner_scoped_ids(self):
+        _declare_two_robots()
+        display = FakeDisplay()
+        session, _physics = self.make_session(
+            display=display,
+            registry={**FAKE_REGISTRY, "obs-stub": ObsStub, "obs-commands": CommandSource},
+        )
+        plans = []
+        for rid in ("first", "second"):
+            plan = _group_plan(rid, [1.0, 2.0])
+            plan["nodes"].insert(0, {
+                "id": "commands", "type": "obs-commands",
+                "data": {"dim": 1, "parameterNames": ["bias"],
+                         "commandMode": "keyboard"},
+            })
+            plan["nodes"].append({"id": "cmdsink", "type": "out-scope", "data": {}})
+            plan["edges"].append({"id": "ec", "source": "commands", "target": "cmdsink"})
+            plans.append(plan)
+        session.registerPolicyController({"version": 1, "controllers": plans})
+        command_plans = session.command_plans()
+        self.assertEqual(
+            [(plan["owner"], [node["id"] for node in plan["nodes"]]) for plan in command_plans],
+            [("first", ["first:commands"]), ("second", ["second:commands"])],
+        )
+        self.assertEqual(display.intro[-1], {"type": "commandNodes", "plans": command_plans})
+        for plan in command_plans:
+            self.assertNotIn("values", plan["nodes"][0]["data"])
+        self.assertEqual(session._command_node_ids, ("first:commands", "second:commands"))
+        command_bindings = [
+            binding for plan in session.compiled_plans()
+            for binding in plan["executor"].observation_bindings
+            if binding["type"] == "obs-commands"
+        ]
+        self.assertEqual(
+            [binding["nodeId"] for binding in command_bindings],
+            ["first:commands", "second:commands"],
+        )
+        # A step writes the evaluated command vector into the compiled node;
+        # the registered introspection keeps the declaration only.
+        command_bindings[0]["data"]["values"] = [0.25]
+        self.assertEqual(session.command_plans(), command_plans)
+        self.assertNotIn("values", command_plans[0]["nodes"][0]["data"])
+        command_input.report_command_readback(
+            "first:commands", {"parameterNames": ["bias"]}, [0.25]
+        )
+        command_input.report_command_readback(
+            "second:commands", {"parameterNames": ["bias"]}, [0.75]
+        )
+        self.assertEqual(session.command_readback(), {"bias": 0.75})
+
+    def test_single_plan_obs_actions_checks_the_plan_robot(self):
+        _declare_two_robots()
+        session, _physics = self.make_session(
+            registry={**FAKE_REGISTRY, "obs-stub": ObsStub, "obs-actions": ObsStub}
+        )
+
+        def plan_with_action(reference=None):
+            plan = _group_plan("first", [1.0, 2.0])
+            data = {"dim": 2} if reference is None else {"dim": 2, "robot": reference}
+            plan["nodes"].insert(0, {"id": "act", "type": "obs-actions", "data": data})
+            plan["edges"] = [{"id": "e0", "source": "act", "target": "sink"}]
+            return plan
+
+        with self.assertRaisesRegex(
+            RuntimeError, "obs-actions may only read its own robot's last action"
+        ):
+            session.registerPolicyController(plan_with_action("second"))
+        # Its own robot as an explicit reference is legal and keeps its scope.
+        session.registerPolicyController(plan_with_action("first"))
+        binding = session._executor.observation_bindings[0]
+        self.assertEqual(binding["nodeId"], "act")
+        self.assertEqual(binding["owner"], "first")
+        self.assertEqual(binding["data"]["robot"], "first")
+        self.assertEqual((binding["qposOffset"], binding["qvelOffset"]), (0, 0))
 
     def test_group_unresolvable_robot_reference_is_explicit(self):
         _declare_two_robots()
@@ -1431,6 +1544,11 @@ class SessionGroupLoopTest(unittest.TestCase):
             (15, 13, "r1_"),
         )
         self.assertEqual(binding["scanKey"], "obs")
+        # A single plan keeps its plan-local node id; the observed robot is
+        # the explicit reference while the compiling robot stays the owner.
+        self.assertEqual(binding["nodeId"], "obs")
+        self.assertEqual(binding["owner"], "first")
+        self.assertEqual(binding["data"]["robot"], "second")
 
     def test_group_registration_closes_observation_binding(self):
         _declare_two_robots()
@@ -1455,14 +1573,14 @@ class SessionGroupLoopTest(unittest.TestCase):
         ):
             session.registerPolicyController(plan)
 
-    def test_single_plan_without_a_reference_reads_the_origin(self):
-        # No data.robot anywhere: nothing asks the physics for a scope, and the
-        # binding keeps the origin offsets exactly as before the robot reference.
+    def test_single_plan_without_a_reference_reads_its_own_scope(self):
+        # No data.robot anywhere: the node reads the plan's own robot scope and
+        # the binding records that robot as data.robot (parseNode).
         session = _host_runtime.LocalRuntimeSession(
-            SpyPhysics(), registry={**FAKE_REGISTRY, "obs-stub": ObsStub}
+            GroupSpyPhysics(GROUP_LAYOUTS), registry={**FAKE_REGISTRY, "obs-stub": ObsStub}
         )
         self.addCleanup(session.close)
-        plan = _group_plan("first", [1.0, 2.0])
+        plan = _group_plan("second", [1.0, 2.0])
         plan["nodes"].insert(0, {"id": "obs", "type": "obs-stub", "data": {"dim": 2}})
         plan["edges"] = [
             {"id": "e1", "source": "c", "target": "obs"},
@@ -1470,7 +1588,14 @@ class SessionGroupLoopTest(unittest.TestCase):
         ]
         session.registerPolicyController(plan)
         binding = session._executor.observation_bindings[0]
-        self.assertEqual((binding["qposOffset"], binding["qvelOffset"], binding["namePrefix"]), (0, 0, ""))
+        self.assertEqual(
+            (binding["qposOffset"], binding["qvelOffset"], binding["namePrefix"]),
+            (15, 13, "r1_"),
+        )
+        self.assertEqual(binding["nodeId"], "obs")
+        self.assertEqual(binding["data"]["robot"], "second")
+        self.assertEqual(binding["owner"], "second")
+        self.assertEqual(binding["scanKey"], "obs")
 
     def test_group_requires_full_coverage(self):
         _declare_two_robots()
@@ -1749,7 +1874,12 @@ class GroupRegistrationTest(unittest.TestCase):
         owners = [(entry["robot_id"], binding["nodeId"], binding["owner"])
                   for entry in session._groups
                   for binding in entry["executor"].observation_bindings]
-        self.assertEqual(owners, [("first", "act", "first"), ("second", "act", "second")])
+        self.assertEqual(owners, [("first", "first:act", "first"), ("second", "second:act", "second")])
+        self.assertEqual(
+            [binding["data"]["robot"] for entry in session._groups
+             for binding in entry["executor"].observation_bindings],
+            ["first", "second"],
+        )
 
 
 class ImuSensorsNodeRobotTest(unittest.TestCase):

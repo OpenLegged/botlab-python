@@ -602,7 +602,9 @@ def create_controller(sim):
             samples = []
             for plan in run.session.compiled_plans():
                 node, = [n for n in plan["nodes"] if n["type"] == "proc-motion-sample"]
-                samples.append((node["data"]["motionData"], plan["executor"].get_processor(node["id"])))
+                assert node["id"].startswith(plan["robot_id"] + ":")
+                local_id = node["id"].removeprefix(plan["robot_id"] + ":")
+                samples.append((node["data"]["motionData"], plan["executor"].get_processor(local_id)))
             (clip, first), (other_clip, second) = samples
             # One load per registration, however many sub-plans read the clip.
             assert len(calls) == index + 1
