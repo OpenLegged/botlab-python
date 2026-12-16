@@ -187,19 +187,14 @@ def receive(sock: socket.socket, timing: dict | None = None) -> Message:
 
 
 def _serialize(value: dict, timing: dict | None) -> bytes:
+    payload = {**value, "version": VERSION}
     if timing is None:
-        return json.dumps({**value, "version": VERSION}, allow_nan=False,
-                          separators=(",", ":")).encode()
-    timing["encode_ms"] = 0.0
-    timing["tx"] = 0.0
+        return json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
     started = time.perf_counter()
-    header = json.dumps({**value, "version": VERSION}, allow_nan=False,
-                        separators=(",", ":")).encode()
-    elapsed = (time.perf_counter() - started) * 1000
-    tx = time.time()
-    timing["encode_ms"], timing["tx"] = elapsed, tx
-    header = header.replace(b'"encode_ms":0.0', f'"encode_ms":{elapsed:.6f}'.encode(), 1)
-    return header.replace(b'"tx":0.0', f'"tx":{tx:.6f}'.encode(), 1)
+    json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+    timing["encode_ms"] = (time.perf_counter() - started) * 1000
+    timing["tx"] = time.time()
+    return json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
 
 
 def send(sock: socket.socket, value: dict, timing: dict | None = None,
