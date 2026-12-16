@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-DOCS = ("component-reference.md", "decision-table.md", "error-guide.md")
+DOCS = ("component-reference.md", "decision-table.md", "embedding.md", "error-guide.md")
 MAIN = """from botlab import Simulation
 from controller import create_controller
 

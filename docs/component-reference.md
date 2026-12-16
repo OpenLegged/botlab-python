@@ -111,6 +111,9 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 `robot.policy_order` / `motor_order` / `action_scale` / `default_angles` / `kp` / `kd` /
 `effort_limit`。preset 缺字段直接报错指名字段，无静默兜底。
 
+> 程序侧的公共面（`ControllerInput` / `ControllerOutput`、`compute_control`、观察者、
+> 内核注入点、子步限幅等）见 [embedding.md](embedding.md)。
+
 ## 其余工具（纯 Python，构图期用）
 
 `require_vector`、`clip`、`reorder`、`affine`、`quaternion_yaw`、`inverse_rotate`、

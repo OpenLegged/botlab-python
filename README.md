@@ -393,6 +393,12 @@ report has no `robots` key and is exactly the documented layout.
   mistakes.
 - [Error guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/error-guide.md)
   — error messages, causes, and fixes.
+- [Embedding and extension points](https://github.com/OpenLegged/botlab-python/blob/main/docs/embedding.md)
+  (Chinese) — driving a compiled controller from another physics owner
+  (`ControllerInput` / `ControllerOutput` / `LocalRuntimeSession.compute_control`),
+  session introspection, scene-event receivers, inference observers, the
+  substep executor limiter, the versioned plan description and the plan-kernel
+  injection point, passive robots, and the HIL store/gateway extension points.
 - [ONNX export guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
 - The same documents ship inside the wheel as `botlab/docs/`, so local AI
@@ -543,6 +549,11 @@ match; ordinary or malformed JSON remains a project input. Updating a generated
 result therefore does not change the compiled project or add it to the archive.
 
 ## Development
+
+Python 3.10 or newer. The sources are kept importable on the floor version:
+`tests/test_python_310_compatibility.py` parses every packaged module with the
+3.10 grammar and refuses unguarded 3.11+ standard-library names, and CI runs
+the suite on 3.10 as well.
 
 ```bash
 uv venv
