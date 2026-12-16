@@ -6,10 +6,13 @@ resource, install the local runtime session (display on when
 ``BOTLAB_DISPLAY=1``), then run ``main.py`` — its ``Simulation.run(...)``
 registers the controller into the session — and finally drive the control
 loop. ``BOTLAB_STEPS`` caps control steps (headless runs and tests);
-without it the loop runs until the physics adapter stops it.
-``BOTLAB_RESULTS_DIR`` sends ``Simulation.write_result``'s output to another
-directory: ``botlab run --native`` sets it to the real project when this
-runner works on a scratch copy of it (after the editor's Run).
+without it the loop runs until the physics adapter stops it or Ctrl+C
+(exit 130). ``BOTLAB_REPORT=<path>`` (or ``--report PATH``) writes the
+machine-readable run report (see ``_report.py``) on completion, error and
+interrupt alike. ``BOTLAB_RESULTS_DIR`` sends ``Simulation.write_result``'s
+output to another directory: ``botlab run --native`` sets it to the real
+project when this runner works on a scratch copy of it (after the editor's
+Run).
 """
 
 import os
@@ -18,6 +21,22 @@ import signal
 import sys
 import threading
 import time
+
+_USAGE = """usage: botlab run <project directory> [--headless] [--report PATH]
+
+Run a BotLab project (controller.py + main.py) with native MuJoCo and ONNX
+Runtime: the runner behind `botlab run --native` and `botlab run --headless`.
+
+environment:
+  BOTLAB_STEPS=<n>          stop after n control steps (default: run until stopped)
+  BOTLAB_REPORT=<path>      write the JSON run report to <path> (--report is the same;
+                            a relative path resolves against the caller's directory)
+  BOTLAB_REPORT_IO=1        also record every model input/output and the policy
+                            action into <report stem>.io.npz (needs BOTLAB_REPORT)
+  BOTLAB_DISPLAY=1          stream state to a loopback WebSocket viewer
+  BOTLAB_DISPLAY_PORT=<p>   port for that viewer stream
+  BOTLAB_RESULTS_DIR=<dir>  where Simulation.write_result writes (default: the project)
+  BOTLAB_LOOP_SECONDS=<s>   replay the run every s seconds (<0: at the motion's length)"""
 
 
 def _require_runtime():
@@ -45,6 +64,9 @@ def _follow_parent(poll_seconds: float = 0.5) -> None:
 
 
 def _parse_args(argv):
+    if len(argv) == 2 and argv[1] in ("-h", "--help"):
+        print(_USAGE)
+        raise SystemExit(0)
     if len(argv) < 2:
         print("usage: botlab run <project directory> [--headless] [--report PATH]",
               file=sys.stderr)
@@ -74,7 +96,26 @@ def _parse_args(argv):
     if not os.path.isdir(directory):
         print(f"[botlab.run] project directory not found: {directory}", file=sys.stderr)
         raise SystemExit(2)
+    for required in ("controller.py", "main.py"):
+        if not os.path.isfile(os.path.join(directory, required)):
+            print(
+                f"[botlab.run] {directory} is not a BotLab project (no {required})",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
     return directory, report
+
+
+def _report_request(environ, directory, requested_path):
+    """The run report requested through ``--report PATH`` / ``BOTLAB_REPORT``,
+    validated before anything runs; a request that cannot be honored exits 2."""
+    from ._report import ReportConfigError, report_from_environ
+
+    try:
+        return report_from_environ(environ, os.getcwd(), directory, requested_path)
+    except ReportConfigError as error:
+        print(f"[botlab.run] {error}", file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 def _declare_project(directory):
@@ -241,6 +282,13 @@ def _build_physics(state, directory, path_resolver):
                 f"project physics_hz={physics_hz} implies {target_timestep}; "
                 "align the MJCF <option> or the project declaration"
             )
+        # The asset keeps MuJoCo's default: physics_hz owns the substep (the
+        # browser worker's runtimeTimestep contract), but the override is said.
+        print(
+            f"[botlab.run] warning: asset timestep {current_timestep} was overridden "
+            f"by physics_hz={physics_hz} ({target_timestep})",
+            file=sys.stderr,
+        )
         model.opt.timestep = target_timestep
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
@@ -290,25 +338,61 @@ def _display_port(environ):
     return port
 
 
+def _attach_failure(primary_error, message):
+    primary_error.add_note(message)
+
+
+def _write_report(report, *, failure, interrupted, steps_requested, session):
+    if failure is not None:
+        outcome = "error"
+    elif interrupted:
+        outcome = "interrupted"
+    else:
+        outcome = "completed"
+    report.write(
+        outcome=outcome,
+        steps_requested=steps_requested,
+        steps_completed=0 if session is None else session.steps_completed,
+        error=failure,
+        error_step=None if session is None else session.current_step,
+    )
+    written = report.path if report.io_path is None else f"{report.path} (+ {report.io_path})"
+    print(f"[botlab.run] report written: {written}", file=sys.stderr)
+
+
 def main(argv=None):
     args = list(sys.argv if argv is None else argv)
     directory, report_path = _parse_args(args)
-    if report_path is None:
-        report_path = os.environ.get("BOTLAB_REPORT") or None
-    _require_runtime()
+    report = _report_request(os.environ, directory, report_path)
     original_directory = os.getcwd()
     original_path = list(sys.path)
     display = None
     session = None
     botlab_host = None
     primary_error = None
-    recorder = None
+    interrupted = False
+    sigint_handler = None
+    max_steps = None
     try:
+        steps_env = os.environ.get("BOTLAB_STEPS", "").strip()
+        max_steps = int(steps_env) if steps_env else None
+        _require_runtime()
         state = _declare_project(directory)
         manifest = state.manifest()
+        if report is not None:
+            report.set_project(manifest)
         def resolve(resource_source):
             return _resolve_source(directory, resource_source)
         physics = _build_physics(state, directory, resolve)
+        if report is not None:
+            report.set_base(physics.floating_base())
+            robots = [
+                str(item["id"]) for item in manifest["resources"] if item["kind"] == "robot"
+            ]
+            if len(robots) > 1:
+                report.set_robots(
+                    {robot_id: physics.floating_base(robot_id) for robot_id in robots}
+                )
 
         if os.environ.get("BOTLAB_DISPLAY", "").strip() not in ("", "0"):
             from ._display import DisplayServer
@@ -343,75 +427,83 @@ def main(argv=None):
             physics_hz=manifest["physics_hz"],
             path_resolver=resolve,
             project_directory=os.environ.get("BOTLAB_RESULTS_DIR") or directory,
+            report=report,
         )
         botlab_host.set_runtime_session(session)
-        if report_path is not None:
-            from ._report import RunRecorder
-
-            recorder = RunRecorder(
-                report_path,
-                manifest["name"],
-                manifest["control_hz"],
-                manifest["physics_hz"],
-                physics._robot_ids,
-            )
-            session.set_recorder(recorder)
 
         runpy.run_path(os.path.join(directory, "main.py"), run_name="__main__")
 
-        steps_env = os.environ.get("BOTLAB_STEPS", "").strip()
-        max_steps = int(steps_env) if steps_env else None
         completed = session.run(max_steps)
-        if recorder is not None:
-            print(f"[botlab.run] run report: {recorder.write()}", file=sys.stderr)
         print(f"[botlab.run] completed {completed} control steps", file=sys.stderr)
         return 0
+    except KeyboardInterrupt:
+        # Handled here, not only under ``__main__``, so the report is written
+        # and a caller of main() sees the same exit code as the shell.
+        # Cleanup and the report must not be cut short by a second SIGINT:
+        # ``botlab run`` forwards one right after the terminal delivers its own.
+        interrupted = True
+        if threading.current_thread() is threading.main_thread():
+            sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        print("[botlab.run] interrupted", file=sys.stderr)
+        return 130
     except BaseException as error:
         primary_error = error
-        if recorder is not None:
-            # 中断/失败也落盘：已完成的部分正是排障要看的。
-            try:
-                recorder.write()
-            except Exception as report_error:
-                cleanup_note = f"[botlab.run] writing the run report failed: {report_error}"
-                if hasattr(error, "add_note"):
-                    error.add_note(cleanup_note)
-                else:
-                    print(cleanup_note, file=sys.stderr)
         raise
     finally:
-        cleanup_errors = []
-        if botlab_host is not None:
-            botlab_host.set_runtime_session(None)
         try:
-            if session is not None:
+            cleanup_errors = []
+            if botlab_host is not None:
+                botlab_host.set_runtime_session(None)
+            try:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception as error:
+                        cleanup_errors.append(error)
+                if display is not None:
+                    try:
+                        display.stop()
+                    except Exception as error:
+                        cleanup_errors.append(error)
+            finally:
+                os.chdir(original_directory)
+                sys.path[:] = original_path
+            failure = primary_error
+            if cleanup_errors:
+                message = "[botlab.run] cleanup failed: " + "; ".join(
+                    str(error) for error in cleanup_errors
+                )
+                if primary_error is not None:
+                    _attach_failure(primary_error, message)
+                elif interrupted:
+                    print(message, file=sys.stderr)
+                elif len(cleanup_errors) == 1:
+                    failure = cleanup_errors[0]
+                else:
+                    failure = RuntimeError(message)
+            if report is not None:
                 try:
-                    session.close()
+                    _write_report(
+                        report,
+                        failure=failure,
+                        interrupted=interrupted,
+                        steps_requested=max_steps,
+                        session=session,
+                    )
                 except Exception as error:
-                    cleanup_errors.append(error)
-            if display is not None:
-                try:
-                    display.stop()
-                except Exception as error:
-                    cleanup_errors.append(error)
+                    message = f"[botlab.run] writing the run report failed: {error}"
+                    if failure is not None:
+                        _attach_failure(failure, message)
+                    elif interrupted:
+                        print(message, file=sys.stderr)
+                    else:
+                        raise
+            if failure is not None and failure is not primary_error:
+                raise failure
         finally:
-            os.chdir(original_directory)
-            sys.path[:] = original_path
-        if cleanup_errors:
-            message = "[botlab.run] cleanup failed: " + "; ".join(
-                str(error) for error in cleanup_errors
-            )
-            if primary_error is not None:
-                primary_error.add_note(message)
-            elif len(cleanup_errors) == 1:
-                raise cleanup_errors[0]
-            else:
-                raise RuntimeError(message)
+            if sigint_handler is not None:
+                signal.signal(signal.SIGINT, sigint_handler)
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except KeyboardInterrupt:
-        print("[botlab.run] interrupted", file=sys.stderr)
-        raise SystemExit(130) from None
+    raise SystemExit(main())

@@ -11,8 +11,10 @@ then physics substeps run for the rest of the control period.
 
 import asyncio
 import inspect
+import math
 import os
 import select
+import sys
 import time
 from collections.abc import Mapping
 
@@ -133,6 +135,9 @@ class PooledModelRuntime:
             pool = shared_session_pool()
         self._pool = pool
         self._path_resolver = path_resolver
+        # observer(node_id, resource_id, feeds, outputs); None unless a run
+        # report records model I/O (node_id is None: Model.predict call).
+        self.inference_observer = None
 
     async def predict(self, resource_id, values):
         import botlab_host
@@ -154,7 +159,13 @@ class PooledModelRuntime:
         dims = input_tensor_dims_from_metadata(
             metadata, f'input "{primary.name}"', int(array.size)
         )
-        outputs = session.run(None, {primary.name: array.reshape(dims)})
+        feeds = {primary.name: array.reshape(dims)}
+        outputs = session.run(None, feeds)
+        if self.inference_observer is not None:
+            names = [output.name for output in session.get_outputs()]
+            self.inference_observer(
+                None, resource_id, feeds, dict(zip(names, outputs, strict=True))
+            )
         return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()
 
 
@@ -164,10 +175,14 @@ class LocalRuntimeSession:
     The SDK's controller callbacks and Model.predict are async (the browser
     bridge returns promises); this session owns one event loop and drives
     them to completion per control step.
+
+    ``report`` (a ``_report.RunReport``) is optional; every recording call
+    sits behind an ``is not None`` check so an unreported run pays nothing.
     """
 
     def __init__(self, physics, display=None, models=None, registry=None,
-                 control_hz=50, physics_hz=200, path_resolver=None, project_directory=None):
+                 control_hz=50, physics_hz=200, path_resolver=None, project_directory=None,
+                 report=None):
         from pathlib import Path
 
         self._project_directory = (
@@ -175,7 +190,12 @@ class LocalRuntimeSession:
         )
         self._physics = physics
         self._display = display
+        self._report = report
+        self.steps_completed = 0
+        self._current_step = None
         self._models = models
+        if report is not None and report.records_io and models is not None:
+            models.inference_observer = self._record_inference
         self._registry = registry
         self._path_resolver = path_resolver
         self._executor = None
@@ -197,7 +217,6 @@ class LocalRuntimeSession:
         self._active_step_limit = None
         self._run_step_limit = None
         self._run_revision = 0
-        self._recorder = None
         self._substep_observer = None
         self._custom_step_active = False
         self._custom_step_actions = set()
@@ -226,6 +245,33 @@ class LocalRuntimeSession:
         # the physics sample anything between its steps at all.
         self._sample_substeps = None
         self._has_scans = False
+
+    @property
+    def current_step(self):
+        """Index of the control step being executed; None outside the loop."""
+        return self._current_step
+
+    def _record_inference(self, node_id, resource_id, feeds, outputs):
+        self._report.record_inference(
+            self.current_step, node_id, resource_id, feeds, outputs
+        )
+
+    def _report_controller(self, kind, plans):
+        """Record which controller drives the run and, for a report that
+        records I/O, observe every ``model-onnx`` node of ``plans`` —
+        ``(robot_id, nodes, executor)`` per compiled plan."""
+        if self._report is None:
+            return
+        self._report.set_controller(kind)
+        if not self._report.records_io:
+            return
+        for _robot_id, nodes, executor in plans:
+            for node in nodes:
+                if node.get("type") != "model-onnx":
+                    continue
+                processor = executor.get_processor(node["id"])
+                if processor is not None:
+                    processor.inference_observer = self._record_inference
 
     def _call_maybe_async(self, result):
         if inspect.isawaitable(result):
@@ -334,6 +380,7 @@ class LocalRuntimeSession:
             self._attach_action_hook(modifier)
         self._declare_scans([("", plan.get("robot"), nodes)])
         self._publish_command_nodes()
+        self._report_controller("policy", [(None, nodes, executor)])
 
     def _declare_sensor_samples_width(self, plans, check_only=False):
         """``declareSensorSamplesWidth`` where the bridge runs it: before anything
@@ -585,6 +632,9 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._report_controller(
+            "policy", [(None, entry["nodes"], entry["executor"]) for entry in groups]
+        )
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
 
@@ -771,6 +821,7 @@ class LocalRuntimeSession:
             )
         self._step_callback = callback
         self._step_robot_ids = ids
+        self._report_controller("custom", [])
 
     # -- runtime host surface (custom controllers) ------------------------------
 
@@ -861,11 +912,23 @@ class LocalRuntimeSession:
         write_result_file(self._project_directory, path, content)
 
     def updateMetrics(self, metrics):
-        if self._recorder is not None:
-            frame = self._current_frame
-            self._recorder.record_metrics(frame.time if frame else 0.0, metrics)
+        if not isinstance(metrics, Mapping):
+            raise ValueError("[botlab] metrics.update() expects a mapping of {name: number}")
+        # Same contract as the browser: every value maps to a finite number or
+        # the step fails.
+        values = {}
+        for key, raw in metrics.items():
+            try:
+                number = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f'[botlab] Metric "{key}" must be a number') from None
+            if not math.isfinite(number):
+                raise ValueError(f'[botlab] Metric "{key}" must be finite')
+            values[str(key)] = number
+        if self._report is not None:
+            self._report.record_metrics(self.current_step, values)
         if self._display is not None:
-            self._display.update_metrics(metrics)
+            self._display.update_metrics(values)
 
     def updateDiagnostics(self, diagnostics):
         if self._display is not None:
@@ -899,9 +962,19 @@ class LocalRuntimeSession:
         )
 
     def requestReset(self, reason, spec=None):
+        step = self.current_step
+        where = "before the control loop" if step is None else f"at control step {step}"
+        print(f"[botlab] reset requested {where}: {reason}", file=sys.stderr)
+        if self._report is not None:
+            self._report.record_reset(step, str(reason), spec)
         if self._in_plan_step:
             self._pending_plan_reset = (reason, spec)
             return None
+        return self._apply_reset(reason, spec)
+
+    def _apply_reset(self, reason, spec):
+        """Reset the physics for a request that was already announced and
+        recorded: a plan step replays a deferred request through here."""
         result = self._physics.request_reset(reason, spec)
         # Every simulation reset puts the cameras back where they started, the
         # way the browser's reset does for all of its camera renderers: the
@@ -910,13 +983,26 @@ class LocalRuntimeSession:
         from ._observations import reset_camera_observation_state
 
         reset_camera_observation_state()
-        if self._recorder is not None:
-            frame = self._current_frame
-            self._recorder.record_reset(frame.time if frame else 0.0, reason)
         return result
 
-    def set_recorder(self, recorder):
-        self._recorder = recorder
+    def _sample_report(self, step_index):
+        """Base state at the start of control step ``step_index`` (the state
+        that step first observes), at ``time_s = step_index / control_hz`` —
+        the run report's clock. One sample per control step: a plan step that
+        is rebuilt after an in-step reset re-observes the state, but the reset
+        then shows up from the next step's sample on, like the contract says."""
+        if self._report is not None:
+            self._report.sample(
+                step_index,
+                step_index / self._control_hz,
+                self._physics.qpos(),
+                self._physics.qvel(),
+            )
+
+    def _finish_report(self, step_index):
+        """One terminal sample after the loop, then leave the control loop."""
+        self._sample_report(step_index)
+        self._current_step = None
 
     # -- interactive display (browser presentation mode) -------------------------
 
@@ -1250,6 +1336,7 @@ class LocalRuntimeSession:
             # publishes the stop and waits for the browser's replay or reset.
             if self._physics.should_stop() or (self.completed and not interactive):
                 break
+        self._finish_report(step_index)
         return step_index
 
     def _run_group(self, max_control_steps):
@@ -1274,6 +1361,8 @@ class LocalRuntimeSession:
                     continue
             frame = Frame(dt, step_index * dt, step_index)
             self._current_frame = frame
+            self._current_step = step_index
+            self._sample_report(step_index)
             for entry in self._groups:
                 self._physics.fill_observations(
                     entry["executor"],
@@ -1306,8 +1395,7 @@ class LocalRuntimeSession:
             )
             self._physics.after_control_step()
             self._broadcast_display(frame)
-            if self._recorder is not None:
-                self._recorder.record_step(self._physics)
+            self.steps_completed = step_index + 1
             step_index += 1
             if interactive:
                 pacer.wait()
@@ -1316,6 +1404,7 @@ class LocalRuntimeSession:
                 self._publish_claimed_keys()
             if self._physics.should_stop():
                 break
+        self._finish_report(step_index)
         return step_index
 
     def _run_custom(self, max_control_steps):
@@ -1341,6 +1430,7 @@ class LocalRuntimeSession:
                 self._publish_claimed_keys()
             if self._physics.should_stop():
                 break
+        self._finish_report(step_index)
         return step_index
 
     # -- shared rollout primitives -------------------------------------------
@@ -1381,6 +1471,8 @@ class LocalRuntimeSession:
         if self.completed:
             raise RuntimeError("run is completed; reset before stepping again")
         dt = 1.0 / self._control_hz
+        self._current_step = step_index
+        self._sample_report(step_index)
         # A hook may request a scene reset after inference. Discard that plan's
         # output and rebuild the first action from reset state before physics.
         for attempt in range(2):
@@ -1403,7 +1495,7 @@ class LocalRuntimeSession:
             self._pending_plan_reset = None
             if attempt:
                 raise RuntimeError("[botlab] controller requested reset again on its first reset frame")
-            start_time = self.requestReset(reason, spec)
+            start_time = self._apply_reset(reason, spec)
             from ._command_input import reset_input_state
             from ._observations import clear_pose_velocity_states
 
@@ -1416,14 +1508,15 @@ class LocalRuntimeSession:
             last_action = None
         self._publish_plan_metrics()
         action = np.array(self._policy_action(), dtype=np.float32)
+        if self._report is not None and self._report.records_io:
+            self._report.record_action(step_index, action)
         ctrl, substep_pd = self._control_payload()
         self._physics.step_substeps(
             self.decimation, ctrl=ctrl, substep_pd=substep_pd,
             observer=self._substep_observer,
         )
         self._physics.after_control_step()
-        if self._recorder is not None:
-            self._recorder.record_step(self._physics)
+        self.steps_completed = step_index + 1
         self._completed_steps += 1
         self.completed = (self._active_step_limit is not None
                           and self._completed_steps >= self._active_step_limit)
@@ -1434,6 +1527,8 @@ class LocalRuntimeSession:
         dt = 1.0 / self._control_hz
         frame = Frame(dt, step_index * dt, step_index)
         self._current_frame = frame
+        self._current_step = step_index
+        self._sample_report(step_index)
         self._custom_step_actions.clear()
         self._custom_step_active = True
         try:
@@ -1451,8 +1546,7 @@ class LocalRuntimeSession:
             )
         self._physics.step_substeps(self.decimation, observer=self._substep_observer)
         self._physics.after_control_step()
-        if self._recorder is not None:
-            self._recorder.record_step(self._physics)
+        self.steps_completed = step_index + 1
         return frame
 
     def _broadcast_display(self, frame):

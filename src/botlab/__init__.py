@@ -5,25 +5,25 @@ Declare a robot project in ``controller.py`` with ``project()``, ``Robot``,
 signal expressions, and let :mod:`botlab` package and run it in the browser
 BotLab simulation runtime.
 
-The SDK implementation lives in the ``sdk/`` subpackage — a verbatim mirror of
-the flat Python modules BotLab serves in the browser, re-synced with
-``scripts/sync_sdk.py``. The native runtime behind ``botlab run`` is maintained
-here in ``botlab._runtime``; the host that collects declarations and bridges
-that runtime lives in ``_host.py``.
+The SDK implementation lives in the ``sdk/`` subpackage — the flat Python
+modules BotLab serves in the browser, authored here and referenced by BotLab
+through its ``vendor/botlab-python`` submodule. The native runtime behind
+``botlab run`` is maintained here in ``botlab._runtime``; the host that
+collects declarations and bridges that runtime lives in ``_host.py``.
 """
 
 import sys
 
 from . import _host
 
-# The mirrored SDK resolves its host bridge through the top-level
-# ``botlab_host`` module, same contract as the browser runtime. Alias the
-# CPython host in place so the mirror needs no local edits when re-synced;
+# The SDK resolves its host bridge through the top-level ``botlab_host``
+# module, same contract as the browser runtime. Alias the CPython host in
+# place so the SDK needs no edits between the browser and CPython;
 # ``setdefault`` keeps a real ``botlab_host`` module authoritative if one is
 # already installed.
 sys.modules.setdefault("botlab_host", _host)
 
-# Headless verification lives outside the mirror: it adapts the runner's
+# Headless verification lives outside the SDK: it adapts the runner's
 # assembly (_runtime/run.py) into a step-by-step public API.
 from ._headless import HeadlessRun, StepRecord, load_motion, open_headless  # noqa: E402
 from .sdk import (  # noqa: E402

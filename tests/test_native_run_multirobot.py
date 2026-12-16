@@ -224,13 +224,25 @@ def test_multirobot_report_records_poses_and_resets(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     data = json.loads(report.read_text(encoding="utf-8"))
-    assert data["steps"] == 50
-    assert data["robots"] == ["first", "second"]
-    assert len(data["base_position"]["first"]) == 50
-    assert len(data["base_position"]["second"][0]) == 3
+    # The botlab-run-report v1 document; a multi-robot project adds `robots`.
+    assert (data["format"], data["version"]) == ("botlab-run-report", 1)
+    assert data["run"]["outcome"] == "completed"
+    assert (data["run"]["steps_requested"], data["run"]["steps_completed"]) == (50, 50)
+    assert data["project"]["controller"] == "custom"
+    assert data["io"] is None
+    assert data["resets"] and data["resets"][0] == {
+        "step": 10, "reason": "probe reset", "motion_reset": None,
+    }
+    # `base` is the primary robot's floating base; every declared robot also
+    # has its own section of the same shape (one sample per step + terminal).
+    assert set(data["robots"]) == {"first", "second"}
+    for section in (data["base"], data["robots"]["first"], data["robots"]["second"]):
+        assert section["series"]["step"] == list(range(51))
+        assert len(section["series"]["position"][0]) == 3
+    assert data["robots"]["first"]["series"] == data["base"]["series"]
     # 两只摆的 spawn 不同：x 坐标分列可分辨
-    assert data["base_position"]["second"][0][0] > 0.9
-    assert data["resets"] and data["resets"][0]["reason"] == "probe reset"
+    assert abs(data["robots"]["first"]["series"]["position"][0][0]) < 1e-9
+    assert data["robots"]["second"]["series"]["position"][0][0] > 0.9
 
 
 def test_multirobot_urdf_extra_is_an_explicit_error(tmp_path: Path):

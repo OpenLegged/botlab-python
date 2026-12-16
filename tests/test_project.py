@@ -703,7 +703,7 @@ def test_project_digest_pinned_with_browser_publisher():
 
 def test_project_digest_matches_the_shared_vectors():
     """The vectors BotLab's build-embed.test.mjs and pythonRelease.test.ts
-    replay (mirrored by scripts/sync_sdk.py): all three digest copies must
+    replay (mirrored by scripts/sync_botlab_data.py): all three digest copies must
     answer alike."""
     vectors = json.loads(
         (Path(__file__).resolve().parent / "fixtures" / "project-digest-vectors.json").read_text(

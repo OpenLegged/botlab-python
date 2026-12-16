@@ -36,6 +36,34 @@ def test_sibling_nested_dependencies_match_native(scene):
     np.testing.assert_array_equal(original.body_mass, transformed.body_mass)
 
 
+def test_double_hyphen_in_a_comment_loads_like_mujoco(scene):
+    """XML 1.0 forbids ``--`` inside comments and MuJoCo accepts it (the shipped
+    models/g1/scene_29dof_soft_floor.xml has one); the closure must not be
+    stricter than the engine."""
+    mujoco = pytest.importorskip("mujoco")
+    scene.write_text("""<mujoco><compiler meshdir='../shared'/>
+        <!-- Contact time constant is ~0.03 s --
+             impact stiffness ~44% of rigid. -->
+        <asset><mesh name='terrain' file='tetra.obj'/></asset>
+        <include file='../shared/nested.xml'/></mujoco>""")
+    documents, assets = mjcf_dependencies(scene, root=scene.parent.parent)
+    assert len(documents) == 3
+    assert {p.name for p in assets} == {"tetra.obj"}
+    original = mujoco.MjModel.from_xml_path(str(scene))
+    transformed = _load_model_with_transform(scene, lambda xml: xml, mujoco)
+    np.testing.assert_array_equal(original.mesh_vert, transformed.mesh_vert)
+
+
+def test_other_malformed_xml_is_still_rejected(scene):
+    scene.write_text("<mujoco><worldbody><geom type='plane'</worldbody></mujoco>")
+    with pytest.raises(BotLabError, match='Invalid MJCF XML'):
+        mjcf_dependencies(scene)
+    # A comment with "--" that never closes is not the tolerated case either.
+    scene.write_text("<mujoco><worldbody><!-- a -- b <geom/></worldbody></mujoco>")
+    with pytest.raises(BotLabError, match='Invalid MJCF XML'):
+        mjcf_dependencies(scene)
+
+
 def test_missing_dependency_and_cycle_are_diagnostic(scene):
     (scene.parent.parent / 'shared/tetra.obj').unlink()
     with pytest.raises(BotLabError, match='tetra.obj'):

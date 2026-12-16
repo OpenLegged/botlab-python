@@ -362,6 +362,24 @@ new `{ws}`; both require the session token as `X-Botlab-Native-Token` and
 editor's file set, 500 `{error, exitCode, log}` when the subprocess fails to
 come up (the editor shows the reason and the stderr tail).
 
+### Run report
+
+`botlab run <dir> --native --report run.json` (or `BOTLAB_REPORT=run.json`) writes
+the machine-readable **`botlab-run-report` v1** document on completion, error and
+Ctrl+C alike: the project, how the run ended (with the project-code frame of a
+failure), the primary robot's floating-base series at control rate, every
+`sim.metrics` update and every requested reset with its reason. A relative
+path resolves against the directory the command is run from; a request that
+cannot be honored (a missing parent directory, `BOTLAB_REPORT_IO=1` without a
+report) exits 2 before anything runs. `BOTLAB_REPORT_IO=1` additionally records
+every ONNX input/output and the policy-order action into `<report stem>.io.npz`.
+
+The schema is the contract in BotLab's `docs/local-python-runtime.md`
+(§运行报告). This repository also runs multi-robot projects, so their reports
+carry one extra field: `robots`, a floating-base section per declared robot in
+the same shape as `base` (which stays the primary robot's). A single-robot
+report has no `robots` key and is exactly the documented layout.
+
 ## Documentation
 
 - [Project setup guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/project-setup.md)
@@ -541,20 +559,26 @@ Editable installs ship no UI either. Build the full frontend with
 to cache the runtime. Only commands that open the editor or export a site
 acquire it.
 
-`src/botlab/sdk/` mirrors only the flat Python SDK modules from BotLab's
-`src/domain/python/botlab/`. Re-sync after BotLab-side SDK changes with
-`python scripts/sync_sdk.py --botlab <BotLab checkout>`; the script rejects
-unexpected upstream subdirectories. The native runner and its tests are
-maintained in this repository under `src/botlab/_runtime/` and `tests/`;
-SDK synchronization never replaces them. `_host.py` is the CPython
-counterpart of the browser's JavaScript bridge; the native runtime installs
-its session into it via `set_runtime_session` before a project's `main.py`
-runs.
+The Python SDK is authored here: `src/botlab/sdk/` holds the flat modules
+BotLab serves in the browser, and BotLab references this repository as a
+submodule (`vendor/botlab-python`) instead of keeping a copy. Edit the SDK
+only in `src/botlab/sdk/`. The native runner and its tests are maintained in
+this repository under `src/botlab/_runtime/` and `tests/`. `_host.py` is the
+CPython counterpart of the browser's JavaScript bridge; the native runtime
+installs its session into it via `set_runtime_session` before a project's
+`main.py` runs.
 
-When changing the ownership boundary, land the native runtime migration in
-botlab-python first. Then remove BotLab's old native sources and switch its CI
-to the cross-repository golden contract check. This order keeps installed
-Python builds supplied with a runner throughout the transition.
+Data flows the other way: `python scripts/sync_botlab_data.py --botlab
+<BotLab checkout>` mirrors what BotLab's own tests generate into
+`tests/fixtures/` — the processor golden traces and the shared conformance
+vectors — byte for byte. Never copy those files by hand. A new or changed
+plan node therefore travels in three steps:
+
+1. Commit the SDK change and the native processor here.
+2. In BotLab, upgrade the submodule and add the TypeScript side of the node
+   together with its golden case.
+3. Back here, run the sync script and check that the golden passes
+   (`python -m botlab._runtime.golden_check tests/fixtures/processors.json`).
 
 ## Candidate wheel acceptance
 

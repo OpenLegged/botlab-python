@@ -473,8 +473,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--report",
         metavar="PATH",
-        help="write a machine-readable JSON run report (base-pose series per robot, "
-        "resets with reasons, sim.metrics series) after the run",
+        help="write the machine-readable v1 run report (JSON: project, run outcome, "
+        "the primary robot's base-pose series, resets with reasons, sim.metrics series; "
+        "multi-robot projects add a base section per robot) after the run; "
+        "BOTLAB_REPORT_IO=1 also records model inputs/outputs and the policy action",
     )
     run.add_argument(
         "--verbose",

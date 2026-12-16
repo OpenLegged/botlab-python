@@ -2,10 +2,36 @@
 from __future__ import annotations
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from ._errors import BotLabError
+
+_COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
+
+
+def _parse_mjcf(text, path):
+    """ElementTree parse with MuJoCo's one known leniency around comments.
+
+    XML 1.0 forbids ``--`` inside a comment; MuJoCo's parser accepts it, so a
+    strict parse rejects assets MuJoCo loads (a shipped scene's comment ends in
+    ``--``). Only that case is retried, with the double hyphens inside comments
+    spaced apart. Any other malformed document still fails with ElementTree's
+    error, and nothing downstream reads comment text.
+    """
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError as error:
+        relaxed = _COMMENT.sub(
+            lambda match: "<!--" + match.group(1).replace("--", "- -") + "-->", text
+        )
+        try:
+            if relaxed == text:
+                raise ValueError("no comment to relax")
+            return ET.fromstring(relaxed)
+        except (ET.ParseError, ValueError):
+            raise BotLabError(f'Invalid MJCF XML "{path}": {error}') from error
 
 
 def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
@@ -45,10 +71,7 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
             text = transform(text)
         if path == source and entry_transform is not None:
             text = entry_transform(text)
-        try:
-            document = ET.fromstring(text)
-        except ET.ParseError as error:
-            raise BotLabError(f'Invalid MJCF XML "{path}": {error}') from error
+        document = _parse_mjcf(text, path)
         documents[path] = document
         for element in document.iter():
             if element.tag == "include":

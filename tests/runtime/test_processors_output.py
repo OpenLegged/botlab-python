@@ -572,6 +572,63 @@ class PDProcessorPositionTest(unittest.TestCase):
         self.assertIn("Missing required inputs for position PD", str(ctx.exception))
 
 
+class DynamicPdProcessorTest(unittest.TestCase):
+    """``kpsInputSlot`` / ``kdsInputSlot``: gains that arrive as inputs each step
+    (PolicyController(robot, kp=Signal, kd=Signal)), ported from BotLab's
+    runtime_tests/test_dynamic_pd.py."""
+
+    def setUp(self):
+        self.config = dict(pdType="position", kps=[10, 20], kds=[1, 2],
+                           effortLimit=[100, 100], kpsInputSlot=3, kdsInputSlot=4)
+        self.processor = _output.PDProcessor()
+        self.processor.init(self.config, [2, 2, 2, 2, 2])
+        self.inputs = [f32([1, 2]), f32([0, 0]), f32([1, 1]), f32([30, 40]), f32([3, 4])]
+
+    def test_updates_native_torque_and_owned_substep_gain_views(self):
+        before = self.processor.get_substep_pd()
+        self.processor.compute(self.inputs)
+        np.testing.assert_array_equal(self.processor.output_buffers[0], [27, 76])
+        first = self.processor.get_substep_pd()
+        self.assertIs(before["kps"], first["kps"])
+        self.assertIs(before["kds"], first["kds"])
+        self.assertIsNot(first["kps"], self.inputs[3])
+        self.inputs[3][:] = 0
+        self.inputs[4][:] = 1
+        np.testing.assert_array_equal(first["kps"], [30, 40])
+        self.processor.compute(self.inputs)
+        np.testing.assert_array_equal(self.processor.output_buffers[0], [-1, -1])
+        self.assertIs(first["kps"], self.processor.get_substep_pd()["kps"])
+        np.testing.assert_array_equal(first["kps"], [0, 0])
+
+    def test_invalid_gain_is_rejected_before_either_gain_changes(self):
+        for bad in [-1, np.nan, np.inf]:
+            with self.subTest(bad=bad):
+                self.inputs[4][1] = bad
+                with self.assertRaisesRegex(ValueError, r"kds input\[1\] must be finite and >= 0"):
+                    self.processor.compute(self.inputs)
+                np.testing.assert_array_equal(self.processor.get_substep_pd()["kps"], [10, 20])
+                np.testing.assert_array_equal(self.processor.get_substep_pd()["kds"], [1, 2])
+
+    def test_rejects_disconnected_or_wrong_dimension_gain_inputs(self):
+        for slot in [None, 0, 2, 3.5, "3", 6]:
+            with self.subTest(slot=slot):
+                with self.assertRaisesRegex(ValueError, "kpsInputSlot"):
+                    _output.PDProcessor().init(
+                        dict(self.config, kpsInputSlot=slot), [2, 2, 2, 2, 2]
+                    )
+        with self.assertRaisesRegex(ValueError, "exactly 2"):
+            _output.PDProcessor().init(self.config, [2, 2, 2, 1, 2])
+        with self.assertRaisesRegex(ValueError, "Missing kds input"):
+            self.processor.compute(self.inputs[:4])
+        self.inputs[3] = f32([1])
+        with self.assertRaisesRegex(ValueError, "kps input must contain exactly 2"):
+            self.processor.compute(self.inputs)
+        with self.assertRaisesRegex(ValueError, "must be distinct"):
+            _output.PDProcessor().init(
+                dict(self.config, kdsInputSlot=3), [2, 2, 2, 2, 2]
+            )
+
+
 class PDProcessorValidationTest(unittest.TestCase):
     def dims(self):
         return [1, 1, 1]
