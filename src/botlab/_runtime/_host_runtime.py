@@ -1005,6 +1005,20 @@ class LocalRuntimeSession:
 
             processor.run = run
 
+    def set_substep_limiter(self, limiter):
+        """Bound what reaches the actuators: ``limiter(SubstepCommand)`` runs
+        before every physics substep of every control step (see
+        ``MujocoPhysics.set_substep_limiter``). ``None`` removes it. Explicit
+        about adapters: one without the hook refuses instead of ignoring
+        the limiter."""
+        setter = getattr(self._physics, "set_substep_limiter", None)
+        if setter is None:
+            raise RuntimeError(
+                "[botlab] this session's physics adapter has no substep limiter hook "
+                f"({type(self._physics).__name__})"
+            )
+        setter(limiter)
+
     def registerSubstepObserver(self, callback):
         if self._substep_observer is not None:
             raise RuntimeError("[botlab] on_substep accepts exactly one observer")

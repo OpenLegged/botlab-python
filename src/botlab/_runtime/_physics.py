@@ -9,6 +9,10 @@ qpos by 7, qvel by 6 — exactly like ctrlOffset() in the worker.
 Observation filling and contact timing arrive with the observation assembly
 integration; everything here is the physics half only.
 
+An executor limiter (``set_substep_limiter``) may bound what reaches the
+actuators — a torque-speed envelope, a saturation curve — right before every
+substep, without subclassing the adapter.
+
 Ray scans and physics-step sensor samples (``obs-ray-scan`` /
 ``obs-sensor-samples``) are the one observation family the worker produces
 around its own step loop, so the adapter owns their state
@@ -56,6 +60,32 @@ def _reset_candidate_offsets():
 
 
 RESET_CANDIDATE_OFFSETS = _reset_candidate_offsets()
+
+
+class SubstepCommand:
+    """What one physics substep is about to apply — handed to the executor
+    limiter right before the step.
+
+    ``data.ctrl`` already holds ``command`` when the limiter runs: the raw
+    control of this control step with the substep PD torque written into its
+    slots. The limiter edits ``data.ctrl`` in place (``qpos`` / ``qvel`` are
+    the live state the step starts from, ``model`` the composed model);
+    ``command`` stays what was asked for, so a slot the limiter held back can
+    tell the request from what it applied. ``substep`` counts from 0 within
+    the control step; ``substep_pd`` is the period's prepared PD view (its
+    ``ctrl_indices`` / ``effort_min`` / ``effort_max``), or None.
+    """
+
+    __slots__ = ("model", "data", "qpos", "qvel", "command", "substep_pd", "substep")
+
+    def __init__(self, model, data, command, substep_pd, substep):
+        self.model = model
+        self.data = data
+        self.qpos = data.qpos
+        self.qvel = data.qvel
+        self.command = command
+        self.substep_pd = substep_pd
+        self.substep = substep
 
 
 class MujocoPhysics:
@@ -118,6 +148,7 @@ class MujocoPhysics:
         self._physics_step_index = 0
         self._sensor_sequences = {}
         self._scans = ScanRuntime()
+        self._substep_limiter = None
         if robot_states is None:
             self._apply_initial_state()
 
@@ -239,6 +270,17 @@ class MujocoPhysics:
     def actuator_force(self):
         return self.data.actuator_force
 
+    def set_substep_limiter(self, limiter):
+        """Install the executor limiter: ``limiter(SubstepCommand)``, called
+        before every physics substep with ``data.ctrl`` holding what the step
+        is about to apply; it edits ``data.ctrl`` in place. ``None`` removes
+        it. A limiter that raises fails the control step, naming the physics
+        step. It is a bound on the actuator command only: it sees the request
+        and the state, never the step's outcome."""
+        if limiter is not None and not callable(limiter):
+            raise TypeError("[botlab] a substep limiter must be callable")
+        self._substep_limiter = limiter
+
     def step_substeps(self, steps, ctrl=None, substep_pd=None, observer=None):
         data = self.data
         if (ctrl is not None or substep_pd is not None) and self._pending:
@@ -265,9 +307,26 @@ class MujocoPhysics:
         # The page's playing drag holds for exactly this control step's
         # substeps (``dragForce`` in the worker); no new drag means release.
         drag, self._drag = self._drag, None
+        limiter = self._substep_limiter
+        # With a limiter the request is kept apart from what reaches the
+        # actuators: the PD overwrites its own slots and the limiter may hold
+        # a slot back, yet every substep starts from the full request again
+        # (a slowing motor can regain torque within the control period).
+        requested = data.ctrl.copy() if limiter is not None else data.ctrl
         for step_index in range(steps):
             if prepared is not None:
-                prepared.apply(data.qpos, data.qvel, data.ctrl)
+                prepared.apply(data.qpos, data.qvel, requested)
+            if limiter is not None:
+                data.ctrl[:] = requested
+                try:
+                    limiter(SubstepCommand(
+                        self.model, data, requested, prepared, step_index,
+                    ))
+                except Exception as error:
+                    raise RuntimeError(
+                        "[botlab] the substep limiter failed at physics step "
+                        f"{self._physics_step_index + 1}: {error}"
+                    ) from error
             data.qfrc_applied[:] = 0
             if drag is not None:
                 body_id, force, point = drag
