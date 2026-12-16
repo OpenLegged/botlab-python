@@ -164,3 +164,20 @@ def test_release_rejects_invalid_panels_even_with_valid_digest(panels_project):
     project = replace(project, project_digest=python_release_project_digest(project.manifest, project.files))
     with pytest.raises(BotLabError, match="digits"):
         create_project_archive(project)
+
+
+def test_runtime_channels_cover_the_gateway_telemetry():
+    """The runtime tile sources: the local loop's own and the OMO gateway's
+    (loop deadline misses, the target's control rate and per-step timings)."""
+    from botlab.sdk import _panels
+
+    tiles = [
+        "runtime:controlFrequency", "runtime:deadlineMiss", "runtime:loopDeadlineMiss",
+        "runtime:targetControlHz", "runtime:computeMs", "runtime:loopMs",
+        "runtime:inferenceCalls", "runtime:inferenceMs", "runtime:receiptMs",
+        "runtime:overheadMs",
+    ]
+    section = {"tiles": tiles, "candidates": tiles}
+    assert _panels.normalize_panels({"metrics": section})["tiles"] == tiles
+    with pytest.raises(ValueError, match='invalid channel id "runtime:notAChannel"'):
+        _panels.normalize_panels({"metrics": {**section, "tiles": ["runtime:notAChannel"]}})

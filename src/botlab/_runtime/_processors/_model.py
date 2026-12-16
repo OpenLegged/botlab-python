@@ -156,6 +156,8 @@ class ModelProcessor:
         self._policy_runtimes = []
         self._last_policy_mode = None
         self._pending_policy_reset_keys = set()
+        # policy_bank(enabled=...): the scalar input slot that gates inference.
+        self._enabled_slot = None
 
     def init(self, config, input_dims):
         node_id = config.get("nodeId")
@@ -185,6 +187,16 @@ class ModelProcessor:
         self._control_decimation = self._parse_control_decimation(config)
         self._constants_config = config.get("constants")
         self._extra_inputs_config = config.get("extraInputs")
+        self._enabled_slot = config.get("enabledSlot")
+        if self._enabled_slot is not None and (
+            not self._use_policy_bank
+            or self._enabled_slot != len(input_dims) - 1
+            or input_dims[self._enabled_slot] != 1
+        ):
+            raise ValueError(
+                f"[ModelProcessor] policy bank enabled must be a scalar input for node "
+                f"{self._node_id}"
+            )
         if self._use_policy_bank:
             self._init_policy_bank(config, input_dims, policies)
             return
@@ -757,6 +769,21 @@ class ModelProcessor:
         return states
 
     def _compute_policy_bank(self, inputs):
+        if self._enabled_slot is not None:
+            enabled = np.asarray(inputs[self._enabled_slot]).ravel()[0] if (
+                self._enabled_slot < len(inputs) and inputs[self._enabled_slot] is not None
+            ) else None
+            if enabled is None:
+                raise ValueError(
+                    f"[ModelProcessor] policy bank enabled input is missing for node "
+                    f"{self._node_id}"
+                )
+            if float(enabled) <= 0:
+                # Disabled: zeros out, the decimation counter back to its
+                # first step, no inference. Upstream features still compute.
+                self.output_buffers[0][:] = 0.0
+                self._step_count = 0
+                return
         mode_input = inputs[0] if inputs else None
         if mode_input is None or np.size(mode_input) != 1:
             raise ValueError(

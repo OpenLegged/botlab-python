@@ -7,6 +7,7 @@ the local runtime is only complete when every group is ported.
 
 _GROUP_MODULES = (
     "_parts", "_math", "_temporal", "_modes", "_output", "_model", "_signal_sampling",
+    "_python",
 )
 
 

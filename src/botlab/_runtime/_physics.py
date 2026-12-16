@@ -515,13 +515,15 @@ class MujocoPhysics:
         for binding in executor.observation_bindings:
             fill_observation(binding, context)
 
-    def robot_observation(self, robot_id):
+    def robot_observation(self, robot_id, bindings=None):
+        """The robot's base observation; ``bindings`` adds the named
+        ``bind_observations`` fields sampled off the same state."""
         _resource, dimension, qpos_offset, qvel_offset, scope = self._robot_layout(robot_id)
         actuator_start = scope["actuator_start"]
         base = scope["qpos_start"]
         base_vel = scope["qvel_start"]
         actuator_force = np.asarray(self.data.actuator_force, dtype=np.float64)
-        return {
+        result = {
             "qpos": np.asarray(self.data.qpos, dtype=np.float64).tolist(),
             "qvel": np.asarray(self.data.qvel, dtype=np.float64).tolist(),
             "joint_position": np.asarray(
@@ -543,6 +545,19 @@ class MujocoPhysics:
                 self.data.qvel[base_vel : base_vel + 6], dtype=np.float64
             ).tolist(),
         }
+        if bindings:
+            # Robot.bind_observations(...) fields: sampled like the browser's
+            # captureNamedObservations, in the robot's own namespace.
+            from ._observations import get_mujoco_observation
+
+            context = {"model": self.model, "data": self.data, "namePrefix": scope["name_prefix"]}
+            for name, signal in bindings.items():
+                context["nodeData"] = signal["data"]
+                values = get_mujoco_observation(signal["type"], context)
+                if len(values) != signal["data"]["dim"] or not np.isfinite(values).all():
+                    raise ValueError(f"[botlab] invalid observation {name!r} for {robot_id}")
+                result[name] = values.tolist()
+        return result
 
     def robot_scope(self, robot_id):
         """The robot's composed-model scope (qpos/qvel/ctrl start + prefix)."""

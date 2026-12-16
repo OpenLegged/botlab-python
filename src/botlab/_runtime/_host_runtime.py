@@ -17,6 +17,7 @@ import select
 import sys
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 
 from .._host import (
     SENSOR_SAMPLES_NODE_TYPE,
@@ -207,6 +208,10 @@ class LocalRuntimeSession:
         self._reset_callback = None
         self._step_callback = None
         self._step_robot_ids = None
+        # Robot.bind_observations(...) fields per robot, and the snapshot of
+        # every controlled robot frozen before a custom step's first callback.
+        self._observation_bindings = {}
+        self._step_observations = {}
         self._current_frame = None
         self._in_plan_step = False
         self._pending_plan_reset = None
@@ -295,6 +300,12 @@ class LocalRuntimeSession:
                 errors.append(error)
         self._groups = []
         try:
+            from ._processors._python import clear_graph_computations
+
+            clear_graph_computations()
+        except Exception as error:
+            errors.append(error)
+        try:
             from ._observations import dispose_camera_renderers
 
             dispose_camera_renderers()
@@ -352,6 +363,7 @@ class LocalRuntimeSession:
         metrics = plan.get("metrics")
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
         self._bind_plan_metrics(executor, metrics)
+        self._scope_observation_bindings(executor, None, "")
         self._executor = executor
         self._plan_nodes = nodes
         self._plan_output = plan.get("output") or {}
@@ -522,11 +534,14 @@ class LocalRuntimeSession:
                 self._display.publish_intro({"type": "readback", "values": values})
 
     def _publish_claimed_keys(self):
-        """Keys Python controllers asked ``key_pressed`` about: the page claims
-        them (preventDefault) and forwards them; published when the set grows."""
+        """Keys Python controllers asked ``key_pressed`` about, and the keys an
+        ``obs-user-input`` node declared: the page claims them (preventDefault)
+        and forwards them; published when the set grows."""
         if self._display is None:
             return
-        codes = sorted(self._queried_keys)
+        from ._command_input import queried_key_codes
+
+        codes = sorted(self._queried_keys | queried_key_codes())
         if codes and codes != self._published_claimed:
             self._published_claimed = codes
             self._display.publish_intro({"type": "claimedKeys", "codes": codes})
@@ -550,6 +565,40 @@ class LocalRuntimeSession:
             raise
         return executor, nodes
 
+    def _declared_robots(self):
+        import botlab_host
+
+        return [
+            item["id"] for item in botlab_host.project_state().manifest()["resources"]
+            if item["kind"] == "robot"
+        ]
+
+    def _scope_observation_bindings(self, executor, default_robot, namespace, declared=None):
+        """Point every observation binding at the robot it reads
+        (SimulationEngine.compile with ``robotOffsets``): an explicit
+        ``data.robot`` reference must name a declared robot, a node without
+        one reads ``default_robot`` — or the origin robot when that is None,
+        like a single plan's own nodes in the browser. ``declared`` is looked
+        up only when a node carries a reference.
+        """
+        for binding in executor.observation_bindings:
+            reference = _observation_robot_reference(binding["data"])
+            if reference is not None:
+                if declared is None:
+                    declared = self._declared_robots()
+                if reference not in declared:
+                    raise RuntimeError(
+                        f'[SimulationEngine] observation node "{binding["nodeId"]}" '
+                        f'references robot "{reference}", which has no scene offsets'
+                    )
+            robot_id = default_robot if reference is None else reference
+            if robot_id is not None:
+                scope = self._physics.robot_scope(robot_id)
+                binding["qposOffset"] = scope["qpos_start"]
+                binding["qvelOffset"] = scope["qvel_start"]
+                binding["namePrefix"] = scope["name_prefix"]
+            binding["scanKey"] = namespace + binding["nodeId"]
+
     def _register_controller_group(self, controllers, registry):
         """Native controller group: one compiled plan per declared robot.
 
@@ -558,16 +607,11 @@ class LocalRuntimeSession:
         bindings get the robot's composed-model scope so reads and writes
         land in the right slices.
         """
-        import botlab_host
-
         if not isinstance(controllers, list) or not controllers:
             raise RuntimeError(
                 "[botlab] PolicyController group plan.controllers must be a non-empty list"
             )
-        declared = [
-            item["id"] for item in botlab_host.project_state().manifest()["resources"]
-            if item["kind"] == "robot"
-        ]
+        declared = self._declared_robots()
         plan_robot_ids = []
         for index, sub_plan in enumerate(controllers):
             robot_id = sub_plan.get("robot") if isinstance(sub_plan, dict) else None
@@ -603,23 +647,7 @@ class LocalRuntimeSession:
                 # The bridge namespaces a group's node ids (``controller-N:``);
                 # the scans filed for this plan use the same key.
                 namespace = f"controller-{index}:"
-                for binding in executor.observation_bindings:
-                    # An explicit robot reference must name a declared robot
-                    # (SimulationEngine.compile); no reference reads this
-                    # sub-plan's own robot.
-                    reference = _observation_robot_reference(binding["data"])
-                    if reference is not None and reference not in declared:
-                        raise RuntimeError(
-                            f'[SimulationEngine] observation node "{binding["nodeId"]}" '
-                            f'references robot "{reference}", which has no scene offsets'
-                        )
-                    scope = self._physics.robot_scope(
-                        robot_id if reference is None else reference
-                    )
-                    binding["qposOffset"] = scope["qpos_start"]
-                    binding["qvelOffset"] = scope["qvel_start"]
-                    binding["namePrefix"] = scope["name_prefix"]
-                    binding["scanKey"] = namespace + binding["nodeId"]
+                self._scope_observation_bindings(executor, robot_id, namespace, declared)
                 groups.append({
                     "robot_id": robot_id,
                     "executor": executor,
@@ -821,12 +849,73 @@ class LocalRuntimeSession:
             )
         self._step_callback = callback
         self._step_robot_ids = ids
+        if unbound := self._observation_bindings.keys() - set(ids):
+            raise RuntimeError(f"observations for unknown robots: {sorted(unbound)}")
         self._report_controller("custom", [])
+
+    def registerObservations(self, robot_id, bindings):
+        """``Robot.bind_observations(...)``: bound in create_controller, before
+        Simulation.run registers the controller that reads them."""
+        from ..sdk._robot import _RESERVED_OBSERVATIONS
+
+        if (self._closed or self._step_callback is not None or self._executor is not None
+                or self._groups):
+            raise RuntimeError("bind_observations must be called in create_controller before Simulation.run")
+        if not isinstance(bindings, dict) or not bindings:
+            raise ValueError("bind_observations requires named signals")
+        fields = self._observation_bindings.setdefault(robot_id, {})
+        for name, signal in bindings.items():
+            if (not isinstance(name, str) or not name or name.strip() != name
+                    or name in _RESERVED_OBSERVATIONS or name in fields):
+                raise ValueError(f"invalid or duplicate observation {name!r} for {robot_id}")
+            if (not isinstance(signal, dict) or signal.get("type") != "obs-mujoco-query"
+                    or not isinstance(signal.get("data"), dict)):
+                raise ValueError(f"observation {name!r} requires a direct MuJoCo query Signal")
+        fields.update(deepcopy(bindings))
+
+    def registerComputation(self, name, execute, restart):
+        """A ``compute()`` node: registered by name for PythonComputationProcessor,
+        which calls ``run`` once per control step and shares the result. An
+        async project ``run`` completes on the session loop, like the modifier
+        hook's awaitables."""
+        from ._processors._python import register_graph_computation
+
+        def run(vectors, frame):
+            result = execute(vectors, frame.dt, frame.time, frame.index)
+            if inspect.isawaitable(result):
+                return self._loop.run_until_complete(result)
+            return result
+
+        register_graph_computation(name, run, restart)
 
     # -- runtime host surface (custom controllers) ------------------------------
 
-    def observe(self, robot_id):
+    def _robot_observation(self, robot_id):
+        # The bound fields are passed only when the robot has any: a physics
+        # adapter without bind_observations keeps its one-argument call.
+        bindings = self._observation_bindings.get(robot_id)
+        if bindings:
+            return self._physics.robot_observation(robot_id, bindings)
         return self._physics.robot_observation(robot_id)
+
+    def observe(self, robot_id):
+        if self._custom_step_active and robot_id in self._step_observations:
+            # The snapshot frozen before this step's first callback: every
+            # controller of the step reads one frame of the whole scene.
+            return {name: values.copy() for name, values in self._step_observations[robot_id].items()}
+        return self._robot_observation(robot_id)
+
+    def emitScene(self, event):
+        raise RuntimeError(
+            "[botlab] Simulation.emit_scene() needs a simulator-side scene module; "
+            "the local botlab-python runtime has none"
+        )
+
+    def sceneEvents(self):
+        raise RuntimeError(
+            "[botlab] Simulation.scene_events needs a simulator-side scene module; "
+            "the local botlab-python runtime has none"
+        )
 
     def observeSensor(self, sensor_id, channel=None):
         return self._physics.sensor_observation(sensor_id, channel)
@@ -1530,11 +1619,18 @@ class LocalRuntimeSession:
         self._current_step = step_index
         self._sample_report(step_index)
         self._custom_step_actions.clear()
+        # Freeze every controlled robot before the first callback, async groups
+        # included, so each controller reads one frame of the whole scene.
+        self._step_observations = {
+            robot_id: self._robot_observation(robot_id)
+            for robot_id in self._step_robot_ids or ()
+        }
         self._custom_step_active = True
         try:
             self._call_maybe_async(self._step_callback(dt, frame.time, frame.index))
         finally:
             self._custom_step_active = False
+            self._step_observations = {}
         missing = [
             robot_id for robot_id in (self._step_robot_ids or [])
             if robot_id not in self._custom_step_actions

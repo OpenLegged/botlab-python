@@ -388,6 +388,20 @@ def pressed_keys():
     return _INPUT["pressed_keys"]
 
 
+# Keys an ``obs-user-input`` node declared (keyboardCommands.ts
+# ``pythonQueriedCommandKeyCodes``): the presentation page claims them, the
+# same way it claims the keys a Python controller asks ``key_pressed`` about.
+_queried_key_codes = set()
+
+
+def add_queried_key_code(code):
+    _queried_key_codes.add(code)
+
+
+def queried_key_codes():
+    return frozenset(_queried_key_codes)
+
+
 def reset_input_state():
     """Drop per-episode interactive ramp states on reset (aligned with BotLab's
     ``ControlCommandInputState.reset()``): keyboard ramps, gamepad stick ramps,

@@ -331,10 +331,10 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
             raise BotLabError(
                 f"{label} carries no compiled plan (no {COMPILED_PLAN_ENTRY}): a project archive "
                 "alone cannot be played here. Either the project runs live Python "
-                "(Signal.action(modify=...) or a custom Controller.step()), which the standalone "
-                "site cannot execute, or the plan was never attached (`botlab build --site` "
-                "attaches it for projects with a plan). Import the archive into "
-                "the BotLab editor to run it."
+                "(Signal.action(modify=...), a compute() node or a custom Controller.step()), "
+                "which the standalone site cannot execute, or the plan was never attached "
+                "(`botlab build --site` attaches it for projects with a plan). Import the "
+                "archive into the BotLab editor to run it."
             )
         attachment = _parse_json(
             reader.read(COMPILED_PLAN_ENTRY, MAX_RELEASE_UNCOMPRESSED_BYTES), label, COMPILED_PLAN_ENTRY

@@ -6,7 +6,9 @@ builds the ported processor, replays the recorded step inputs and compares
 outputs. The frame contract mirrors the exporter exactly — dt=0.02,
 time=index*0.02, index=step — so frame-driven processors (proc-clock) see
 the same values on both sides. Run directly or via
-``python -m botlab._runtime.golden_check <path>``.
+``python -m botlab._runtime.golden_check <path>``. A ``proc-python`` case
+names a computation the replay registers the way the exporter's test does
+(``echo_with_frame``): the project's own functions live in the project.
 """
 
 import json
@@ -48,12 +50,33 @@ def _inject_motion_assets(case, config):
 
 def replay(golden_path, atol=1e-9):
     """Replay every case; returns (failures, total) with per-case details."""
+    from ._processors._python import clear_graph_computations, register_graph_computation
+
     with open(golden_path, encoding="utf-8") as handle:
         golden = json.load(handle)
     if golden.get("version") != 1:
         raise ValueError(f"unsupported golden version {golden.get('version')!r}")
 
     registry = build_registry()
+    # The ``proc-python`` case runs the exporter's own computation, registered
+    # by ``processorGoldenExport.test.ts`` before each case exactly like here.
+    register_graph_computation(
+        "echo_with_frame",
+        lambda inputs, frame: [inputs[0], np.array([frame.index], dtype=np.float32)],
+        reset=lambda: None,
+    )
+    # The traces were recorded with no keyboard or gamepad input.
+    from ._command_input import set_gamepads, set_pressed_keys
+
+    set_pressed_keys([])
+    set_gamepads([])
+    try:
+        return _replay_cases(golden, registry, atol)
+    finally:
+        clear_graph_computations()
+
+
+def _replay_cases(golden, registry, atol):
     failures = []
     total = 0
     for case in golden["cases"]:

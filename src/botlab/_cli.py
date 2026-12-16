@@ -16,8 +16,8 @@
   instead (push the directory to GitHub Pages and the demo runs from any
   sub-path) around the ``release.zip`` only the embed needs: the project
   archive plus its ``compiled.json``. Publishing does not depend on compiling:
-  a project with no compiled plan (``Signal.action(modify=...)``) still gets
-  its archive; ``--site`` refuses it.
+  a project with no compiled plan (``Signal.action(modify=...)``, a ``compute()``
+  node, a custom ``Controller``) still gets its archive; ``--site`` refuses it.
 - ``botlab validate`` / ``botlab ui`` / ``botlab docs`` — packaging dry-run,
   the browser runtime cache tools, and the bundled docs location.
 
@@ -65,9 +65,9 @@ def _print_project_summary(project) -> None:
         )
     else:
         print(
-            "[botlab] plan: Signal.action(modify=...) or a custom Controller.step() keeps the "
-            "project in Python — the editor runs it in Pyodide, `--native` locally; the project "
-            "archive is written all the same, only a site is out"
+            "[botlab] plan: Signal.action(modify=...), a compute() node or a custom "
+            "Controller.step() keeps the project in Python — the editor runs it in Pyodide, "
+            "`--native` locally; the project archive is written all the same, only a site is out"
         )
 
 

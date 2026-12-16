@@ -43,6 +43,23 @@ class FakeSession:
     def requestReset(self, reason, spec=None):
         self.calls.append(("requestReset", reason, spec))
 
+    def registerObservations(self, rid, bindings):
+        self.calls.append(("registerObservations", rid, bindings))
+
+    def registerComputation(self, name, run, reset):
+        self.calls.append(("registerComputation", name))
+
+    def emitScene(self, event):
+        self.calls.append(("emitScene", dict(event)))
+
+    def sceneEvents(self):
+        self.calls.append(("sceneEvents",))
+        return [{"kind": "ball"}]
+
+    def readMujoco(self, rid, query, target=None, start=None, length=None):
+        self.calls.append(("readMujoco", rid, query, target, start, length))
+        return [0.25]
+
 
 @pytest.fixture()
 def clean_state():
@@ -144,6 +161,93 @@ def test_uninstalling_session_restores_offline_errors(clean_state):
     _host.set_runtime_session(None)
     with pytest.raises(BotLabError, match="offline packager never steps"):
         _host.observe("Robot")
+
+
+def test_robot_read_keeps_its_whole_chain_through_the_session(clean_state):
+    """Robot.read() stays public SDK: it reads the live MuJoCo state inside
+    Controller.step, next to the frozen observe() snapshot."""
+    from botlab import Robot
+
+    session = FakeSession()
+    _host.set_runtime_session(session)
+    robot = Robot._from_id("Robot")
+    assert robot.read("site.xpos", target="tool", start=1, length=3) == [0.25]
+    assert session.calls == [("readMujoco", "Robot", "site.xpos", "tool", 1, 3)]
+    _host.set_runtime_session(None)
+    with pytest.raises(BotLabError, match="offline packager never steps"):
+        robot.read("qpos")
+
+
+def test_scene_events_delegate_to_the_session_and_stay_explicit_offline(clean_state):
+    from botlab import Simulation
+
+    simulation = Simulation()
+    session = FakeSession()
+    _host.set_runtime_session(session)
+    simulation.emit_scene({"kind": "ball", "pose": [1.0, 0.0]})
+    assert simulation.scene_events == [{"kind": "ball"}]
+    assert session.calls[-2:] == [
+        ("emitScene", {"kind": "ball", "pose": [1.0, 0.0]}),
+        ("sceneEvents",),
+    ]
+    with pytest.raises(TypeError, match="emit_scene requires an event dictionary"):
+        simulation.emit_scene(["ball"])
+    _host.set_runtime_session(None)
+    # No runtime, or a runtime without a simulator-side scene: never a silent
+    # no-op or an empty list.
+    with pytest.raises(BotLabError, match="simulator-side scene module"):
+        simulation.emit_scene({"kind": "ball"})
+    with pytest.raises(BotLabError, match="simulator-side scene module"):
+        _ = simulation.scene_events
+
+
+def test_bind_observations_validates_and_records_offline(clean_state):
+    from botlab import Robot
+
+    _host.begin_project_declaration({})
+    _host.declareResource("robot", "Robot", "robot.xml", None, None, ROBOT_CONFIG)
+    robot = Robot._from_id("Robot")
+    query = {"type": "obs-mujoco-query",
+             "data": {"query": "site.xpos", "target": "tool", "length": 3, "dim": 3}}
+    robot.bind_observations(tool=robot.mujoco("site.xpos", 3, target="tool"))
+    robot.bind_observations(load=robot.sensor_data("load", size=6))
+    assert _host.ACTIVE._bound_observations == {"Robot": {
+        "tool": query,
+        "load": {"type": "obs-mujoco-query",
+                 "data": {"query": "sensor.data", "target": "load", "length": 6, "dim": 6}},
+    }}
+    # A bound field never shadows a built-in one, and is bound once.
+    with pytest.raises(ValueError, match="bind_observations invalid or reserved field 'qpos'"):
+        robot.bind_observations(qpos=robot.qpos([0, 1, 2]))
+    with pytest.raises(ValueError, match="bind_observations invalid or reserved field ' padded '"):
+        robot.bind_observations(**{" padded ": robot.mujoco("qpos", 3)})
+    with pytest.raises(BotLabError, match='Invalid or duplicate observation name "tool"'):
+        robot.bind_observations(tool=robot.mujoco("site.xpos", 3, target="tool"))
+    # Only a direct MuJoCo query Signal: a named observation, a derived
+    # expression or an output slot is refused.
+    with pytest.raises(TypeError, match="bind_observations field 'dof' requires a direct MuJoCo query Signal"):
+        robot.bind_observations(dof=robot.base_height())
+    with pytest.raises(TypeError, match="bind_observations field 'scaled' requires a direct MuJoCo query Signal"):
+        robot.bind_observations(scaled=robot.mujoco("qpos", 3) * 2.0)
+    with pytest.raises(ValueError, match="bind_observations requires at least one named signal"):
+        robot.bind_observations()
+    with pytest.raises(BotLabError, match="Unknown resource 'Arm'"):
+        Robot._from_id("Arm").bind_observations(tool=robot.mujoco("qpos", 3))
+    _host.registerStep(lambda: None, ["Robot"])
+    with pytest.raises(BotLabError, match="bind_observations must be called in create_controller before"):
+        robot.bind_observations(late=robot.mujoco("qpos", 3))
+
+
+def test_register_computation_only_matters_to_a_runtime(clean_state):
+    """Packaging collects the plan a compute() node sits in; the project
+    functions are handed to a runtime session and nothing else."""
+    run = lambda vectors, dt, time, index: [vectors[0]]  # noqa: E731
+    reset = lambda: None  # noqa: E731
+    _host.registerComputation("sense", run, reset)  # offline: no error, nothing kept
+    session = FakeSession()
+    _host.set_runtime_session(session)
+    _host.registerComputation("sense", run, reset)
+    assert session.calls == [("registerComputation", "sense")]
 
 
 def test_project_state_reset_collects_a_flat_manifest(clean_state, tmp_path):

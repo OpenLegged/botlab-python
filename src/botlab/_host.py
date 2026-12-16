@@ -682,6 +682,9 @@ class HostSession:
         self._policy_controller_plan: dict | None = None
         self._plan_has_modifier = False
         self._has_custom_controller = False
+        # robot id -> {field name: {"type", "data"}} declared by
+        # Robot.bind_observations(); the runtime session samples them per step.
+        self._bound_observations: dict[str, dict] = {}
         self._declaration_closed = False
 
     def finish_declaration(self) -> None:
@@ -830,6 +833,40 @@ class HostSession:
         # there is no plan to collect: only the fact is recorded, and the package
         # is written without one.
         self._has_custom_controller = True
+
+    def register_observations(self, robot_id, bindings):
+        """``Robot.bind_observations(...)``: named MuJoCo query fields a custom
+        controller reads next to the built-in observation. They are bound
+        before the controller registers, and every field once per robot; the
+        runtime session samples them at each control step."""
+        if self._has_custom_controller or self._policy_controller_plan is not None:
+            raise BotLabError(
+                "bind_observations must be called in create_controller before Simulation.run"
+            )
+        rid = str(robot_id)
+        self.require_resource(rid, "robot")
+        if not isinstance(bindings, dict) or not bindings:
+            raise BotLabError("bind_observations requires named signals")
+        # One list with the SDK: the fields observe() always carries.
+        from .sdk._robot import _RESERVED_OBSERVATIONS
+
+        fields = self._bound_observations.setdefault(rid, {})
+        for name, node in bindings.items():
+            if (
+                not isinstance(name, str)
+                or not name
+                or name.strip() != name
+                or name in _RESERVED_OBSERVATIONS
+                or name in fields
+            ):
+                raise BotLabError(f'Invalid or duplicate observation name "{name}"')
+            if (
+                not isinstance(node, dict)
+                or node.get("type") != "obs-mujoco-query"
+                or not isinstance(node.get("data"), dict)
+            ):
+                raise BotLabError("Expected a MuJoCo observation node")
+            fields[name] = deepcopy(node)
 
     # -- SDK runtime queries --------------------------------------------------
 
@@ -1295,6 +1332,20 @@ def registerStep(proxy, robot_ids=None):  # noqa: N802
     _active().register_custom_controller()
 
 
+def registerObservations(robot_id, bindings):  # noqa: N802
+    if _runtime_session is not None:
+        return _runtime_session.registerObservations(robot_id, bindings)
+    _active().register_observations(robot_id, bindings)
+
+
+def registerComputation(name, run, reset):  # noqa: N802
+    # A ``compute()`` node is per-frame Python: packaging collects the plan it
+    # sits in but carries no compiled plan for it (``_project._load_project``);
+    # the project functions matter only to a runtime that executes the source.
+    if _runtime_session is not None:
+        return _runtime_session.registerComputation(name, run, reset)
+
+
 def registerSubstepObserver(callback):  # noqa: N802
     if _runtime_session is not None:
         return _runtime_session.registerSubstepObserver(callback)
@@ -1356,6 +1407,14 @@ predictModel = _runtime_only(
 readMujoco = _runtime_only(
     "readMujoco",
     "Robot mujoco queries require the live simulation runtime; the offline packager never steps.",
+)
+emitScene = _runtime_only(
+    "emitScene",
+    "Simulation.emit_scene() requires a simulator-side scene module; the offline packager has none.",
+)
+sceneEvents = _runtime_only(
+    "sceneEvents",
+    "Simulation.scene_events requires a simulator-side scene module; the offline packager has none.",
 )
 loadMotion = _runtime_only(
     "loadMotion",

@@ -270,8 +270,8 @@ refuses the site's binaries (nothing outside `assets/` may be non-text).
 The project must be self-contained: every resource lives under `assets/` in
 the project directory, and Python sources, presets and config stay outside
 it. A project whose controller needs a live Python runtime
-(`Signal.action(modify=...)` or a custom `Controller.step()`) has no compiled
-plan, hence no `release.zip`: `botlab build` still writes its project archive
+(`Signal.action(modify=...)`, a `compute()` node or a custom `Controller.step()`)
+has no compiled plan, hence no `release.zip`: `botlab build` still writes its project archive
 (for workspace import), but `--site` refuses it with a hint before anything
 is written.
 
@@ -305,8 +305,8 @@ BOTLAB_STEPS=500 botlab run my-robot-project --headless
   the browser brings its own runtimes.
 - `botlab run --native` installs the live session before `main.py` executes,
   so it runs the same projects as `botlab build` (compiled `PolicyController`
-  plans and `Signal.action(modify=...)` hooks) and custom `Controller.step()`
-  classes alike.
+  plans and `Signal.action(modify=...)` hooks), `compute()` nodes and custom
+  `Controller.step()` classes alike.
 - Ray scans (`robot.ray_scan`), physics-step sensor rows (`robot.sensor_samples`)
   and the signal processors `sample_hold` / `dropout` run natively with the
   browser's semantics: the sampling width is written into the plan when the
@@ -517,10 +517,10 @@ plan on every control frame without crossing into Python.
 Current constraints:
 
 - `main.py` must use the standard four-line entry point.
-- `Signal.action(modify=...)` callbacks and custom `Controller.step()`
-  implementations need a live Python runtime: the browser debug loop
-  (`botlab run`) runs them in Pyodide and `botlab run --native` / `--headless`
-  runs them locally. The project has no compiled plan, so there is no
+- `Signal.action(modify=...)` callbacks, `compute()` nodes and custom
+  `Controller.step()` implementations need a live Python runtime: the browser
+  debug loop (`botlab run`) runs them in Pyodide and `botlab run --native` /
+  `--headless` runs them locally. The project has no compiled plan, so there is no
   `release.zip` for it: `botlab build` writes its project archive all the same
   (it imports into the editor), while `botlab build --site` refuses it with a
   hint.

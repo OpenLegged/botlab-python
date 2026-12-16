@@ -65,8 +65,9 @@
 |--------|------|--------------|----------------------|----------------|
 | `Signal.action(modify=fn)` | 每帧一个任意 Python 回调（fn 可 async） | ✅ 浏览器内 Pyodide 运行 | ✅ 本地 CPython 运行 | ✅ 项目包照常产出、导入编辑器运行；出不了 `release.zip`，`--site` 拒绝并提示 |
 | 自定义 `Controller.step()` | 整控制器走 Python | ✅ 同上（Pyodide 形态） | ✅ 同上 | ✅ 同上 |
+| `compute(name, inputs=, outputs=, run=)` | 计划里的逐帧 Python 计算节点（可多个；命名输入、固定输出维度；同一控制步只执行一次、结果共享） | ✅ 浏览器内 Pyodide 运行 | ✅ 本地 CPython 运行 | ✅ 项目包照常产出、导入编辑器运行；出不了 `release.zip`，`--site` 拒绝并提示 |
 
-两种逃生口都**没有 compiledController**。发布不依赖编译：`modify=fn` 和自定义 `Controller`
+三种逃生口都**没有 compiledController**。发布不依赖编译：`modify=fn`、`compute()` 和自定义 `Controller`
 的工程照样产出 `project.botlab.zip` 项目包（与编辑器「保存项目」「发布」同形，编辑器
 「导入工作区」读的就是它）。项目包本来就只有源码与资产、不带编译计划；`compiled.json`
 只进站点自己的 `release.zip`（项目包 + 根级 `compiled.json`），embed 运行时和静态站点读的
