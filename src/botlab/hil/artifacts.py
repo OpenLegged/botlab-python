@@ -185,7 +185,47 @@ def validate_loaded_project(project_dir: Path, loaded: dict, expected_sources: d
                        "before running it. " + str(exc)) from exc
 
 
-def build_resource_entries(project_dir: Path, project) -> tuple[list[dict], dict]:
+def _maybe_compile_model(
+    project_dir: Path,
+    resource: dict,
+    content: bytes,
+    target_accelerators: list[str] | None,
+    compile_options: dict | None,
+) -> bytes:
+    """Auto-compile an ONNX model for a board accelerator when available on host."""
+    if not target_accelerators or resource.get("kind") not in MODEL_KINDS:
+        return content
+    source = str(resource.get("source", ""))
+    if not source.lower().endswith(".onnx"):
+        return content
+    from .compilers import discover_compilers, prepare_model_for_target
+
+    available = discover_compilers()
+    compiler_name = next((acc for acc in target_accelerators if acc != "onnxruntime" and acc in available), None)
+    if not compiler_name:
+        return content
+    onnx_path = (project_dir / source).resolve()
+    if not onnx_path.is_file():
+        return content
+    opts = dict(compile_options or {})
+    quant = str(opts.pop("quant", "fp16" if compiler_name == "rknn" else "int8"))
+    calib = opts.pop("calib_samples", None)
+    try:
+        artifact = prepare_model_for_target(
+            onnx_path, compiler_name, calib_samples=calib, quant=quant, options=opts or None,
+        )
+    except HilError:
+        return content
+    return artifact.path.read_bytes() if artifact.path != onnx_path else content
+
+
+def build_resource_entries(
+    project_dir: Path,
+    project,
+    *,
+    target_accelerators: list[str] | None = None,
+    compile_options: dict | None = None,
+) -> tuple[list[dict], dict]:
     """Content-addressed entries plus contents for every packageable resource.
 
     The same rule on both packaging channels: a resource ships when its source
@@ -200,8 +240,12 @@ def build_resource_entries(project_dir: Path, project) -> tuple[list[dict], dict
         if not _packageable(resource):
             continue
         content = _resource_content(project_dir, resource)
-        if resource["kind"] in MODEL_KINDS:
+        source_path = str(resource.get("source", "")).lower()
+        if resource["kind"] in MODEL_KINDS and (not source_path or source_path.endswith(".onnx")):
             require_embedded_tensors(content)
+            content = _maybe_compile_model(
+                project_dir, resource, content, target_accelerators, compile_options
+            )
         digest = hashlib.sha256(content).hexdigest()
         path = f"blobs/{digest}"
         contents[path] = content
@@ -211,15 +255,26 @@ def build_resource_entries(project_dir: Path, project) -> tuple[list[dict], dict
     return resources, contents
 
 
-def build_project(project_dir: Path, expected_sources: dict | None = None) -> dict:
+def build_project(
+    project_dir: Path,
+    expected_sources: dict | None = None,
+    *,
+    backend: str = "onnxruntime",
+    target_accelerators: list[str] | None = None,
+    compile_options: dict | None = None,
+) -> dict:
     """Compile declarations and package every project-local resource."""
+    if not isinstance(backend, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,200}", backend):
+        raise HilError("Invalid deployment backend name")
     project_dir = Path(project_dir).resolve()
     project = _load_declarations(project_dir, expected_sources)
     identity = _project_identity(project_dir)
-    resources, contents = build_resource_entries(project_dir, project)
+    resources, contents = build_resource_entries(
+        project_dir, project, target_accelerators=target_accelerators, compile_options=compile_options,
+    )
     resources = sorted(resources, key=lambda item: (item["kind"], item["id"]))
     manifest = {"schema": 1, "project": {"id": identity, "name": project.manifest["project"]["name"]},
-                "execution_kind": "model-service", "backend": "onnxruntime",
+                "execution_kind": "model-service", "backend": backend,
                 "project_digest": project.project_digest,
                 "control_hz": project.manifest["runtime"]["controlHz"],
                 "physics_hz": project.manifest["runtime"]["physicsHz"],
@@ -248,8 +303,10 @@ def validate_manifest(value):
         raise HilError("Invalid deployment manifest")
     if value["schema"] != 1 or type(value["schema"]) is not int:
         raise HilError("Unsupported deployment schema")
-    if value["execution_kind"] != "model-service" or value["backend"] != "onnxruntime":
-        raise HilError("This deployment format supports model-service / onnxruntime only")
+    if value["execution_kind"] != "model-service":
+        raise HilError("This deployment format supports model-service only")
+    if not isinstance(value["backend"], str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,200}", value["backend"]):
+        raise HilError("Invalid deployment backend name")
     _digest(value["project_digest"])
     for field in ("control_hz", "physics_hz"):
         number = value[field]

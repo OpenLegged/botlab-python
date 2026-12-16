@@ -373,6 +373,54 @@ class HilHost:
             stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return stream, tunnel, device
 
+    def _start_gateway(self, body):
+        from .devices import LinuxDevice, inspect_host_key
+
+        if body.get("target"):
+            device = self._device(body)
+        else:
+            host = str(body.get("host") or "").strip()
+            user = str(body.get("user") or "").strip()
+            port = int(body.get("port") or 22)
+            ssh_cfg = {"host": host, "user": user, "port": port}
+            if body.get("identity_file"):
+                ssh_cfg["identity_file"] = str(body["identity_file"])
+            creds = {}
+            if body.get("password"):
+                creds["password"] = str(body["password"])
+            if body.get("host_key"):
+                creds["host_key"] = str(body["host_key"])
+            elif body.get("trust_host_key"):
+                hk = inspect_host_key(host, port)
+                if not hk["known"] and hk["keys"]:
+                    creds["host_key"] = hk["keys"][0]["fingerprint"]
+            target = {
+                "id": "adhoc",
+                "name": host,
+                "transport": "ssh",
+                "root": str(body.get("root") or "~/botlab"),
+                "backend": str(body.get("backend") or "auto"),
+                "ssh": ssh_cfg,
+            }
+            device = LinuxDevice(target, creds, self._progress)
+        try:
+            return device.start_gateway(
+                gateway_port=int(body.get("gateway_port") or 50060),
+                device_id=body.get("device") or None,
+                backend=str(body.get("backend") or "auto"),
+                ort_threads=int(body.get("ort_threads") or 2),
+                cpu_affinity=body.get("cpu_affinity") or None,
+            )
+        finally:
+            device.close()
+
+    def _stop_gateway(self, body):
+        device = self._device(body)
+        try:
+            return device.stop_gateway()
+        finally:
+            device.close()
+
     def _inspect_device(self, body, provision=False):
         # Management jobs hold self.lock. Refuse an active session before any
         # device or connection changes; inspecting an idle target is read-only.
@@ -399,13 +447,29 @@ class HilHost:
             raise HilError("Stop the project before building or deploying")
         from .artifacts import build_project
         self._progress({"stage": "build", "message": "Validating the project and building its target application"})
-        self.artifact = build_project(self.project_dir, expected_sources=expected_sources)
+        device = self.device or {}
+        backend = device.get("backend") or "onnxruntime"
+        build_kwargs: dict = {"expected_sources": expected_sources}
+        if backend != "onnxruntime":
+            build_kwargs["backend"] = backend
+        accelerators = device.get("accelerators")
+        if isinstance(accelerators, list) and any(a != "onnxruntime" for a in accelerators):
+            build_kwargs["target_accelerators"] = accelerators
+        self.artifact = build_project(self.project_dir, **build_kwargs)
         self.application["built"] = self.artifact["manifest"]
         self.error = None
         return {"built": self.artifact["manifest"]}
 
     def _supports_projects(self):
         return bool(self.device and self.device.get("capabilities", {}).get("projects") == 1)
+
+    def _supports_project_deploy(self):
+        if not self._supports_projects():
+            return False
+        formats = self.device.get("formats")
+        if isinstance(formats, list):
+            return ".onnx" in formats
+        return self.device.get("backend") == "onnxruntime"
 
     def _projects(self):
         if not self._supports_projects():
@@ -610,6 +674,8 @@ class HilHost:
                 "/hil/targets/projects/remove": ("projects-remove", lambda: self._target_projects(body, remove=True)),
                 "/hil/devices/inspect": ("inspect", lambda: self._inspect_device(body)),
                 "/hil/devices/provision": ("provision", lambda: self._inspect_device(body, True)),
+                "/hil/devices/start-gateway": ("start-gateway", lambda: self._start_gateway(body)),
+                "/hil/devices/stop-gateway": ("stop-gateway", lambda: self._stop_gateway(body)),
             }
             if path in jobs:
                 return self._job(*jobs[path])
@@ -668,7 +734,7 @@ class HilHost:
             if path == "/hil/start-loaded":
                 self._validate_start_request(body.get("request_id"))
                 return self._job("run", lambda: self._start_loaded_project(body), request_id=body["request_id"])
-            if path == "/hil/start" and self._supports_projects() and self.device.get("backend") == "onnxruntime":
+            if path == "/hil/start" and self._supports_project_deploy():
                 return self._job("run", lambda: self._start_project(body), request_id=body.get("request_id"))
             if path == "/hil/start" and body.get("request_id") is not None:
                 return self._job("run", lambda: self._start_session(body), request_id=body["request_id"])

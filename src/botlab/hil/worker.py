@@ -8,7 +8,7 @@ import struct
 import threading
 from pathlib import Path
 
-from .backends import create_backend
+from .backends import apply_cpu_affinity, create_backend, parse_cpu_affinity
 from .protocol import HilError
 
 
@@ -88,8 +88,14 @@ def _serve(connection, backend_name, options):
     backend = None
     handles = {}
     try:
-        backend = create_backend(backend_name, options)
-        connection.send_bytes(_pack({"ok": True, "value": backend.describe()}))
+        opts = dict(options or {})
+        cpu_spec = opts.pop("cpu_affinity", None)
+        pinned = apply_cpu_affinity(parse_cpu_affinity(cpu_spec))
+        backend = create_backend(backend_name, opts)
+        meta = dict(backend.describe())
+        if pinned is not None:
+            meta["cpu_affinity"] = list(pinned)
+        connection.send_bytes(_pack({"ok": True, "value": meta}))
         while True:
             payload = connection.recv_bytes()
             header, raw = _unpack(payload)
@@ -205,7 +211,7 @@ class WorkerBackend:
                 raise HilError(str(exc) or "Inference worker disconnected") from exc
 
     def describe(self):
-        return dict(self.metadata)
+        return {**self.metadata, "worker_mode": "process"}
 
     def load(self, path):
         identity, inputs, outputs = self._call("load", [str(path)], self.load_timeout)
@@ -239,3 +245,57 @@ class WorkerBackend:
                 process.join(timeout=0.3)
         if connection is not None:
             connection.close()
+
+
+class InProcBackend:
+    """Low-latency in-process backend wrapper (eliminates per-frame Pipe IPC).
+
+    Suitable for stable CPU/ORT runtimes where ~1 ms Pipe IPC dominates inference
+    latency. Use ``WorkerBackend`` (``--worker-mode process``) when isolating
+    untrusted or crash-prone vendor NPU drivers.
+    """
+
+    def __init__(self, name: str, *, options: dict | None = None):
+        opts = dict(options or {})
+        cpu_spec = opts.pop("cpu_affinity", None)
+        self._pinned = apply_cpu_affinity(parse_cpu_affinity(cpu_spec))
+        self._backend = create_backend(name, opts)
+        self._handles: set[int] = set()
+        self._handle_map: dict[int, object] = {}
+        self._next_id = 0
+
+    def describe(self):
+        meta = dict(self._backend.describe())
+        meta["worker_mode"] = "inproc"
+        if self._pinned is not None:
+            meta["cpu_affinity"] = list(self._pinned)
+        return meta
+
+    def load(self, path):
+        handle, inputs, outputs = self._backend.load(Path(path))
+        self._next_id += 1
+        identity = self._next_id
+        self._handle_map[identity] = handle
+        return identity, inputs, outputs
+
+    def infer(self, handle, inputs):
+        return self._backend.infer(self._handle_map[handle], inputs)
+
+    def infer_timed(self, handle, inputs, timing):
+        inner = self._handle_map[handle]
+        if callable(getattr(self._backend, "infer_timed", None)):
+            return self._backend.infer_timed(inner, inputs, timing)
+        return self._backend.infer(inner, inputs)
+
+    def close(self, handle):
+        inner = self._handle_map.pop(handle, None)
+        if inner is not None:
+            self._backend.close(inner)
+
+    def reset(self):
+        handles, self._handle_map = self._handle_map, {}
+        for inner in handles.values():
+            try:
+                self._backend.close(inner)
+            except Exception:
+                pass

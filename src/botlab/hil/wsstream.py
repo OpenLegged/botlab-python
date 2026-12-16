@@ -99,10 +99,18 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
     # pay CPU latency for negligible size wins; proxy=None dials the
     # gateway directly, never through ambient system proxy settings.
     try:
-        websocket = connect(url, additional_headers=[("Authorization", f"Bearer {token}")],
-                            open_timeout=GATEWAY_TIMEOUT_HEADER,
-                            max_size=MAX_FRAME_BYTES, compression=None, legacy=True,
-                            proxy=None)
+        import inspect
+
+        kwargs = dict(
+            additional_headers=[("Authorization", f"Bearer {token}")],
+            open_timeout=GATEWAY_TIMEOUT_HEADER,
+            max_size=MAX_FRAME_BYTES,
+            compression=None,
+            proxy=None,
+        )
+        if "legacy" in inspect.signature(connect).parameters:
+            kwargs["legacy"] = True
+        websocket = connect(url, **kwargs)
     except Exception as exc:
         raise HilError(f"Gateway connection failed: {_describe(exc)}") from exc
     return WebSocketStream(websocket)

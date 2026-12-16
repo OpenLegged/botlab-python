@@ -31,11 +31,11 @@ import time
 from pathlib import Path
 
 from .protocol import (
-    GATEWAY_LOOPBACK_HOSTS,
     LEASE_RELEASE_CLOSE_CODE,
     MAX_FRAME_BYTES,
     TIMING,
     HilError,
+    is_allowed_gateway_host,
 )
 
 RECV_TIMEOUT = 600
@@ -269,6 +269,15 @@ def _uninstall(options) -> int:
     return 0
 
 
+def _validate_gateway_host(host: str) -> str:
+    if not is_allowed_gateway_host(host):
+        raise HilError(
+            f"Gateway host {host!r} must be loopback (127.0.0.1/localhost/::1) "
+            "or a private LAN/USB IPv4 address (e.g. 10.42.0.102, 192.168.x.x)"
+        )
+    return host
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] in (["install"], ["uninstall"]):
@@ -276,23 +285,32 @@ def main(argv=None) -> int:
         parser = argparse.ArgumentParser(
             description=("Install" if install else "Remove")
                       + " the gateway as a systemd user service with a pinned token")
-        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                            help="loopback bind address; use SSH forwarding for remote clients")
+        parser.add_argument("--host", default="127.0.0.1",
+                            help="loopback or private LAN/USB IPv4 bind address")
         parser.add_argument("--port", type=int, default=50060)
         if install:
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
         options = parser.parse_args(argv[1:])
+        if install:
+            try:
+                _validate_gateway_host(options.host)
+            except HilError as exc:
+                parser.error(str(exc))
         return (_install if install else _uninstall)(options)
     parser = argparse.ArgumentParser(
         description="Relay HIL device traffic for board agents dialing out")
-    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                        help="loopback bind address; use SSH forwarding for remote clients")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="loopback or private LAN/USB IPv4 bind address")
     parser.add_argument("--port", type=int, default=50060)
     parser.add_argument("--print-token", action="store_true",
                         help="print the shared token at startup (operator channel only)")
     options = parser.parse_args(argv)
+    try:
+        _validate_gateway_host(options.host)
+    except HilError as exc:
+        parser.error(str(exc))
     try:
         from websockets.sync.server import serve
     except ImportError as exc:
