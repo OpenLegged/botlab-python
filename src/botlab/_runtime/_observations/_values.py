@@ -1,6 +1,7 @@
 """Number coercion, vector parsing and the slice/transform chain shared by observation readers."""
 
 import math
+from functools import lru_cache
 
 import numpy as np
 
@@ -43,7 +44,7 @@ def _flat(source, label):
         raise _error("mujocoObservations", f"{label} is missing or not array-like") from None
     if array.ndim == 0:
         raise _error("mujocoObservations", f"{label} is missing or not array-like")
-    return array.reshape(-1)
+    return array if array.ndim == 1 else array.reshape(-1)
 
 
 def _float32_slice(source, label, start=0, end=None):
@@ -62,9 +63,9 @@ def _float32_slice(source, label, start=0, end=None):
         )
     safe_end = length if end is None else end
     output = values[start:safe_end]
-    bad = np.flatnonzero(~np.isfinite(output))
-    if len(bad):
-        raise _error("mujocoObservations", f"{label}[{int(bad[0])}] must be finite")
+    finite = np.isfinite(output)
+    if not finite.all():
+        raise _error("mujocoObservations", f"{label}[{finite.argmin()}] must be finite")
     return output.astype(np.float32)
 
 
@@ -132,6 +133,13 @@ def vector_from(raw, dim, label, fallback=0.0):
         raise _error("mujocoObservations", f"{label} dimension must be a positive integer")
     dim = int(dim)
     output = np.full(dim, fallback, dtype=np.float32)
+    # Runtime actions are already numeric. Check the entire input before any
+    # truncation, just as parse_number_list does for user-provided values.
+    if type(raw) is np.ndarray and raw.ndim == 1 and raw.dtype == np.float32:
+        if not np.isfinite(raw).all():
+            raise _error("mujocoObservations", f"{label} must contain finite numbers")
+        output[:raw.size] = raw[:dim]
+        return output
     values = parse_number_list(raw, label)
     if not values:
         return output
@@ -154,11 +162,10 @@ def constant_vector(config):
     return np.asarray(values, dtype=np.float32)
 
 
-def _index_map(config):
-    config = config or {}
-    values = parse_number_list(
-        _first_present(config, ("indices",)), "indices"
-    )
+def _index_map(raw):
+    if isinstance(raw, (list, tuple)) and raw and all(type(i) is int and i >= 0 for i in raw):
+        return raw
+    values = parse_number_list(raw, "indices")
     if not values:
         return None
     indices = [int(math.trunc(value)) for value in values]
@@ -167,76 +174,86 @@ def _index_map(config):
     return indices
 
 
-def _default_value_source(config):
-    return _first_present(
-        config,
-        ("defaultAngles",),
-    )
-
-
-def _mapped_value(values, output_index, source_index, has_indices, fallback):
+def _mapped_values(values, order):
     if values is None:
-        return fallback
+        return None
     if len(values) == 1:
-        return values[0]
-    index = source_index if has_indices else output_index
-    if index < 0 or index >= len(values):
-        raise _error(
-            "mujocoObservations",
-            f"transform value index {index} exceeds length {len(values)}",
-        )
-    return values[index]
+        return np.float32(values[0])
+    for index in order:
+        if index >= len(values):
+            raise _error(
+                "mujocoObservations",
+                f"transform value index {index} exceeds length {len(values)}",
+            )
+    return np.asarray([values[index] for index in order], dtype=np.float32)
+
+
+def _mapping(length, indices, defaults, scale):
+    """Only configuration is reusable. Both transforms use the source index."""
+    defaults = parse_number_list(defaults, "default position")
+    indices = _index_map(indices)
+    scale = parse_number_list(scale, "scale")
+    if indices is not None:
+        for index in indices:
+            if index < 0 or index >= length:
+                raise _error(
+                    "mujocoObservations",
+                    f"source index {index} exceeds observation length {length}",
+                )
+    order = range(length) if indices is None else indices
+    gather = None if indices is None else np.asarray(indices, dtype=np.intp)
+    return gather, _mapped_values(defaults, order), _mapped_values(scale or None, order)
+
+
+# Lists are the normal project representation. Snapshot their contents so
+# edits apply on the next frame. Limit retention across projects and runs.
+_cached_mapping = lru_cache(maxsize=64, typed=True)(_mapping)
+
+
+def _coefficient(raw):
+    # Python keys equate -0.0 and 0.0. Numeric strings keep the sign through
+    # parse_number_list, including for in-place edits to a vector of scales.
+    if isinstance(raw, (float, np.floating)) and raw == 0:
+        return str(raw)
+    return raw
+
+
+def _coefficients(raw):
+    # Only flat number lists are valid. Leave nested inputs for the parser.
+    if isinstance(raw, (list, tuple)):
+        return tuple(map(_coefficient, raw))
+    return _coefficient(raw)
 
 
 def transform_vector(values, config):
     """``transformVector``: index gather, default subtraction, scalar/vector scale."""
     config = config or {}
     values = np.asarray(values, dtype=np.float32)
-    defaults = parse_number_list(_default_value_source(config), "default position")
-    indices = _index_map(config)
-    parsed_scale = parse_number_list(_first_present(config, ("scale",)), "scale")
-    scalar_scale = parsed_scale[0] if parsed_scale and len(parsed_scale) == 1 else math.nan
-    scale_values = parsed_scale if parsed_scale and len(parsed_scale) > 1 else None
-
-    if indices is not None:
-        for index in indices:
-            if index < 0 or index >= len(values):
-                raise _error(
-                    "mujocoObservations",
-                    f"source index {index} exceeds observation length {len(values)}",
-                )
-        source_indices = np.asarray(indices, dtype=np.int64)
-    else:
-        source_indices = np.arange(len(values), dtype=np.int64)
-
-    output = values[source_indices].astype(np.float32)
-    output_length = len(output)
+    indices, defaults, scale = config.get("indices"), config.get("defaultAngles"), config.get("scale")
+    if indices is None and defaults is None and scale is None:
+        return values.copy()
+    try:
+        gather, defaults, scale = _cached_mapping(
+            len(values), tuple(indices) if isinstance(indices, list) else indices,
+            _coefficients(defaults), _coefficients(scale),
+        )
+    except TypeError:
+        # NumPy arrays and nested invalid inputs are unhashable. Use the same
+        # parser and validation as an uncached call.
+        gather, defaults, scale = _mapping(len(values), indices, defaults, scale)
+    output = values.copy() if gather is None else values[gather]
     if defaults is not None:
-        output -= np.asarray(
-            [
-                _mapped_value(defaults, i, int(source_indices[i]), indices is not None, 0.0)
-                for i in range(output_length)
-            ],
-            dtype=np.float32,
-        )
-    if scale_values is not None:
-        output *= np.asarray(
-            [
-                _mapped_value(scale_values, i, int(source_indices[i]), indices is not None, 1.0)
-                for i in range(output_length)
-            ],
-            dtype=np.float32,
-        )
-    elif math.isfinite(scalar_scale):
-        output *= np.float32(scalar_scale)
+        output -= defaults
+    if scale is not None:
+        output *= scale
     return output
 
 
 def _finite_copy(values, label):
     values = _flat(values, label)
-    bad = np.flatnonzero(~np.isfinite(values))
-    if len(bad):
-        raise _error("botlab", f"{label}[{int(bad[0])}] must be finite")
+    finite = np.isfinite(values)
+    if not finite.all():
+        raise _error("botlab", f"{label}[{finite.argmin()}] must be finite")
     return values.astype(np.float32)
 
 

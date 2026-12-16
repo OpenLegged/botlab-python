@@ -204,10 +204,13 @@ class ObservationProcessor:
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._camera_node_id = None
+        # obs-constant: the declared values, parsed once at the first fill.
+        self._constant = None
 
     def init(self, config, input_dims=None):
         config = config or {}
         self._camera_node_id = None
+        self._constant = None
         output_dims = config.get("outputDims")
         if isinstance(output_dims, (list, tuple, np.ndarray)):
             buffers = []
@@ -277,6 +280,13 @@ class ObservationProcessor:
                 self.output_buffers.append(None)
             self.output_buffers[slot] = np.zeros(len(values), dtype=np.float32)
         self.output_buffers[slot][:] = values
+
+
+# The unwrapped accessors, captured before anyone installs wrapped class
+# methods: a fast filler may keep the zero-copy float32 aliasing of set_data
+# while checking that the processor still runs the original implementation.
+_SET_DATA = ObservationProcessor.set_data
+_SET_OUTPUT_DATA = ObservationProcessor._set_output_data
 
 
 # Every obs-* node type of SimulationEngine.ts's ProcessorRegistry (the
@@ -629,6 +639,15 @@ def fill_observation(binding, context):
     node_id = binding["nodeId"]
     node_type = binding["type"]
     processor = binding["processor"]
+
+    if node_type == "obs-constant" and isinstance(processor, ObservationProcessor):
+        # The binding owns the values: parse the declaration once. A replay may
+        # still replace them with its own sample through set_data.
+        if processor._constant is None:
+            processor._constant = constant_vector(binding["data"])
+        # Downstream processors can retain or alias their input.
+        processor.set_data(processor._constant.copy())
+        return
 
     if node_type == CAMERA_OBSERVATION_NODE_TYPE:
         camera_frames = context.get("camera_frames")

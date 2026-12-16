@@ -251,10 +251,10 @@ def _write_command_mapping(output, mapping, label):
 
 def _command_key_list(raw, label):
     """``commandKeyList``: every mapping key normalizes like a binding key."""
-    from .._command_input import normalize_command_key_code
-
     if raw is None or raw == "":
         return []
+    from .._command_input import normalize_command_key_code
+
     if isinstance(raw, str):
         keys = [part for part in re.split(r"[\s,]+", raw) if part]
     elif isinstance(raw, (list, tuple)):

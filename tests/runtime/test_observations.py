@@ -23,6 +23,7 @@ boxes), with hand-computed expectations from the deterministic initial pose:
 import functools
 import math
 import unittest
+from types import SimpleNamespace
 
 import numpy as np  # noqa: E402
 
@@ -665,6 +666,29 @@ class MujocoQueryTest(unittest.TestCase):
         np.testing.assert_allclose(
             self.query({"query": "sensordata", "start": 4, "length": 3}),
             self.data.sensordata[4:7],
+            atol=1e-6,
+        )
+
+    def test_derived_velocity_fields_are_read_from_a_state_that_has_them(self):
+        # A replay or device path hands over a state that already carries the
+        # derived body velocities: they are used as they are, never recomputed
+        # from a cvel the state may not even have.
+        model, _data = make_forward_model()
+        supplied = np.tile(np.array([5.0, 0.25, -1.0]), (model.nbody, 1))
+        state = SimpleNamespace(body_linvel_world=supplied)
+        np.testing.assert_array_equal(
+            obs.read_mujoco_access_query(
+                {"model": model, "data": state}, {"query": "body.linvel.world", "target": "torso"}
+            ),
+            [5.0, 0.25, -1.0],
+        )
+        # A state without the field still derives it from the physics arrays.
+        _model, data = make_forward_model(qvel=[0.3, 0, 0, 0, 0, 0, 0])
+        np.testing.assert_allclose(
+            obs.read_mujoco_access_query(
+                {"model": model, "data": data}, {"query": "body.linvel.world", "target": "torso"}
+            ),
+            [0.3, 0, 0],
             atol=1e-6,
         )
 
@@ -1766,6 +1790,44 @@ class FillObservationTest(ReleasesCommandNodes):
         self.assertIn(
             'Camera node "cam-node" requires a camera_frames callable', str(ctx.exception)
         )
+
+    def test_constant_binding_parses_once_and_hands_out_fresh_copies(self):
+        processor = obs.ObservationProcessor()
+        target = binding("k", "obs-constant", {"values": "1 2 3", "dim": 3}, processor)
+        obs.fill_observation(target, self.runtime_context())
+        first = processor.output_buffers[0]
+        np.testing.assert_array_equal(first, [1, 2, 3])
+        # A downstream processor may scribble on its input: the declared
+        # values survive and the next fill hands out a new buffer.
+        first[:] = 99
+        obs.fill_observation(target, self.runtime_context())
+        second = processor.output_buffers[0]
+        self.assertIsNot(second, first)
+        np.testing.assert_array_equal(second, [1, 2, 3])
+        self.assertEqual(processor._constant[1], 2)
+        # A re-initialized processor parses its declaration again.
+        processor.init({"dim": 3}, [])
+        self.assertIsNone(processor._constant)
+        with self.assertRaises(ValueError) as ctx:
+            obs.fill_observation(binding("bad", "obs-constant", {"values": [1], "dim": 2}), self.runtime_context())
+        self.assertIn("values length 1 does not match dim 2", str(ctx.exception))
+
+    def test_constant_fast_path_keeps_the_processor_accessors_it_was_given(self):
+        class Recording(obs.ObservationProcessor):
+            def set_data(self, data):
+                self.seen = (self.seen if hasattr(self, "seen") else 0) + 1
+                super().set_data(data)
+
+        processor = Recording()
+        obs.fill_observation(
+            binding("k", "obs-constant", {"values": [4]}, processor), self.runtime_context()
+        )
+        self.assertEqual(processor.seen, 1)
+        np.testing.assert_array_equal(processor.output_buffers[0], [4])
+        # The captured originals are the unwrapped class methods.
+        self.assertIs(obs._SET_DATA, obs.ObservationProcessor.set_data)
+        self.assertIs(obs._SET_OUTPUT_DATA, obs.ObservationProcessor._set_output_data)
+        self.assertIsNot(obs._SET_DATA, Recording.set_data)
 
     def test_obs_commands_receives_parameters(self):
         processor = obs.ObservationProcessor()

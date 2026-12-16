@@ -11,9 +11,15 @@ the explicit error shapes. Differences are deliberate and documented:
 - processors are duck-typed (output_buffers / init / compute / reset? /
   dispose?) exactly like INodeProcessor;
 - stdlib only: buffers are opaque to the scheduler (processors own numpy).
+
+The schedule is bound once at compile: every step keeps its processor and the
+``(source processor, source slot, target slot)`` links to read inputs from.
+A processor may replace its output buffers, so each step still reads the
+current source slot instead of caching the buffer object.
 """
 
 import re
+from contextlib import contextmanager
 
 SIGNAL_SEND_NODE_TYPE = "proc-signal-send"
 SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
@@ -170,10 +176,10 @@ class PlanExecutor:
     def __init__(self, registry):
         self._registry = registry
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        # ``(node_id, kind, processor, links, inputs)`` in execution order;
+        # ``links`` are ``(source processor, source slot, target slot)``.
+        self._steps = ()
         self._id_to_index = {}
-        self._frame = None
         self._observation_bindings = []
 
     @property
@@ -182,6 +188,7 @@ class PlanExecutor:
         return self._observation_bindings
 
     def compile(self, nodes, edges, observed_node_ids=()):
+        steps = []
         runtime_edges = edges + build_signal_label_virtual_edges(nodes, "runtime plan")
         active_nodes = select_runtime_nodes(nodes, runtime_edges, observed_node_ids)
         active_ids = {node["id"] for node in active_nodes}
@@ -255,7 +262,9 @@ class PlanExecutor:
                         input_segments[target_slot] = segments[source_slot]
                     else:
                         input_segments[target_slot] = [len(source_output)]
-                    node_links.append((source_index, source_slot, target_slot))
+                    # Links keep the processor itself, so a replaced output
+                    # buffer list is read from the current source slot.
+                    node_links.append((source_processor, source_slot, target_slot))
 
                 processor = processor_class()
                 self._compiled_nodes.append(
@@ -285,8 +294,11 @@ class PlanExecutor:
                         }
                     )
 
-                self._links.append(node_links)
-                self._step_input_buffers.append([None] * (max_target_slot + 1))
+                steps.append((node_id, node["type"], processor, tuple(node_links),
+                              [None] * (max_target_slot + 1)))
+            # An in-flight call owns this schedule even if a callback disposes
+            # the executor. Only the input lists and processor state can change.
+            self._steps = tuple(steps)
         except Exception:
             try:
                 self.dispose()
@@ -303,6 +315,46 @@ class PlanExecutor:
             return None
         return self._compiled_nodes[index]["processor"]
 
+    @contextmanager
+    def available_metrics(self, unavailable, metrics):
+        """Omit optional branches that depend on unavailable observations.
+
+        An external driver that cannot supply every observation source
+        (``unavailable``: the node ids it lacks) still runs the plan: a metric
+        whose input is missing, or downstream of something missing, is left
+        out, while every sink and the feedback action stay. ``metrics`` are the
+        processors the controller's ``metrics=`` read; the context yields the
+        ids of the processors that remain in the schedule, so the caller keeps
+        exactly those metric bindings. Nothing else changes: step() runs the
+        reduced schedule and the observation bindings shrink to match.
+        """
+        # Links contain processor references, including virtual signal edges.
+        # Walk downstream once to identify metrics with unavailable inputs.
+        blocked = set()
+        for node_id, _kind, processor, links, _inputs in self._steps:
+            if node_id in unavailable or any(id(source) in blocked for source, _, _ in links):
+                blocked.add(id(processor))
+        needed = {id(processor) for processor in metrics} - blocked
+        # Retain exactly the upstream closure of the remaining roots.
+        for _node_id, kind, processor, links, _inputs in reversed(self._steps):
+            if kind in SINK_NODE_TYPES or kind == "proc-action-hook" or id(processor) in needed:
+                needed.add(id(processor))
+                needed.update(id(source) for source, _, _ in links)
+        if len(needed) == len(self._steps):
+            yield needed
+            return
+
+        saved = self._steps, self._observation_bindings
+        indices = [i for i, step in enumerate(self._steps) if id(step[2]) in needed]
+        self._steps = tuple(self._steps[i] for i in indices)
+        self._observation_bindings = [
+            b for b in self._observation_bindings if id(b["processor"]) in needed
+        ]
+        try:
+            yield needed
+        finally:
+            self._steps, self._observation_bindings = saved
+
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.
 
@@ -310,45 +362,26 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
-        self._frame = frame
-        for index, compiled in enumerate(self._compiled_nodes):
-            node_links = self._links[index]
-            inputs = self._step_input_buffers[index]
-
-            if node_links:
-                for source_index, source_slot, target_slot in node_links:
-                    source_buffer = self._compiled_nodes[source_index]["processor"].output_buffers[
-                        source_slot
-                    ]
-                    inputs[target_slot] = source_buffer
-                    if execution_data is not None:
-                        node_id = compiled["id"]
-                        execution_data[f"{node_id}_in-{target_slot}"] = source_buffer
-                        if target_slot == 0:
-                            execution_data[f"{node_id}_in"] = source_buffer
-                self._compute(compiled, inputs)
-            else:
-                self._compute(compiled, [])
-
+        for node_id, kind, processor, links, inputs in self._steps:
+            if not links:
+                inputs = []
+            for source, source_slot, target_slot in links:
+                buffer = source.output_buffers[source_slot]
+                inputs[target_slot] = buffer
+                if execution_data is not None:
+                    execution_data[f"{node_id}_in-{target_slot}"] = buffer
+                    if target_slot == 0:
+                        execution_data[f"{node_id}_in"] = buffer
+            try:
+                if frame is not None and getattr(processor, "uses_frame", False):
+                    processor.compute(inputs, frame)
+                else:
+                    processor.compute(inputs)
+            except Exception as error:
+                raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
             if execution_data is not None:
-                outputs = compiled["processor"].output_buffers
-                for slot in range(len(outputs)):
-                    execution_data[
-                        _output_execution_key(compiled["id"], slot)
-                    ] = outputs[slot]
-        self._frame = None
-
-    def _compute(self, compiled, inputs):
-        processor = compiled["processor"]
-        try:
-            if self._frame is not None and getattr(processor, "uses_frame", False):
-                processor.compute(inputs, self._frame)
-            else:
-                processor.compute(inputs)
-        except Exception as error:
-            raise ValueError(
-                f"Node {compiled['id']} ({compiled['type']}) compute failed: {error}"
-            ) from error
+                for slot, output in enumerate(processor.output_buffers):
+                    execution_data[_output_execution_key(node_id, slot)] = output
 
     def reset(self):
         for compiled in self._compiled_nodes:
@@ -367,8 +400,7 @@ class PlanExecutor:
                     errors.append(error)
 
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        self._steps = ()
         self._id_to_index = {}
         self._observation_bindings = []
 

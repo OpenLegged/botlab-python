@@ -84,3 +84,44 @@ class CommandInputGoldenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommandInputMappingReuseTest(unittest.TestCase):
+    """One sample validates the key-axis mapping once, not once per stage."""
+
+    def tearDown(self):
+        CommandInputGoldenTest.reset_input()
+
+    def test_keyboard_gamepad_sample_parses_the_mapping_once(self):
+        node = next(item for item in GOLDEN["nodes"] if item["id"] == "shared")
+        command_input.set_pressed_keys(("KeyW",))
+        calls = []
+        original = command_input.command_key_axis_bindings
+
+        def counted(config, dim):
+            calls.append(dim)
+            return original(config, dim)
+
+        command_input.command_key_axis_bindings = counted
+        try:
+            vector = command_input.command_vector(node["data"], node["id"], None, now_seconds=0.0)
+        finally:
+            command_input.command_key_axis_bindings = original
+        self.assertEqual(calls, [3])
+        # The ramp, the merge and the manual-override verdict all saw that one
+        # mapping: the first sample of a ramp rests, and the axis counts as active.
+        self.assertEqual(float(vector[0]), 0.0)
+        self.assertTrue(command_input.command_node_manual_active(node["id"]))
+
+    def test_explicit_bindings_are_used_by_every_stage(self):
+        node = next(item for item in GOLDEN["nodes"] if item["id"] == "keys")
+        command_input.set_pressed_keys(("KeyW",))
+        bindings = command_input.command_key_axis_bindings(node["data"], 3)
+        output = np.zeros(3, dtype=np.float32)
+        self.assertTrue(
+            command_input.keyboard_axis_command_active(node["data"], 3, bindings=bindings)
+        )
+        vector = command_input.keyboard_command_vector(
+            node["id"], node["data"], output, 0.0, bindings=bindings
+        )
+        self.assertEqual(float(vector[0]), 0.0)  # the first sample of a ramp rests

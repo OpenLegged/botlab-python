@@ -226,6 +226,13 @@ class CompileStepTest(unittest.TestCase):
         add = executor.get_processor("add")
         constant = executor.get_processor("c")
         self.assertIs(add.saw_inputs[0], constant.output_buffers[0])
+        # Neither the slot nor the list of output buffers has a fixed identity.
+        constant.output_buffers = [[4.0]]
+        trace = {}
+        executor.step(trace)
+        self.assertIs(trace["add_in"], constant.output_buffers[0])
+        self.assertIs(trace["sink_in"], add.output_buffers[0])
+        self.assertEqual(executor.get_processor("sink").received, [[5.0]])
 
     def test_execution_data_keys_match_engine_contract(self):
         executor = self.compile_plan(
@@ -327,3 +334,111 @@ class CompileStepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObservationStub:
+    """An ``is_observation`` processor: filled from outside, never computes."""
+
+    is_observation = True
+
+    def __init__(self):
+        self.output_buffers = [[0.0]]
+
+    def init(self, config, input_dims):
+        self.output_buffers = [[0.0] * config.get("dim", 1)]
+
+    def set_data(self, values):
+        self.output_buffers[0] = list(values)
+
+    def compute(self, inputs):
+        pass
+
+
+class AvailableMetricsTest(unittest.TestCase):
+    """``available_metrics``: run a plan with an observation source missing."""
+
+    def compile_plan(self, observed=("m", "m2")):
+        executor = _executor.PlanExecutor({**REGISTRY, "obs-stub": ObservationStub})
+        executor.compile(
+            [
+                node("obs", "obs-stub", dim=1),
+                node("other", "obs-stub", dim=1),
+                node("c", "obs-constant", values=[1.0]),
+                node("m", "proc-add-one"),
+                node("m2", "proc-add-one"),
+                node("hook", "proc-add-one"),
+                node("sink", "out-scope"),
+            ],
+            [
+                edge("e1", "obs", "m"), edge("e2", "other", "m2"),
+                edge("e3", "c", "hook"), edge("e4", "hook", "sink"),
+            ],
+            observed_node_ids=list(observed),
+        )
+        return executor
+
+    @staticmethod
+    def schedule(executor):
+        # The topological order of independent roots is not part of the contract.
+        return sorted(step[0] for step in executor._steps)
+
+    def test_unavailable_observation_drops_only_its_metric_branch(self):
+        executor = self.compile_plan()
+        self.assertEqual(
+            self.schedule(executor), ["c", "hook", "m", "m2", "obs", "other", "sink"]
+        )
+        steps = executor._steps
+        metrics = [executor.get_processor("m"), executor.get_processor("m2")]
+        with executor.available_metrics({"obs"}, metrics) as needed:
+            # The metric over the missing source goes, with that source; every
+            # sink, the feedback action and the other metric stay.
+            self.assertEqual(
+                needed,
+                {id(executor.get_processor(name)) for name in ("other", "m2", "c", "hook", "sink")},
+            )
+            self.assertEqual(
+                self.schedule(executor), ["c", "hook", "m2", "other", "sink"]
+            )
+            self.assertEqual([b["nodeId"] for b in executor.observation_bindings], ["other"])
+            executor.step()
+            self.assertEqual(executor.get_processor("sink").received, [[2.0]])
+        # Leaving the context restores the whole schedule and its bindings.
+        self.assertIs(executor._steps, steps)
+        self.assertEqual(
+            sorted(b["nodeId"] for b in executor.observation_bindings), ["obs", "other"]
+        )
+
+    def test_a_metric_passed_in_is_kept_only_when_its_inputs_survive(self):
+        executor = self.compile_plan()
+        # Both metrics are offered; the one over the missing source is blocked.
+        metrics = [executor.get_processor("m"), executor.get_processor("m2")]
+        with executor.available_metrics({"obs"}, metrics) as needed:
+            self.assertIn(id(executor.get_processor("m2")), needed)
+            self.assertNotIn(id(executor.get_processor("m")), needed)
+            self.assertEqual(self.schedule(executor), ["c", "hook", "m2", "other", "sink"])
+
+    def test_a_metric_branch_nobody_asks_for_is_not_kept_alive(self):
+        executor = self.compile_plan()
+        # Only ``m2`` is offered: ``m`` and its source are pruned with the
+        # unavailable branch, exactly like a metric the caller dropped.
+        with executor.available_metrics({"other"}, [executor.get_processor("m2")]) as needed:
+            self.assertNotIn(id(executor.get_processor("m")), needed)
+            self.assertNotIn(id(executor.get_processor("m2")), needed)
+            self.assertEqual(self.schedule(executor), ["c", "hook", "sink"])
+
+    def test_nothing_unavailable_keeps_the_schedule_object(self):
+        executor = self.compile_plan()
+        steps = executor._steps
+        metrics = [executor.get_processor("m"), executor.get_processor("m2")]
+        with executor.available_metrics(set(), metrics) as needed:
+            self.assertEqual(needed, {id(step[2]) for step in steps})
+            self.assertIs(executor._steps, steps)
+        self.assertIs(executor._steps, steps)
+
+    def test_an_error_inside_the_context_restores_the_schedule(self):
+        executor = self.compile_plan()
+        steps = executor._steps
+        with self.assertRaises(RuntimeError):
+            with executor.available_metrics({"obs"}, [executor.get_processor("m")]):
+                raise RuntimeError("sample rejected")
+        self.assertIs(executor._steps, steps)
