@@ -166,16 +166,14 @@ def _declared_parameter(pid: str, value: Any) -> dict:
 
 
 def _assert_robot_config(resource: dict) -> None:
-    for field, minimum in (
-        ("actionDimension", 1),
-        ("jointQposOffset", 0),
-        ("jointQvelOffset", 0),
-    ):
+    # actionDimension 0 is a passive robot (pythonDeclaredProject.ts): it
+    # takes part in the scene and is observed, but owns no actuator slot.
+    for field in ("actionDimension", "jointQposOffset", "jointQvelOffset"):
         value = resource["config"].get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            comparator = "positive" if minimum == 1 else "non-negative"
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            hint = " (0 for a passive robot)" if field == "actionDimension" else ""
             raise BotLabError(
-                f"[botlab] Robot {resource['id']!r} needs a {comparator} integer {field}"
+                f"[botlab] Robot {resource['id']!r} needs a non-negative integer {field}{hint}"
             )
 
 
@@ -890,10 +888,14 @@ class HostSession:
         raise BotLabError(f"[botlab] Unknown resource {rid!r}")
 
     def action_dimension(self, rid):
+        """The robot's action width; 0 for a passive robot (no actuator slot)."""
         resource = self.require_resource(rid, "robot")
         value = resource["config"].get("actionDimension")
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise BotLabError(f"[botlab] {rid}.actionDimension must be a positive integer")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise BotLabError(
+                f"[botlab] {rid}.actionDimension must be a non-negative integer "
+                "(0 for a passive robot)"
+            )
         return value
 
     def default_joint_positions(self, rid):
