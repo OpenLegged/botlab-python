@@ -99,6 +99,8 @@ class AgentState:
     def dispatch(self, owner, request, timing=None):
         if request.get("op") == "infer":
             return self._infer(owner, request, timing)
+        if isinstance(request, Message) and len(request.binary) > 0:
+            raise HilError("Unexpected binary payload for non-infer operation")
         with self.lock:
             op = request.get("op")
             if op == "hello":

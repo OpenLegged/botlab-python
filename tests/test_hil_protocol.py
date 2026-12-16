@@ -83,7 +83,7 @@ def test_hello_frame_is_canonical_json_versioned():
         right.close()
 
 
-@pytest.mark.parametrize("version", [1, 3, "2", None])
+@pytest.mark.parametrize("version", [1, 3, 2.0, "2", None])
 def test_receive_hard_rejects_foreign_version_with_upgrade_hint(version):
     left, right = socket.socketpair()
     try:
@@ -355,3 +355,16 @@ def test_pack_tensors_builds_descriptors_for_multiple_inputs():
          "b": np.array([[3]], dtype=np.float32)}, specs)
     assert descriptors == [descriptor("a", (2,)), descriptor("b", (1, 1))]
     assert b"".join(sections) == np.array([1, 2, 3], dtype="<f4").tobytes()
+
+
+def test_agent_rejects_trailing_binary_payload_on_non_infer(tmp_path):
+    from botlab.hil.agent import AgentState
+    from botlab.hil.protocol import Message
+
+    class DummyBackend:
+        def describe(self):
+            return {"backend": "onnxruntime", "dtypes": ["float32"]}
+
+    state = AgentState(tmp_path / "models", DummyBackend(), root=tmp_path / "root")
+    with pytest.raises(HilError, match="Unexpected binary payload"):
+        state.dispatch("owner", Message({"op": "hello", "version": VERSION}, memoryview(b"\0\0\0\0")))

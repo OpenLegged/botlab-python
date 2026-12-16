@@ -690,7 +690,7 @@ def hello():
             if not 0 < size <= 1024*1024:
                 raise RuntimeError('Target port is occupied by an incompatible service')
             result = json.loads(read(size))
-            if result.get('version') != 2:
+            if type(result.get('version')) is not int or result.get('version') != 2:
                 raise RuntimeError('Target Agent version mismatch: 请升级板端 botlab-python / 刷新页面')
             if result.get('ok') is not True or not isinstance(result.get('device'), dict):
                 raise RuntimeError('Target port is occupied by an incompatible service')

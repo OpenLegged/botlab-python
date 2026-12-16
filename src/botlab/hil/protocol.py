@@ -162,7 +162,7 @@ def _decode(body: bytes, timing: dict | None = None) -> Message:
         raise HilError("Malformed HIL JSON") from exc
     if not isinstance(header, dict):
         raise HilError("Malformed HIL JSON")
-    if header.get("version") != VERSION:
+    if type(header.get("version")) is not int or header.get("version") != VERSION:
         raise version_error(header.get("version"))
     start = end
     if end < len(body):
