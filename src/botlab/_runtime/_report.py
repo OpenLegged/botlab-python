@@ -83,7 +83,7 @@ class RunReport:
         self.path = path
         self.io_path = io_sidecar_path(path) if record_io else None
         self._directory = directory
-        self._started_at = datetime.datetime.now(datetime.UTC)
+        self._started_at = datetime.datetime.now(datetime.timezone.utc)
         self._wall_start = time.perf_counter()
         self._loop_start = None
         self._project = {

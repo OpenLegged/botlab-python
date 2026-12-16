@@ -339,7 +339,12 @@ def _display_port(environ):
 
 
 def _attach_failure(primary_error, message):
-    primary_error.add_note(message)
+    # Exception notes arrived in Python 3.11; on 3.10 the message is printed
+    # instead of being lost with the traceback.
+    if hasattr(primary_error, "add_note"):
+        primary_error.add_note(message)
+    else:
+        print(message, file=sys.stderr)
 
 
 def _write_report(report, *, failure, interrupted, steps_requested, session):

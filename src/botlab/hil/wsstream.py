@@ -7,6 +7,8 @@ stays standard-library only.
 """
 from __future__ import annotations
 
+import inspect
+
 from .protocol import MAX_FRAME_BYTES, HilError, gateway_endpoint
 
 GATEWAY_TIMEOUT_HEADER = 5
@@ -95,14 +97,16 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
         raise HilError("Gateway mode needs the websockets package; install botlab-python[target]") from exc
     url = gateway_url(endpoint, channel, device)
     # legacy=True keeps the long-lived connection object (no context
-    # manager); compression=None skips permessage-deflate — tensor frames
-    # pay CPU latency for negligible size wins; proxy=None dials the
-    # gateway directly, never through ambient system proxy settings.
+    # manager) where websockets knows the flag (17.1+); 16.x has only that
+    # behavior and rejects the flag. compression=None skips
+    # permessage-deflate — tensor frames pay CPU latency for negligible size
+    # wins; proxy=None dials the gateway directly, never through ambient
+    # system proxy settings.
+    legacy = ({"legacy": True} if "legacy" in inspect.signature(connect).parameters else {})
     try:
         websocket = connect(url, additional_headers=[("Authorization", f"Bearer {token}")],
                             open_timeout=GATEWAY_TIMEOUT_HEADER,
-                            max_size=MAX_FRAME_BYTES, compression=None, legacy=True,
-                            proxy=None)
+                            max_size=MAX_FRAME_BYTES, compression=None, proxy=None, **legacy)
     except Exception as exc:
         raise HilError(f"Gateway connection failed: {_describe(exc)}") from exc
     return WebSocketStream(websocket)
