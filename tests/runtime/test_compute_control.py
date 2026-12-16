@@ -617,3 +617,21 @@ def create_controller(sim):
                 clip["joint_position"][0] = 0
             np.testing.assert_allclose(run.step().control, clip["joint_position"][:2])
             np.testing.assert_allclose(run.step().control, clip["joint_position"][1:3], rtol=1e-6)
+
+def test_control_payload_is_public_before_the_first_step(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import PolicyController, constant
+
+def create_controller(sim):
+    return PolicyController(robot, target=constant([0.0]).action(),
+                            kp=5.0, kd=1.0, effort_limit=10.0)
+''')
+    with open_headless(project) as run:
+        ctrl, substep_pd = run.session.control_payload()
+        assert ctrl is None
+        assert set(substep_pd) >= {
+            "target", "kps", "kds", "effort_min", "effort_max",
+            "ctrl_indices", "qpos_indices", "qvel_indices",
+        }
+        assert list(substep_pd["kps"]) == [5.0]
+

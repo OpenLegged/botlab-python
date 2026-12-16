@@ -63,3 +63,9 @@ def create_backend(name: str):
         if not callable(getattr(backend, method, None)):
             raise HilError(f"Backend is missing {method}()")
     return backend
+
+
+__all__ = [
+    "OnnxRuntimeBackend",
+    "create_backend",
+]

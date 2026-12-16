@@ -1816,11 +1816,17 @@ class LocalRuntimeSession:
         ctrl, substep_pd = compose_scoped_actions(self._layouts, actions, current)
         return (ctrl.tolist() if ctrl is not None else None), substep_pd
 
-    def _control_payload(self, data=None):
+    def control_payload(self, data=None):
         """``(ctrl, substep_pd)`` the registered controller produced in the
         step, before physics advances. Custom controllers answer
         ``(None, None)`` here: their payload is composed from the actions
-        they applied (``_evaluate``)."""
+        they applied (``_evaluate``).
+
+        External drivers call this before the first step (with ``data=None``)
+        to learn the output layout: raw plan output is a ctrl vector, a
+        PolicyController PD plan is a substep-PD payload, and a controller
+        group composes both per robot. The step loop calls it with the live
+        snapshot ``data`` so group ctrl slots not owned by a plan are kept."""
         if self.has_custom_controller:
             return None, None
         if self._groups:
@@ -2136,7 +2142,7 @@ class LocalRuntimeSession:
                 {plan["robot_id"]: self._policy_action(plan) for plan in plans}
                 if self._groups else self._policy_action(plans[0])
             )
-            ctrl, substep_pd = self._control_payload(data)
+            ctrl, substep_pd = self.control_payload(data)
         self._completed_steps += 1
         self.completed = (self._active_step_limit is not None
                           and self._completed_steps >= self._active_step_limit)

@@ -827,3 +827,8 @@ class HilHost:
             self._drop()
             self.credentials.clear()
             self.credential_targets.clear()
+
+
+__all__ = [
+    "HilHost",
+]

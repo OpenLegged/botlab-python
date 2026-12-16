@@ -249,7 +249,7 @@ class ObservationProcessor:
             self.output_buffers[0] = np.zeros(int(math.floor(value)), dtype=np.float32)
 
     def set_data(self, data):
-        self._set_output_data(0, data)
+        self.set_output_data(0, data)
 
     def reset(self):
         """Controller reset hook: re-anchor the camera noise stream."""
@@ -259,12 +259,13 @@ class ObservationProcessor:
     def set_data_all(self, outputs):
         self.output_buffers = [None] * len(outputs)
         for slot, data in enumerate(outputs):
-            self._set_output_data(slot, data)
+            self.set_output_data(slot, data)
 
     def compute(self, inputs=None):
         """Data is updated via set_data externally (no-op, like the TS class)."""
 
-    def _set_output_data(self, slot, data):
+    def set_output_data(self, slot, data):
+        """Write ``data`` into output slot ``slot`` (zero-copy for float32)."""
         array = np.asarray(data)
         if array.dtype == np.float32:
             # Keep the exact buffer object for the common 1-D case so
@@ -282,12 +283,18 @@ class ObservationProcessor:
             self.output_buffers[slot] = np.zeros(len(values), dtype=np.float32)
         self.output_buffers[slot][:] = values
 
+    #: Internal alias kept for existing callers.
+    _set_output_data = set_output_data
+
 
 # The unwrapped accessors, captured before anyone installs wrapped class
 # methods: a fast filler may keep the zero-copy float32 aliasing of set_data
 # while checking that the processor still runs the original implementation.
 _SET_DATA = ObservationProcessor.set_data
-_SET_OUTPUT_DATA = ObservationProcessor._set_output_data
+_SET_OUTPUT_DATA = ObservationProcessor.set_output_data
+#: Public names of the unwrapped accessors for external fillers.
+SET_DATA = _SET_DATA
+SET_OUTPUT_DATA = _SET_OUTPUT_DATA
 
 
 # Every obs-* node type of SimulationEngine.ts's ProcessorRegistry (the

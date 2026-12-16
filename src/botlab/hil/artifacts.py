@@ -29,7 +29,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 from pathlib import Path
 
-from ._onnx import require_embedded_tensors
+from .onnx import require_embedded_tensors
 from .protocol import MAX_CHUNK_BYTES, MAX_MODEL_BYTES, SHA256, HilError
 
 PROJECT_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -53,6 +53,34 @@ MODEL_KINDS = ("model",)
 # never in a packaged blob. Only project-local files ship.
 PACKAGEABLE_SCHEME_SEP = "://"
 
+__all__ = [
+    "LEGACY_MANIFEST_KEYS",
+    "MANIFEST_KEYS",
+    "MAX_CONFIG_BYTES",
+    "MAX_MODELS_PER_DEPLOYMENT",
+    "MAX_RESOURCES_PER_DEPLOYMENT",
+    "MODEL_KINDS",
+    "PACKAGEABLE_SCHEME_SEP",
+    "PROJECT_ID",
+    "RESOURCE_KIND",
+    "STAGING_ID",
+    "UPLOAD_OPS",
+    "ProjectStore",
+    "atomic_json",
+    "build_digest",
+    "build_project",
+    "build_resource_entries",
+    "directory_entries",
+    "dispatch_upload",
+    "exclusive_lock",
+    "file_sha256",
+    "regular_path",
+    "resources_of",
+    "validate_artifact",
+    "validate_loaded_project",
+    "validate_manifest",
+]
+
 
 def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -63,13 +91,16 @@ def build_digest(manifest: dict) -> str:
     return hashlib.sha256(_canonical({k: v for k, v in manifest.items() if k != "build_id"})).hexdigest()
 
 
-def _hash_file(path):
+def file_sha256(path):
     """Streamed SHA-256 so store objects never load whole into memory."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+_hash_file = file_sha256
 
 
 def _identity(value):
@@ -84,15 +115,19 @@ def _digest(value):
     return value
 
 
-def _regular(path: Path):
-    # Reject symlinks in every component, not just the final filename.
+def regular_path(path: Path):
+    """Reject symlinks in every path component, not just the final filename."""
     if any(part.is_symlink() for part in (path, *path.parents)):
         raise HilError(f"BotLab paths must not contain symlinks: {path.name}")
     return path
 
 
-def _atomic_json(path: Path, value):
-    _regular(path)
+_regular = regular_path
+
+
+def atomic_json(path: Path, value):
+    """Write canonical JSON atomically to ``path`` (no symlink components)."""
+    regular_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".write-", dir=path.parent)
     try:
@@ -103,6 +138,9 @@ def _atomic_json(path: Path, value):
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+_atomic_json = atomic_json
 
 
 def _project_identity(directory: Path) -> str:
@@ -384,9 +422,13 @@ def dispatch_upload(store: ProjectStore, owner, request: dict) -> dict:
 
 
 @contextmanager
-def _exclusive(path: Path, *, wait: bool):
-    """A kernel-held lease, released even if the owner process crashes."""
-    with _regular(path).open("a+b") as stream:
+def exclusive_lock(path: Path, *, wait: bool):
+    """A kernel-held lease, released even if the owner process crashes.
+
+    Yields ``True`` when the lock was acquired and ``False`` when ``wait`` is
+    false and another holder has it.
+    """
+    with regular_path(path).open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
 
@@ -413,6 +455,9 @@ def _exclusive(path: Path, *, wait: bool):
                 return
         # Closing the file releases either type of lock.
         yield True
+
+
+_exclusive = exclusive_lock
 
 
 _transactions = threading.local()
@@ -863,10 +908,14 @@ class ProjectStore:
             stream.write(_canonical({"time": time.time(), "event": event, **fields}) + b"\n")
 
 
-def _safe_iterdir(folder: Path):
+def directory_entries(folder: Path):
+    """Sorted entries of ``folder``, or empty when it does not exist."""
     if not folder.is_dir():
         return []
     return sorted(folder.iterdir())
+
+
+_safe_iterdir = directory_entries
 
 
 def _read_manifest(release: Path):

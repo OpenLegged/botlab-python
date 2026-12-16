@@ -146,3 +146,8 @@ class WorkerBackend:
         # in poll() must see the worker's EOF, and closing the socket under it can
         # drop that event (macOS), leaving the thread asleep until its timeout.
         # It closes when that thread drops it, or at once when nobody holds it.
+
+
+__all__ = [
+    "WorkerBackend",
+]

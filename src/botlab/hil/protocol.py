@@ -147,3 +147,24 @@ def ports(value: object) -> list[dict]:
         if any(not (n is None or type(n) is int and n >= 0 or isinstance(n, str)) for n in shape):
             raise HilError("Invalid model port dimension")
     return value
+
+
+__all__ = [
+    "VERSION",
+    "MAX_MODEL_BYTES",
+    "MAX_CHUNK_BYTES",
+    "MAX_FRAME_BYTES",
+    "MAX_TENSOR_ELEMENTS",
+    "SHA256",
+    "LEASE_RELEASE_CLOSE_CODE",
+    "GATEWAY_LOOPBACK_HOSTS",
+    "HilError",
+    "error_details",
+    "endpoint_address",
+    "gateway_endpoint",
+    "receive",
+    "send",
+    "tensor",
+    "tensors",
+    "ports",
+]

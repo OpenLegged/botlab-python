@@ -116,3 +116,11 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
     except Exception as exc:
         raise HilError(f"Gateway connection failed: {_describe(exc)}") from exc
     return WebSocketStream(websocket)
+
+
+__all__ = [
+    "GATEWAY_TIMEOUT_HEADER",
+    "WebSocketStream",
+    "gateway_url",
+    "connect_gateway",
+]
