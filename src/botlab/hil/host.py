@@ -12,15 +12,44 @@ from pathlib import Path
 
 from .protocol import (
     SHA256,
+    UPGRADE_HINT,
     HilError,
+    decode_tensors,
     endpoint_address,
     error_details,
+    pack_tensors,
     ports,
     receive,
     send,
-    tensors,
+    shape_elements,
+    tensor,
 )
 from .targets import read_targets, remove_target, save_target, validate_target
+
+
+def _http_tensor(value, spec):
+    """Validate one local HTTP JSON tensor ({dtype, shape, data}) at the host boundary."""
+    if (not isinstance(value, dict) or set(value) != {"dtype", "shape", "data"}
+            or value["dtype"] != "float32"):
+        raise HilError("HIL HTTP tensors require float32 dtype, shape and data")
+    shape, data = value["shape"], value["data"]
+    count = shape_elements(shape)
+    if not isinstance(data, list) or len(data) != count:
+        raise HilError("Tensor data length does not match shape")
+    result = tensor(data).reshape(shape)
+    expected = spec["shape"]
+    if spec["dtype"] != "float32" or len(shape) != len(expected) or any(
+        isinstance(n, int) and n >= 0 and n != actual
+        for n, actual in zip(expected, shape, strict=True)
+    ):
+        raise HilError(f"Tensor shape does not match port {spec['name']}: expected {expected}, got {shape}")
+    return result
+
+
+def _http_tensors(values, specs):
+    if not isinstance(values, dict) or set(values) != {spec["name"] for spec in specs}:
+        raise HilError("Tensor names do not match the model ports")
+    return {spec["name"]: _http_tensor(values[spec["name"]], spec) for spec in specs}
 
 
 class _StartCancelled(HilError):
@@ -96,13 +125,13 @@ class HilHost:
         self.application["loaded"] = None
         self.project_generation += 1
 
-    def _rpc(self, message, timeout=5):
+    def _rpc(self, message, timeout=5, sections=()):
         if not self.sock:
             raise HilError("Connect a target first")
         started = time.perf_counter()
         try:
             self.sock.settimeout(timeout)
-            send(self.sock, message)
+            send(self.sock, message, sections=sections)
             result = receive(self.sock)
             if result.get("ok") is not True and not (
                 message.get("op") == "projects.load" and result.get("lease_preserved") is True
@@ -344,6 +373,54 @@ class HilHost:
             stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return stream, tunnel, device
 
+    def _start_gateway(self, body):
+        from .devices import LinuxDevice, inspect_host_key
+
+        if body.get("target"):
+            device = self._device(body)
+        else:
+            host = str(body.get("host") or "").strip()
+            user = str(body.get("user") or "").strip()
+            port = int(body.get("port") or 22)
+            ssh_cfg = {"host": host, "user": user, "port": port}
+            if body.get("identity_file"):
+                ssh_cfg["identity_file"] = str(body["identity_file"])
+            creds = {}
+            if body.get("password"):
+                creds["password"] = str(body["password"])
+            if body.get("host_key"):
+                creds["host_key"] = str(body["host_key"])
+            elif body.get("trust_host_key"):
+                hk = inspect_host_key(host, port)
+                if not hk["known"] and hk["keys"]:
+                    creds["host_key"] = hk["keys"][0]["fingerprint"]
+            target = {
+                "id": "adhoc",
+                "name": host,
+                "transport": "ssh",
+                "root": str(body.get("root") or "~/botlab"),
+                "backend": str(body.get("backend") or "auto"),
+                "ssh": ssh_cfg,
+            }
+            device = LinuxDevice(target, creds, self._progress)
+        try:
+            return device.start_gateway(
+                gateway_port=int(body.get("gateway_port") or 50060),
+                device_id=body.get("device") or None,
+                backend=str(body.get("backend") or "auto"),
+                ort_threads=int(body.get("ort_threads") or 2),
+                cpu_affinity=body.get("cpu_affinity") or None,
+            )
+        finally:
+            device.close()
+
+    def _stop_gateway(self, body):
+        device = self._device(body)
+        try:
+            return device.stop_gateway()
+        finally:
+            device.close()
+
     def _inspect_device(self, body, provision=False):
         # Management jobs hold self.lock. Refuse an active session before any
         # device or connection changes; inspecting an idle target is read-only.
@@ -370,13 +447,29 @@ class HilHost:
             raise HilError("Stop the project before building or deploying")
         from .artifacts import build_project
         self._progress({"stage": "build", "message": "Validating the project and building its target application"})
-        self.artifact = build_project(self.project_dir, expected_sources=expected_sources)
+        device = self.device or {}
+        backend = device.get("backend") or "onnxruntime"
+        build_kwargs: dict = {"expected_sources": expected_sources}
+        if backend != "onnxruntime":
+            build_kwargs["backend"] = backend
+        accelerators = device.get("accelerators")
+        if isinstance(accelerators, list) and any(a != "onnxruntime" for a in accelerators):
+            build_kwargs["target_accelerators"] = accelerators
+        self.artifact = build_project(self.project_dir, **build_kwargs)
         self.application["built"] = self.artifact["manifest"]
         self.error = None
         return {"built": self.artifact["manifest"]}
 
     def _supports_projects(self):
         return bool(self.device and self.device.get("capabilities", {}).get("projects") == 1)
+
+    def _supports_project_deploy(self):
+        if not self._supports_projects():
+            return False
+        formats = self.device.get("formats")
+        if isinstance(formats, list):
+            return ".onnx" in formats
+        return self.device.get("backend") == "onnxruntime"
 
     def _projects(self):
         if not self._supports_projects():
@@ -419,7 +512,13 @@ class HilHost:
                     raise HilError(result.get("error") or "Target project request failed")
                 return result
 
-            hello = request({"op": "hello"})["device"]
+            try:
+                hello = request({"op": "hello"})["device"]
+            except (HilError, OSError, EOFError) as exc:
+                if UPGRADE_HINT in str(exc):
+                    raise
+                raise HilError(
+                    f"{exc}; if the target agent is outdated: {UPGRADE_HINT}") from exc
             if hello.get("capabilities", {}).get("projects") != 1:
                 raise HilError("Target Agent does not support project management. Install or update it from the main Connect action.")
             if hello.get("backend") != target["backend"]:
@@ -575,6 +674,8 @@ class HilHost:
                 "/hil/targets/projects/remove": ("projects-remove", lambda: self._target_projects(body, remove=True)),
                 "/hil/devices/inspect": ("inspect", lambda: self._inspect_device(body)),
                 "/hil/devices/provision": ("provision", lambda: self._inspect_device(body, True)),
+                "/hil/devices/start-gateway": ("start-gateway", lambda: self._start_gateway(body)),
+                "/hil/devices/stop-gateway": ("stop-gateway", lambda: self._stop_gateway(body)),
             }
             if path in jobs:
                 return self._job(*jobs[path])
@@ -633,7 +734,7 @@ class HilHost:
             if path == "/hil/start-loaded":
                 self._validate_start_request(body.get("request_id"))
                 return self._job("run", lambda: self._start_loaded_project(body), request_id=body["request_id"])
-            if path == "/hil/start" and self._supports_projects() and self.device.get("backend") == "onnxruntime":
+            if path == "/hil/start" and self._supports_project_deploy():
                 return self._job("run", lambda: self._start_project(body), request_id=body.get("request_id"))
             if path == "/hil/start" and body.get("request_id") is not None:
                 return self._job("run", lambda: self._start_session(body), request_id=body["request_id"])
@@ -742,7 +843,13 @@ class HilHost:
             self.selected_target = target_id
             try:
                 self.sock, self.tunnel, self.tunnel_device = self._open_stream(target, body)
-                result, _ = self._rpc({"op": "hello"})
+                try:
+                    result, _ = self._rpc({"op": "hello"})
+                except HilError as exc:
+                    if UPGRADE_HINT in str(exc):
+                        raise
+                    raise HilError(
+                        f"{exc}; if the target agent is outdated: {UPGRADE_HINT}") from exc
                 self.device = result["device"]
                 if self.device.get("backend") != target["backend"]:
                     raise HilError(f"Target backend is {self.device.get('backend')}, expected {target['backend']}")
@@ -799,16 +906,21 @@ class HilHost:
             model = self.models.get(body.get("model"))
             if not model:
                 raise HilError("Model is not loaded in this session")
-            tensors(body.get("inputs"), model["inputs"])
+            feed = _http_tensors(body.get("inputs"), model["inputs"])
+            descriptors, sections = pack_tensors(feed, model["inputs"])
             self.sequence = seq
-            result, rtt = self._rpc({**body, "op": "infer"})
+            request = {key: value for key, value in body.items() if key != "inputs"}
+            request.update(op="infer", inputs=descriptors)
+            result, rtt = self._rpc(request, sections=sections)
             try:
                 if result.get("session") != self.session or result.get("seq") != seq:
                     raise HilError("Target returned a stale inference response")
-                outputs = result.get("outputs")
-                if not isinstance(outputs, dict):
-                    raise HilError("Target returned invalid outputs")
-                tensors(outputs, model["outputs"])
+                decoded = decode_tensors(result.get("outputs"), getattr(result, "binary", b""),
+                                         model["outputs"])
+                outputs = {spec["name"]: {
+                    "dtype": "float32", "shape": list(decoded[spec["name"]].shape),
+                    "data": decoded[spec["name"]].ravel().tolist(),
+                } for spec in model["outputs"]}
             except HilError:
                 self._drop()
                 raise

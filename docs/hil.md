@@ -353,18 +353,34 @@ ONNX Runtime CPU
 - Browser toolbar/runtime: source lives in the BotLab engine repository and is
   exported as the SDK's separately installed runtime archive.
 
-The underlying wire format remains length-prefixed JSON protocol version 1,
-with capabilities negotiated separately for project management. The Host and
-updated Agent advertise `deploymentVersions: 1`; manager version switching and
-individual version deletion require this Agent capability and otherwise ask you
-to update the Agent first.
+The underlying wire format is length-prefixed **HIL v2** (`version: 2`): a
+compact JSON header followed by 4-byte-padded raw little-endian float32 tensor
+sections using the KServe/Triton Open Inference Protocol v2 `binary_data_size`
+extension (no inline JSON tensor `data` arrays). HIL v2 does not negotiate
+backward compatibility with v1: a version mismatch hard-fails immediately with
+an actionable hint (`请升级板端 botlab-python / 刷新页面`) — the board agent and
+the browser/host must be upgraded together. Capabilities are advertised
+separately for project management. The Host and updated Agent advertise
+`deploymentVersions: 1`; manager version switching and individual version
+deletion require this Agent capability and otherwise ask you to update the
+Agent first.
 Whole-project deletion remains available with older project-management Agents.
 A rejected project selection preserves its existing lease when the updated
 Agent explicitly confirms that validation made no changes. Transport failures
 and other operation errors retain the existing disconnect behavior. Models and
-builds use SHA-256 identities. Named tensors carry dtype, shape and data; session and
-sequence IDs reject stale inference results. Errors never silently switch to
-local inference. Metrics measure real successful backend calls and latency.
+builds use SHA-256 identities. Tensor descriptors carry `name`, `shape`,
+`datatype: "FP32"` and `parameters.binary_data_size`; session and sequence IDs
+reject stale inference results. Errors never silently switch to local
+inference. Metrics measure real successful backend calls and latency.
+
+On-device `onnxruntime` inference uses `CPUExecutionProvider` with
+`GraphOptimizationLevel.ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, pre-allocated
+`IOBinding` buffers for static positive float32 ports, configurable
+`--ort-threads` (default `2`), and intra-op thread spinning disabled by default
+(`--ort-spinning` opts in) so ORT threads do not starve `sshd`, `gateway`, or
+`agent` on constrained boards. `describe()` reports the actual `provider`,
+`intra_op_threads`, `inter_op_threads`, `allow_spinning`, `io_binding`, and
+`graph_optimization` in `hello`.
 
 The generic Linux adapter can be reused across compatible boards. A new
 accelerator requires a compatible build/conversion path and execution backend,
@@ -405,7 +421,7 @@ The resident board agent connects to a device gateway on the same board over
 loopback `ws://`. The user's computer reaches that gateway through SSH local
 port forwarding; only SSH needs to be reachable across machines. For a local
 trial, the gateway, agent and browser all run on the same computer. The gateway
-relays opaque HIL v1 frames, and the inference path carries no receipts or
+relays opaque HIL v2 frames, and the inference path carries no receipts or
 retry semantics.
 
 ```bash

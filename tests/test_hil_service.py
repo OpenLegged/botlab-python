@@ -115,7 +115,7 @@ def test_agent_install_writes_files_and_enables(fake, monkeypatch):
 
 def test_agent_install_rejects_invalid_options(fake, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", "token-1")
-    assert agent_main(["install", "--gateway", "ws://192.168.1.5:50060",
+    assert agent_main(["install", "--gateway", "ws://8.8.8.8:50060",
                        "--device", "desk-x5", "--root", str(fake.home / "botlab")]) == 1
     assert agent_main(["install", "--gateway", GATEWAY, "--device", "bad id!",
                        "--root", str(fake.home / "botlab")]) == 1

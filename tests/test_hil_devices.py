@@ -439,7 +439,7 @@ class Handler(socketserver.BaseRequestHandler):
             return data
         try:
             message = json.loads(read(struct.unpack('!I', read(4))[0]))
-            payload = json.dumps({'version':1,'ok':True,'device':{'backend':'onnxruntime'}}).encode()
+            payload = json.dumps({'version':2,'ok':True,'device':{'backend':'onnxruntime'}}).encode()
             self.request.sendall(struct.pack('!I',len(payload))+payload)
         except (EOFError, OSError):
             pass

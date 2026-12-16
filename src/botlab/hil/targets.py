@@ -56,7 +56,7 @@ def validate_target(value: dict) -> dict:
             raise HilError("Gateway target requires a device ID (letters, digits, _ or -)")
         extras = {"transport": "gateway", "device": device}
     elif transport == "ssh":
-        from .devices import _ssh_config
+        from .devices import BOARD_PROFILES, _ssh_config
         config = value.get("ssh")
         if not isinstance(config, dict) or set(config) - {"host", "user", "port", "identity_file", "host_key"}:
             raise HilError("Invalid SSH settings; passwords are transient")
@@ -70,7 +70,7 @@ def validate_target(value: dict) -> dict:
             raise HilError("Invalid target agent port")
         endpoint = f"tcp://127.0.0.1:{agent_port}"
         profile = value.get("profile", "generic-linux")
-        if profile not in ("generic-linux", "rdk-x5"):
+        if profile not in BOARD_PROFILES:
             raise HilError("Unsupported device profile")
         extras = {"transport": "ssh", "ssh": config, "root": root,
                   "agent_port": agent_port, "profile": profile}

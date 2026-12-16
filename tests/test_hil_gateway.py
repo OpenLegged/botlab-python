@@ -16,6 +16,7 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from botlab.hil.agent import AgentState, serve_stream
@@ -23,7 +24,16 @@ from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway
 from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
-from botlab.hil.protocol import LEASE_RELEASE_CLOSE_CODE, HilError, gateway_endpoint, receive, send
+from botlab.hil.protocol import (
+    LEASE_RELEASE_CLOSE_CODE,
+    VERSION,
+    HilError,
+    decode_tensors,
+    encode_tensors,
+    gateway_endpoint,
+    receive,
+    send,
+)
 from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
@@ -47,9 +57,7 @@ class EchoBackend:
         return object(), spec, spec
 
     def infer(self, handle, inputs):
-        return {name: {"dtype": "float32", "shape": v["shape"],
-                       "data": [value * 2 for value in v["data"]]}
-                for name, v in inputs.items()}
+        return {name: value * 2 for name, value in inputs.items()}
 
     def close(self, handle):
         pass
@@ -159,6 +167,21 @@ def run_inference(host: HilHost, digest: str, seq: int):
         "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
 
 
+ECHO_PORTS = [{"name": "x", "dtype": "float32", "shape": [2]}]
+
+
+def wire_infer(session: str, digest: str, seq: int, data: list[float]):
+    descriptors, sections = encode_tensors(
+        {"x": np.array(data, dtype=np.float32)}, ECHO_PORTS)
+    return {"op": "infer", "session": session, "seq": seq, "model": digest,
+            "inputs": descriptors}, sections
+
+
+def decode_echo(reply):
+    raw = getattr(reply, "binary", b"")
+    return decode_tensors(reply.get("outputs"), raw, ECHO_PORTS)["x"].tolist()
+
+
 def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketStream:
     return WebSocketStream(ws_connect(
         f"{endpoint}/device/{device}",
@@ -249,7 +272,7 @@ class AgentReplies:
                 if not isinstance(message, bytes):
                     self.done.set()
                     return
-                payload = json.dumps({"ok": True, "version": 1}).encode()
+                payload = json.dumps({"ok": True, "version": VERSION}).encode()
                 raw.send(struct.pack("!I", len(payload)) + payload)
 
         threading.Thread(target=run, daemon=True).start()
@@ -380,9 +403,9 @@ def test_gateway_text_frame_auth(board, gateway):
         send(stream, {"op": "load", "session": session, "sha256": digest,
                       "data": base64.b64encode(content).decode()})
         assert receive(stream)["ok"] is True
-        send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
-        assert receive(stream)["outputs"]["x"]["data"] == [2.0, 5.0]
+        request, sections = wire_infer(session, digest, 0, [1.0, 2.5])
+        send(stream, request, sections=sections)
+        assert decode_echo(receive(stream)) == pytest.approx([2.0, 5.0])
     finally:
         stream.close()
 
@@ -470,9 +493,8 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
             assert receive(stream)["ok"] is True
-            send(stream, {"op": "infer", "session": stale_session, "seq": 99,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [0, 0]}}})
+            request, sections = wire_infer(stale_session, digest, 99, [0, 0])
+            send(stream, request, sections=sections)
             result = receive(stream)
             assert result["ok"] is False and "Stale" in result["error"]
         finally:
@@ -493,10 +515,9 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
             assert receive(stream)["ok"] is True
-            send(stream, {"op": "infer", "session": session, "seq": 0,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1, 1]}}})
-            assert receive(stream)["outputs"]["x"]["data"] == [2.0, 2.0]
+            request, sections = wire_infer(session, digest, 0, [1, 1])
+            send(stream, request, sections=sections)
+            assert decode_echo(receive(stream)) == pytest.approx([2.0, 2.0])
         finally:
             stream.close()
             fresh.close()
@@ -508,7 +529,9 @@ def test_gateway_endpoint_rules():
     assert gateway_endpoint("ws://127.0.0.1:50060") == "ws://127.0.0.1:50060"
     assert gateway_endpoint("ws://LOCALHOST:50060/") == "ws://localhost:50060"
     assert gateway_endpoint("ws://[::1]:50060") == "ws://[::1]:50060"
-    for rejected in ("ws://10.0.0.5:50060", "wss://boards.example.com",
+    assert gateway_endpoint("ws://10.42.0.102:50060") == "ws://10.42.0.102:50060"
+    assert gateway_endpoint("ws://192.168.127.10:50060/") == "ws://192.168.127.10:50060"
+    for rejected in ("ws://8.8.8.8:50060", "ws://0.0.0.0:50060", "wss://boards.example.com",
                      "wss://localhost:50060", "wss://gw.example.com/device/x",
                      "http://127.0.0.1:50060", "ws://127.0.0.1",
                      "wss://user:pw@gw.example.com", "ftp://gw.example.com",
@@ -525,16 +548,19 @@ def test_gateway_target_roundtrip(tmp_path, monkeypatch):
     assert target["device"] == "rdk-x5-desk"
     # Credentials never persist in target settings.
     assert "password" not in target and "token" not in target
+    lan = save_target({"id": "rk", "name": "RK3588 USB", "transport": "gateway",
+                       "endpoint": "ws://10.42.0.102:50060", "device": "rk3588"})
+    assert lan["endpoint"] == "ws://10.42.0.102:50060"
     with pytest.raises(HilError):
         save_target({"id": "bad", "name": "Bad", "transport": "gateway",
-                     "endpoint": "ws://192.168.1.10:50060", "device": "x"})
+                     "endpoint": "ws://8.8.8.8:50060", "device": "x"})
     with pytest.raises(HilError):
         save_target({"id": "bad2", "name": "Bad", "transport": "gateway",
                      "endpoint": "ws://127.0.0.1:50060", "device": "no spaces!"})
 
 
 @pytest.mark.parametrize("endpoint", ["wss://localhost:50060", "wss://boards.example.com",
-                                      "ws://192.168.1.10:50060"])
+                                      "ws://8.8.8.8:50060"])
 def test_gateway_connect_rejects_remote_endpoints_before_dial(endpoint, monkeypatch):
     def unexpected_dial(*args, **kwargs):
         pytest.fail("unsupported gateway endpoint reached the network")
@@ -545,16 +571,16 @@ def test_gateway_connect_rejects_remote_endpoints_before_dial(endpoint, monkeypa
 
 
 @pytest.mark.parametrize("endpoint", ["wss://localhost:50060", "wss://boards.example.com",
-                                      "ws://192.168.1.10:50060"])
+                                      "ws://8.8.8.8:50060"])
 def test_agent_connect_rejects_remote_configuration_before_starting(endpoint, monkeypatch, capsys):
     monkeypatch.setattr("botlab.hil.agent._connect",
                         lambda *a: pytest.fail("invalid configuration entered agent retry loop"))
     assert agent_main(["connect", "--gateway", endpoint, "--device", DEVICE]) == 1
-    assert "SSH forwarding" in capsys.readouterr().err
+    assert "loopback" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [[], ["install"]], ids=["foreground", "service"])
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10"])
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "8.8.8.8"])
 def test_gateway_cli_rejects_non_loopback_bind(command, host, monkeypatch):
     monkeypatch.setattr("websockets.sync.server.serve",
                         lambda *a, **kw: pytest.fail("unexpected network listener"))

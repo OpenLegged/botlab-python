@@ -1,4 +1,4 @@
-"""Device gateway for hosted HIL: relays opaque HIL v1 frames between the
+"""Device gateway for hosted HIL: relays opaque HIL v2 frames between the
 local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
@@ -27,9 +27,16 @@ import os
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
-from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
+from .protocol import (
+    LEASE_RELEASE_CLOSE_CODE,
+    MAX_FRAME_BYTES,
+    TIMING,
+    HilError,
+    is_allowed_gateway_host,
+)
 
 RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
@@ -52,10 +59,18 @@ class _Agent:
 
 
 class Gateway:
-    def __init__(self, token: str):
+    def __init__(self, token: str, timing_path: str | None = None):
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
+        self.timing = open(timing_path, "a") if timing_path else None
+        self.timing_lock = threading.Lock()
+
+    def record(self, direction, size, rx, done):
+        line = json.dumps({"dir": direction, "bytes": size, "rx": rx, "done": done}) + "\n"
+        with self.timing_lock:
+            self.timing.write(line)
+            self.timing.flush()
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -137,7 +152,10 @@ class Gateway:
                     websocket.close(1008, "agent spoke before pairing")
                     break
                 try:
+                    rx = time.time() if self.timing is not None else 0.0
                     host.send(message)
+                    if self.timing is not None:
+                        self.record("down", len(message), rx, time.time())
                 except Exception:
                     break
         finally:
@@ -181,7 +199,10 @@ class Gateway:
                     websocket.close(1008, "binary frames required")
                     break
                 try:
+                    rx = time.time() if self.timing is not None else 0.0
                     agent.websocket.send(message)
+                    if self.timing is not None:
+                        self.record("up", len(message), rx, time.time())
                 except Exception:
                     break
         finally:
@@ -248,6 +269,15 @@ def _uninstall(options) -> int:
     return 0
 
 
+def _validate_gateway_host(host: str) -> str:
+    if not is_allowed_gateway_host(host):
+        raise HilError(
+            f"Gateway host {host!r} must be loopback (127.0.0.1/localhost/::1) "
+            "or a private LAN/USB IPv4 address (e.g. 10.42.0.102, 192.168.x.x)"
+        )
+    return host
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] in (["install"], ["uninstall"]):
@@ -255,29 +285,39 @@ def main(argv=None) -> int:
         parser = argparse.ArgumentParser(
             description=("Install" if install else "Remove")
                       + " the gateway as a systemd user service with a pinned token")
-        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                            help="loopback bind address; use SSH forwarding for remote clients")
+        parser.add_argument("--host", default="127.0.0.1",
+                            help="loopback or private LAN/USB IPv4 bind address")
         parser.add_argument("--port", type=int, default=50060)
         if install:
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
         options = parser.parse_args(argv[1:])
+        if install:
+            try:
+                _validate_gateway_host(options.host)
+            except HilError as exc:
+                parser.error(str(exc))
         return (_install if install else _uninstall)(options)
     parser = argparse.ArgumentParser(
         description="Relay HIL device traffic for board agents dialing out")
-    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                        help="loopback bind address; use SSH forwarding for remote clients")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="loopback or private LAN/USB IPv4 bind address")
     parser.add_argument("--port", type=int, default=50060)
     parser.add_argument("--print-token", action="store_true",
                         help="print the shared token at startup (operator channel only)")
     options = parser.parse_args(argv)
     try:
+        _validate_gateway_host(options.host)
+    except HilError as exc:
+        parser.error(str(exc))
+    try:
         from websockets.sync.server import serve
     except ImportError as exc:
         raise HilError("The gateway needs the websockets package; install botlab-python[gateway]") from exc
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
-    gateway = Gateway(token)
+    timing_path = os.environ.get("BOTLAB_HIL_GATEWAY_TIMING_FILE") if TIMING else None
+    gateway = Gateway(token, timing_path)
     try:
         server = serve(gateway.handler, options.host, options.port,
                        max_size=MAX_FRAME_BYTES, compression=None,

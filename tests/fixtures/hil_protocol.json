@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "maxFrameBytes": 50331648,
+  "maxTensorElements": 1000000,
+  "maxTensorRank": 16,
+  "maxPorts": 128,
+  "datatype": "FP32",
+  "upgradeHint": "请升级板端 botlab-python / 刷新页面",
+  "helloBody": "{\"op\":\"hello\",\"version\":2}"
+}
