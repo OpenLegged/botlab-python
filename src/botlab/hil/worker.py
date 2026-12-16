@@ -50,7 +50,12 @@ def _serve(connection, backend_name):
 class WorkerBackend:
     """Backend-compatible proxy used by the CLI, with opaque generation handles."""
 
-    def __init__(self, name, *, inference_timeout=3.0, load_timeout=30.0):
+    def __init__(self, name, *, inference_timeout=3.0, load_timeout=30.0, metadata=None):
+        """``metadata`` is the backend description ``describe()`` answers with
+        (the worker's ``hello``). A caller that already knows it — the same
+        backend described in an earlier run, or a fixed one — passes it and
+        the inference process starts with the first real request instead of
+        at construction; without it the process is asked."""
         for value in (inference_timeout, load_timeout):
             if not math.isfinite(value) or value <= 0:
                 raise HilError("Worker timeouts must be finite and positive")
@@ -60,9 +65,10 @@ class WorkerBackend:
         self.lock = threading.Lock()
         self.process = self.connection = None
         self.generation = 0
-        self.metadata = None
-        with self.lock:
-            self._start()
+        self.metadata = metadata
+        if metadata is None:
+            with self.lock:
+                self._start()
 
     def _read(self, connection, timeout):
         if not connection.poll(timeout):

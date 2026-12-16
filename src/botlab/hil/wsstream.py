@@ -27,7 +27,7 @@ class WebSocketStream:
 
     def __init__(self, websocket):
         self.websocket = websocket
-        self._buffer = b""
+        self._buffer: memoryview | None = None
         self._timeout: float | None = None
         self.close_code: int | None = None
 
@@ -41,7 +41,7 @@ class WebSocketStream:
             raise OSError(_describe(exc)) from exc
 
     def recv(self, bufsize):
-        while not self._buffer:
+        if self._buffer is None:
             try:
                 message = self.websocket.recv(timeout=self._timeout)
             except TimeoutError:
@@ -56,10 +56,16 @@ class WebSocketStream:
                 raise OSError("Gateway channel received a non-binary WebSocket frame")
             if not message:
                 raise OSError("Gateway channel received an empty WebSocket message")
-            self._buffer = bytes(message)
-        result = self._buffer[:bufsize]
-        self._buffer = self._buffer[bufsize:]
-        return result
+            if len(message) <= bufsize:
+                return bytes(message)
+            # A large WebSocket message (a multi-megabyte tensor) may take
+            # hundreds of stream reads: slice a view of it rather than
+            # copying the unread tail at every read, and release it once
+            # drained.
+            self._buffer = memoryview(bytes(message))
+        buffer = self._buffer
+        self._buffer = buffer[bufsize:] if len(buffer) > bufsize else None
+        return bytes(buffer[:bufsize])
 
     def close(self):
         try:

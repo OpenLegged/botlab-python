@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .artifacts import ProjectStore, resources_of
+from .artifacts import MODEL_KINDS, UPLOAD_OPS, ProjectStore, dispatch_upload, resources_of
 from .protocol import (
     LEASE_RELEASE_CLOSE_CODE,
     MAX_CHUNK_BYTES,
@@ -35,8 +35,37 @@ from .protocol import (
 )
 
 
+class StreamEnded(Exception):
+    """A registered agent operation ended its connection by design.
+
+    Raised by an ``AgentState(operations=...)`` handler that took the
+    connection over (a service on the device speaking its own protocol) when
+    that service closed. ``reason`` says which; the gateway link itself is
+    still up, so the agent dials again at once instead of backing off.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class AgentState:
-    def __init__(self, models_dir: Path, backend, *, root: Path | None = None):
+    """One target device's state behind the agent's dispatch loop.
+
+    ``operations`` maps extra request ops to ``handler(state, owner, request)``
+    — device-side services beyond the built-in set. A handler runs outside the
+    state lock (it may hold the connection for as long as it likes); it
+    returns the reply, or takes the connection over and raises
+    :class:`StreamEnded` when done. A ``HilError`` it raises preserves the
+    lease, like a rejected management op; any other error ends the link.
+    """
+
+    def __init__(self, models_dir: Path, backend, *, root: Path | None = None, operations=None):
+        """See the class docstring for ``operations``."""
+        for name, handler in (operations or {}).items():
+            if not isinstance(name, str) or not name or not callable(handler):
+                raise TypeError("agent operations map non-empty op names to callable handlers")
+        self.operations = dict(operations or {})
         self.models_dir = Path(models_dir).expanduser().resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
@@ -85,8 +114,14 @@ class AgentState:
             self.store.cancel_stagings(owner)
 
     def dispatch(self, owner, request):
-        if request.get("op") == "infer":
+        op = request.get("op")
+        if op == "infer":
             return self._infer(owner, request)
+        operation = self.operations.get(op) if isinstance(op, str) else None
+        if operation is not None:
+            # A device-side service owns its own locking: it may take the
+            # connection over, which the state lock must not wait on.
+            return operation(self, owner, request)
         with self.lock:
             op = request.get("op")
             if op == "hello":
@@ -130,52 +165,45 @@ class AgentState:
         # existing ownership lease. The loaded release is protected below.
         if self.project_owner is not None and self.project_owner is not owner and op != "projects.remove":
             raise HilError("Target project is loaded by another connection")
-        if op == "projects.deploy":
+        if op in ("projects.deploy", "projects.stage"):
+            # The manifest names the backend that must run it; anything else
+            # is refused before a byte is stored.
             backend = self.backend.describe().get("backend")
-            manifest = request.get("artifact", {}).get("manifest", {})
-            if manifest.get("backend") != backend:
-                raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.deploy(request.get("artifact"))
-        if op == "projects.stage":
-            backend = self.backend.describe().get("backend")
-            manifest = request.get("manifest")
+            envelope = request.get("artifact") if op == "projects.deploy" else request
+            manifest = envelope.get("manifest") if isinstance(envelope, dict) else None
             if not isinstance(manifest, dict) or manifest.get("backend") != backend:
                 raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.stage(manifest, owner)
-        if op == "blob.put":
-            staging, digest, encoded = request.get("staging"), request.get("sha256"), request.get("data")
-            if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + 2) // 3) * 4:
-                raise HilError("Blob chunk must be base64 within the chunk limit")
-            try:
-                content = base64.b64decode(encoded, validate=True)
-            except ValueError as exc:
-                raise HilError("Invalid blob chunk base64") from exc
-            return self.store.put_blob(staging, digest, content, owner)
-        if op == "projects.commit":
-            return self.store.commit(request.get("staging"), owner)
-        if op == "projects.cancel":
-            return self.store.cancel(request.get("staging"), owner)
+            if op == "projects.deploy":
+                return self.store.deploy(envelope)
+        if op in UPLOAD_OPS:
+            # Staged uploads: one dispatcher for the four operations, shared
+            # with anything else that deploys into the same root.
+            return dispatch_upload(self.store, owner, request)
         if op == "projects.load":
-            manifest = self.store.manifest(request.get("project_id"), request.get("build_id"),
-                                           verify_files=True)
-            if manifest["backend"] != self.backend.describe().get("backend"):
-                raise HilError("Deployment backend does not match target backend")
-            selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
-                         "name": manifest["project"]["name"], "resources": resources_of(manifest),
-                         "project_digest": manifest["project_digest"]}
-            self.store.select(selection["project_id"], selection["build_id"])
-            self.loaded, self.project_owner = selection, owner
-            return {"loaded": self.loaded}
+            # Verify, select and remember under one lock: a release removed
+            # between the check and the selection cannot be loaded.
+            with self.store.transaction():
+                manifest = self.store.manifest(request.get("project_id"), request.get("build_id"),
+                                               verify_files=True)
+                if manifest["backend"] != self.backend.describe().get("backend"):
+                    raise HilError("Deployment backend does not match target backend")
+                selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
+                             "name": manifest["project"]["name"], "resources": resources_of(manifest),
+                             "project_digest": manifest["project_digest"]}
+                self.store.select(selection["project_id"], selection["build_id"])
+                self.loaded, self.project_owner = selection, owner
+                return {"loaded": self.loaded}
         if op == "projects.unload":
             self.loaded = self.project_owner = None
             return {"loaded": None}
         if op == "projects.remove":
             project_id, build_id = request.get("project_id"), request.get("build_id")
-            if self.loaded and self.loaded["project_id"] == project_id and (
-                build_id is None or self.loaded["build_id"] == build_id
-            ):
-                raise HilError("Unload the project before deleting its loaded release")
-            return self.store.remove(project_id, build_id)
+            with self.store.transaction():
+                if self.loaded and self.loaded["project_id"] == project_id and (
+                    build_id is None or self.loaded["build_id"] == build_id
+                ):
+                    raise HilError("Unload the project before deleting its loaded release")
+                return self.store.remove(project_id, build_id)
         raise HilError("Unknown project operation")
 
     def _infer(self, owner, request):
@@ -223,13 +251,17 @@ class AgentState:
         if len(self.models) >= 32:
             raise HilError("A session may load at most 32 models")
         if self.loaded:
-            entry = next((item for item in self.loaded["resources"] if item["sha256"] == digest), None)
+            # Only a model resource loads as a model: a data resource of the
+            # deployment that happens to share the digest is refused.
+            entry = next((item for item in self.loaded["resources"]
+                          if item["sha256"] == digest and item["kind"] in MODEL_KINDS), None)
             if entry is None:
                 raise HilError("Model is not part of the loaded deployment; build and deploy this project again")
-            self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
-            release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
-            path = self.store.blob_path(entry, release)
-            return self._load_path(digest, path)
+            # The verification and the lookup see one consistent store.
+            with self.store.transaction():
+                self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
+                release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
+                return self._load_path(digest, self.store.blob_path(entry, release))
         if not isinstance(encoded, str) or len(encoded) > ((MAX_MODEL_BYTES + 2) // 3) * 4:
             raise HilError("Model exceeds the 32 MiB limit")
         try:
@@ -275,8 +307,15 @@ class AgentServer(socketserver.ThreadingTCPServer):
         super().__init__(address, AgentHandler)
 
 
-def serve_stream(state: AgentState, stream) -> None:
-    """Run the dispatch loop over any socket-shaped stream (TCP or gateway)."""
+def serve_stream(state: AgentState, stream) -> str | None:
+    """Run the dispatch loop over any socket-shaped stream (TCP or gateway).
+
+    Returns the reason a registered operation ended the connection
+    (:class:`StreamEnded`), or None for every other end. A stream may define
+    ``check_lease()``: it runs before every frame is dispatched, so a
+    connection whose lease was revoked elsewhere rejects the frames it
+    already had queued instead of serving them.
+    """
     stream.settimeout(120)
     while True:
         try:
@@ -286,17 +325,22 @@ def serve_stream(state: AgentState, stream) -> None:
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        if check := getattr(stream, "check_lease", None):
+            check()
         try:
             result = state.dispatch(stream, message)
             send(stream, {"ok": True, **result})
+        except StreamEnded as ended:
+            return ended.reason
         except Exception as exc:
             # Management ops validate their candidates before touching ownership
             # (selection before lease swap, staging before blob writes), so a
             # rejected candidate is recoverable without unloading the current
-            # selection or dropping the link. All other execution/contract
-            # failures terminate the lease.
-            preserved = isinstance(message.get("op"), str) and any(
-                message["op"].startswith(prefix) for prefix in ("projects.", "blob.")
+            # selection or dropping the link. A registered operation's HilError
+            # is one of these. All other execution/contract failures terminate
+            # the lease.
+            preserved = isinstance(message.get("op"), str) and (
+                message["op"].startswith(("projects.", "blob.")) or message["op"] in state.operations
             ) and isinstance(exc, HilError)
             send(stream, {"ok": False, "error": str(exc),
                           **({"lease_preserved": True} if preserved else {})})
@@ -328,7 +372,7 @@ def _connect(options) -> int:
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
-        released = False
+        released, ended = False, None
         try:
             stream = connect_gateway(options.gateway, "agent", options.device, token)
         except HilError as exc:
@@ -339,7 +383,7 @@ def _connect(options) -> int:
             print(f"BotLab HIL agent: registered as {options.device} ({options.backend})", flush=True)
             dropped = False
             try:
-                serve_stream(state, stream)
+                ended = serve_stream(state, stream)
             except (OSError, EOFError, ValueError):
                 dropped = True
             finally:
@@ -350,9 +394,14 @@ def _connect(options) -> int:
                 print("BotLab HIL agent: lease released by the coordinator" if released
                       else "BotLab HIL agent: gateway link dropped",
                       file=sys.stderr, flush=True)
+            elif ended is not None:
+                # The gateway is still there; only a device-side operation
+                # closed its connection — the next coordinator should not
+                # wait out a backoff for it.
+                print(f"BotLab HIL agent: {ended}; dialing again", file=sys.stderr, flush=True)
         if options.retry_interval <= 0:
             return 0
-        if not released:
+        if not released and ended is None:
             time.sleep(options.retry_interval)
 
 
