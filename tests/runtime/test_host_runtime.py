@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 from botlab import _host as botlab_host
+from botlab._runtime import _command_input as command_input  # noqa: E402
 from botlab._runtime import _host_runtime  # noqa: E402
 from botlab._runtime import run as runtime_run  # noqa: E402
+from botlab._runtime._observations import set_injected_command  # noqa: E402
 
 
 class ConstantSource:
@@ -1496,3 +1498,85 @@ class SessionGroupLoopTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommandNodeOwnershipTest(unittest.TestCase):
+    """A session owns the command input of its own obs-commands nodes and
+    releases it on close: nothing leaks into the next session of the process."""
+
+    def tearDown(self):
+        botlab_host.set_runtime_session(None)
+        botlab_host.project_state().reset()
+        command_input.release_all_command_nodes()
+
+    def make_session(self, command_nodes):
+        session = _host_runtime.LocalRuntimeSession(
+            SpyPhysics(), registry={**FAKE_REGISTRY, "obs-commands": ConstantSource}
+        )
+        nodes = [{"id": node_id, "type": "obs-commands", "data": {"values": [1.0]}}
+                 for node_id in command_nodes]
+        nodes.extend({"id": f"sink-{node_id}", "type": "out-scope", "data": {}} for node_id in command_nodes)
+        session.registerPolicyController({
+            "nodes": nodes,
+            "edges": [{"id": f"e{index}", "source": node_id, "target": f"sink-{node_id}"}
+                      for index, node_id in enumerate(command_nodes)],
+        })
+        return session
+
+    def test_readback_is_limited_to_the_sessions_own_nodes(self):
+        first = self.make_session(["a"])
+        second = self.make_session(["b"])
+        self.addCleanup(second.close)
+        self.addCleanup(first.close)
+        # No display: the nodes are still remembered as this session's.
+        self.assertEqual(first._command_node_ids, ("a",))
+        self.assertEqual(second._command_node_ids, ("b",))
+        command_input.report_command_readback("a", {"parameterNames": ["x"]}, [1.0])
+        command_input.report_command_readback("b", {"parameterNames": ["y"]}, [2.0])
+        self.assertEqual(first.command_readback(), {"x": 1.0})
+        self.assertEqual(second.command_readback(), {"y": 2.0})
+
+    def test_close_releases_ramps_injections_and_readback(self):
+        session = self.make_session(["cmd"])
+        config = {"dim": 1, "parameterNames": ["x"], "values": [0.0], "commandMode": "keyboard",
+                  "cmdMin": [-1.0], "cmdMax": [1.0],
+                  "commandBindings": {"x": {"increase": "KeyW", "decrease": "KeyS"}}}
+        command_input.set_pressed_keys(("KeyW",))
+        # A ramp state for the node, an injected command and a readback entry.
+        command_input.command_vector(config, "cmd", None, now_seconds=0.0)
+        command_input.command_vector(config, "cmd", None, now_seconds=0.1)
+        self.assertIn("cmd", command_input._keyboard_states)
+        set_injected_command("cmd", [0.5])
+        command_input.report_command_readback("cmd", {"parameterNames": ["x"]}, [0.5])
+        self.assertEqual(session.command_readback(), {"x": 0.5})
+        command_input.set_pressed_keys(())
+
+        session.close()
+        self.assertEqual(session._command_node_ids, ())
+        self.assertNotIn("cmd", command_input._keyboard_states)
+        self.assertEqual(command_input.command_readback(), {})
+        # The next session with the same node id starts from rest, not from
+        # the ramp the closed one left behind.
+        vector = command_input.command_vector(config, "cmd", None, now_seconds=0.0)
+        self.assertEqual(float(vector[0]), 0.0)
+        self.assertEqual(command_input.command_readback(), {})
+
+    def test_close_reports_a_failed_release_without_stopping_the_others(self):
+        session = self.make_session(["a", "b"])
+        original = command_input.release_command_node
+
+        def failing(node_id):
+            if node_id == "a":
+                raise RuntimeError("release failed")
+            return original(node_id)
+
+        command_input.release_command_node = failing
+        try:
+            with self.assertRaisesRegex(RuntimeError, "release failed"):
+                session.close()
+        finally:
+            command_input.release_command_node = original
+        # ``b`` was released regardless, and the session is closed for good.
+        self.assertEqual(session._command_node_ids, ())
+        self.assertNotIn("b", command_input._keyboard_states)
+        session.close()  # idempotent

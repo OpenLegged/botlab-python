@@ -379,6 +379,28 @@ def set_touch(enabled, button_ids):
     _INPUT["touch_buttons"] = frozenset(button_ids)
 
 
+def set_input_snapshot(samples):
+    """Install one complete physical-input snapshot (the ``keys`` / ``gamepad``
+    / ``touch`` samples of :func:`botlab._runtime._display.parse_input_snapshot`),
+    returning the state to hand to :func:`restore_input_snapshot` afterwards.
+
+    A source without a sample in ``samples`` is neutral for the call: the
+    snapshot is complete, not a patch.
+    """
+    previous = _INPUT.copy()
+    by_type = {sample["type"]: sample for sample in samples}
+    set_pressed_keys(by_type.get("keys", {}).get("pressed", ()))
+    set_gamepads(by_type.get("gamepad", {}).get("pads", ()))
+    touch = by_type.get("touch", {})
+    set_touch(touch.get("active", False), touch.get("pressed", ()))
+    return previous
+
+
+def restore_input_snapshot(previous):
+    """Put back the state :func:`set_input_snapshot` returned."""
+    _INPUT.update(previous)
+
+
 def gamepads():
     """Every pad the page reported, connected or not (``navigator.getGamepads()``)."""
     return _INPUT["gamepads"]
@@ -435,10 +457,13 @@ def report_command_readback(node_id, node_data, values):
     }
 
 
-def command_readback():
+def command_readback(node_ids=None):
+    """The last command values by parameter name: every node's, or only the
+    nodes named in ``node_ids`` (one session's or plan's nodes, when several
+    share the process)."""
     merged = {}
-    for values in _readback.values():
-        merged.update(values)
+    for node_id in _readback if node_ids is None else node_ids:
+        merged.update(_readback.get(node_id, ()))
     return merged
 
 

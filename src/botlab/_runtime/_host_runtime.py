@@ -241,6 +241,10 @@ class LocalRuntimeSession:
         self._pending_reset_placement = "initial"
         self._display_running = False
         self._stats_mark = None
+        # The obs-commands nodes of the registered plans: the session's share
+        # of the process-wide command input (ramp states, readback), released
+        # on close so the next session in the process starts clean.
+        self._command_node_ids = ()
         self._published_readback = None
         self._queried_keys = set()
         self._published_claimed = None
@@ -288,6 +292,18 @@ class LocalRuntimeSession:
             return
         self._closed = True
         errors = []
+        if self._command_node_ids:
+            from ._command_input import release_command_node
+            from ._observations import clear_injected_commands, clear_pose_velocity_states
+
+            for node_id in self._command_node_ids:
+                try:
+                    clear_injected_commands(node_id)
+                    clear_pose_velocity_states(node_id)
+                    release_command_node(node_id)
+                except Exception as error:
+                    errors.append(error)
+            self._command_node_ids = ()
         if self._executor is not None:
             try:
                 self._executor.dispose()
@@ -496,10 +512,9 @@ class LocalRuntimeSession:
     def _publish_command_nodes(self):
         """Hand the page the registered plans' obs-commands nodes: it derives
         the controls HUD, claimed keys, touch buttons and parameter rows from
-        them exactly as the browser bridge does for a local run."""
-        if self._display is None:
-            return
-
+        them exactly as the browser bridge does for a local run. Without a
+        display the nodes are still remembered: they own this session's share
+        of the command input."""
         def command_nodes(nodes):
             return [
                 {"id": node.get("id"), "type": node["type"], "data": node.get("data") or {}}
@@ -515,8 +530,13 @@ class LocalRuntimeSession:
         elif self._plan_nodes is not None:
             plans = [{"owner": None, "nodes": command_nodes(self._plan_nodes)}]
         else:
+            self._command_node_ids = ()
             return
-        self._display.publish_intro({"type": "commandNodes", "plans": plans})
+        self._command_node_ids = tuple(
+            dict.fromkeys(node["id"] for plan in plans for node in plan["nodes"])
+        )
+        if self._display is not None:
+            self._display.publish_intro({"type": "commandNodes", "plans": plans})
 
     def _publish_readback(self):
         """The command vector the policies just saw, by parameter name, when it
@@ -525,13 +545,18 @@ class LocalRuntimeSession:
         while the robot idles would otherwise never learn them."""
         if self._display is None:
             return
-        from ._command_input import command_readback
-
-        values = command_readback()
+        values = self.command_readback()
         if values != self._published_readback:
             self._published_readback = values
             if values:
                 self._display.publish_intro({"type": "readback", "values": values})
+
+    def command_readback(self):
+        """The command values this session's own ``obs-commands`` nodes last
+        produced, by parameter name (other sessions in the process excluded)."""
+        from ._command_input import command_readback
+
+        return command_readback(self._command_node_ids)
 
     def _publish_claimed_keys(self):
         """Keys Python controllers asked ``key_pressed`` about, and the keys an
