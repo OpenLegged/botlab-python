@@ -24,6 +24,7 @@ documented here:
 import math
 import os
 import re
+import time
 
 import numpy as np
 
@@ -122,7 +123,38 @@ class _PolicyRuntime:
         return self.stages[-1].runtime.output_dim
 
 
-class ModelProcessor:
+class InferenceObservable:
+    """The observers of one ONNX caller (a ``model-onnx`` node or the
+    ``Model.predict`` pool), told about every successful run.
+
+    An observer is called as ``observer(node_id, resource_id, feeds, outputs,
+    elapsed_ns)``: the node's id (``None`` for ``Model.predict``), the resource
+    id, the exact input and output arrays and the wall time of the run alone.
+    Several observers may be registered and all of them run, in registration
+    order — a run report records I/O while a controller telemetry counts and
+    times the calls. An observer that raises fails the step it observed.
+    """
+
+    def add_inference_observer(self, observer):
+        if not callable(observer):
+            raise TypeError("[botlab] an inference observer must be callable")
+        self.inference_observers.append(observer)
+
+    @property
+    def inference_observer(self):
+        """The first registered observer, or None (the single-observer form)."""
+        return self.inference_observers[0] if self.inference_observers else None
+
+    @inference_observer.setter
+    def inference_observer(self, observer):
+        self.inference_observers = [] if observer is None else [observer]
+
+    def _notify_inference(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        for observe in tuple(self.inference_observers):
+            observe(node_id, resource_id, feeds, outputs, elapsed_ns)
+
+
+class ModelProcessor(InferenceObservable):
     """``model-onnx`` node processor: one ONNX inference per active control step.
 
     Contract matches the executor's duck-typed processors (``output_buffers``
@@ -133,9 +165,7 @@ class ModelProcessor:
     def __init__(self, session_pool=None):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
         self._pool = session_pool if session_pool is not None else shared_session_pool()
-        # observer(node_id, resource_id, feeds, outputs); None unless a run
-        # report records model I/O.
-        self.inference_observer = None
+        self.inference_observers = []
         self._node_id = ""
         self._resource_id = ""
         self._model_path = ""
@@ -859,9 +889,18 @@ class ModelProcessor:
         fetch_names = _ordered_unique(
             [runtime.output_name] + [state.output_name for state in recurrent_states]
         )
-        results = dict(zip(fetch_names, runtime.session.run(fetch_names, feeds)))
-        if self.inference_observer is not None:
-            self.inference_observer(self._node_id, runtime.resource_id, feeds, results)
+        observers = self.inference_observers
+        if observers:
+            # Time the run alone, after gating and control decimation: only a
+            # successful ONNX call is an inference.
+            started = time.perf_counter_ns()
+        outputs = runtime.session.run(fetch_names, feeds)
+        results = dict(zip(fetch_names, outputs))
+        if observers:
+            self._notify_inference(
+                self._node_id, runtime.resource_id, feeds, results,
+                time.perf_counter_ns() - started,
+            )
         return self._copy_outputs(
             runtime, results, recurrent_states, output_buffer
         )

@@ -25,6 +25,7 @@ from .._host import (
     physics_steps_per_control_tick,
 )
 from ..sdk._runtime_types import Frame
+from ._processors._model import InferenceObservable
 
 _DISPLAY_POLL_SECONDS = 0.005
 _STATS_INTERVAL_SECONDS = 1.0
@@ -121,12 +122,13 @@ def _with_imu_sensors(nodes, robot_id):
     return resolved
 
 
-class PooledModelRuntime:
+class PooledModelRuntime(InferenceObservable):
     """predictModel backing for custom controllers: shared ONNX session pool.
 
     Paths resolve through botlab_host.resourceSource (the declaration state
     knows every resource source); shapes go through the same dynamic-dim
-    inference the model node uses.
+    inference the model node uses. Its observers see every ``Model.predict``
+    run (``node_id`` is None).
     """
 
     def __init__(self, pool=None, path_resolver=None):
@@ -136,9 +138,7 @@ class PooledModelRuntime:
             pool = shared_session_pool()
         self._pool = pool
         self._path_resolver = path_resolver
-        # observer(node_id, resource_id, feeds, outputs); None unless a run
-        # report records model I/O (node_id is None: Model.predict call).
-        self.inference_observer = None
+        self.inference_observers = []
 
     async def predict(self, resource_id, values):
         import botlab_host
@@ -161,11 +161,15 @@ class PooledModelRuntime:
             metadata, f'input "{primary.name}"', int(array.size)
         )
         feeds = {primary.name: array.reshape(dims)}
+        observers = self.inference_observers
+        if observers:
+            started = time.perf_counter_ns()
         outputs = session.run(None, feeds)
-        if self.inference_observer is not None:
+        if observers:
             names = [output.name for output in session.get_outputs()]
-            self.inference_observer(
-                None, resource_id, feeds, dict(zip(names, outputs, strict=True))
+            self._notify_inference(
+                None, resource_id, feeds, dict(zip(names, outputs, strict=True)),
+                time.perf_counter_ns() - started,
             )
         return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()
 
@@ -195,8 +199,20 @@ class LocalRuntimeSession:
         self.steps_completed = 0
         self._current_step = None
         self._models = models
-        if report is not None and report.records_io and models is not None:
-            models.inference_observer = self._record_inference
+        # Inference observers of this session (``add_inference_observer``): told
+        # about every ONNX run of the model pool and of each registered
+        # model-onnx node. The step timing that ``compute_control`` reports is
+        # one of them.
+        self._inference_observers = []
+        self._step_inference_calls = 0
+        self._step_inference_ns = 0
+        if models is not None:
+            self._observe_model(models)
+        # Scene events of the control step being computed (``Simulation.emit_scene``):
+        # handed to the registered scene event receiver, if any, and readable
+        # back through ``Simulation.scene_events`` for the rest of the step.
+        self._scene_events = []
+        self._scene_event_receiver = None
         self._registry = registry
         self._path_resolver = path_resolver
         self._executor = None
@@ -260,27 +276,77 @@ class LocalRuntimeSession:
         """Index of the control step being executed; None outside the loop."""
         return self._current_step
 
-    def _record_inference(self, node_id, resource_id, feeds, outputs):
+    def _record_inference(self, node_id, resource_id, feeds, outputs, elapsed_ns=None):
         self._report.record_inference(
             self.current_step, node_id, resource_id, feeds, outputs
         )
 
-    def _report_controller(self, kind, plans):
-        """Record which controller drives the run and, for a report that
-        records I/O, observe every ``model-onnx`` node of ``plans`` —
-        ``(robot_id, nodes, executor)`` per compiled plan."""
-        if self._report is None:
+    def _record_inference_time(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        self._step_inference_calls += 1
+        self._step_inference_ns = elapsed_ns
+
+    def _observe_model(self, target):
+        """Hook this session's inference observers to one ONNX caller: the run
+        report's I/O recording first, then the step timing, then the user's."""
+        if not hasattr(target, "add_inference_observer"):
+            # A duck-typed caller that only knows the single-observer attribute.
+            if self._report is not None and self._report.records_io:
+                target.inference_observer = self._record_inference
             return
-        self._report.set_controller(kind)
-        if not self._report.records_io:
-            return
-        for _robot_id, nodes, executor in plans:
+        if self._report is not None and self._report.records_io:
+            target.add_inference_observer(self._record_inference)
+        target.add_inference_observer(self._record_inference_time)
+        for observer in self._inference_observers:
+            target.add_inference_observer(observer)
+
+    def _observe_plan_models(self, executor, nodes):
+        for node in nodes:
+            if node.get("type") != "model-onnx":
+                continue
+            processor = executor.get_processor(node["id"])
+            if processor is not None:
+                self._observe_model(processor)
+
+    def add_inference_observer(self, observer):
+        """Observe every ONNX run of this session: plan ``model-onnx`` nodes
+        and ``Model.predict`` alike, registered ones and ones registered later.
+
+        ``observer(node_id, resource_id, feeds, outputs, elapsed_ns)`` runs
+        after each successful run with the node's id (``None`` for
+        ``Model.predict``), the resource id, the exact input and output arrays
+        and the wall time of that run alone. Several observers may be
+        registered; one that raises fails the step that produced the run.
+        """
+        if not callable(observer):
+            raise TypeError("[botlab] an inference observer must be callable")
+        self._inference_observers.append(observer)
+        for target in self._model_targets():
+            if hasattr(target, "add_inference_observer"):
+                target.add_inference_observer(observer)
+
+    def _model_targets(self):
+        """Every ONNX caller of this session: the model pool, then the
+        ``model-onnx`` node of each compiled plan."""
+        if self._models is not None:
+            yield self._models
+        plans = [(self._executor, self._plan_nodes)] if self._executor is not None else []
+        plans.extend((entry["executor"], entry["nodes"]) for entry in self._groups)
+        for executor, nodes in plans:
             for node in nodes:
                 if node.get("type") != "model-onnx":
                     continue
                 processor = executor.get_processor(node["id"])
                 if processor is not None:
-                    processor.inference_observer = self._record_inference
+                    yield processor
+
+    def _report_controller(self, kind, plans=()):
+        """Record which controller drives the run. ``plans`` is accepted and
+        ignored: the I/O observers are hooked where each plan compiles
+        (``_observe_plan_models``), report or not."""
+        del plans
+        if self._report is None:
+            return
+        self._report.set_controller(kind)
 
     def _call_maybe_async(self, result):
         if inspect.isawaitable(result):
@@ -379,6 +445,7 @@ class LocalRuntimeSession:
         metrics = plan.get("metrics")
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
         self._bind_plan_metrics(executor, metrics)
+        self._observe_plan_models(executor, nodes)
         self._scope_observation_bindings(executor, None, "")
         self._executor = executor
         self._plan_nodes = nodes
@@ -585,6 +652,7 @@ class LocalRuntimeSession:
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
         try:
             self._bind_plan_metrics(executor, metrics)
+            self._observe_plan_models(executor, nodes)
         except Exception:
             executor.dispose()
             raise
@@ -876,7 +944,7 @@ class LocalRuntimeSession:
         self._step_robot_ids = ids
         if unbound := self._observation_bindings.keys() - set(ids):
             raise RuntimeError(f"observations for unknown robots: {sorted(unbound)}")
-        self._report_controller("custom", [])
+        self._report_controller("custom")
 
     def registerObservations(self, robot_id, bindings):
         """``Robot.bind_observations(...)``: bound in create_controller, before
@@ -930,17 +998,45 @@ class LocalRuntimeSession:
             return {name: values.copy() for name, values in self._step_observations[robot_id].items()}
         return self._robot_observation(robot_id)
 
+    def register_scene_event_receiver(self, receiver):
+        """Stand in for the simulator-side scene module of this session.
+
+        ``receiver(event)`` is called, synchronously, for every event a
+        controller emits with ``Simulation.emit_scene(event)`` during a control
+        step, with its own deep copy of the event; the same events are
+        readable through ``Simulation.scene_events`` for the rest of the step
+        and leave with the step's output (``ControllerOutput.scene_events``).
+        A driver that owns the simulation elsewhere forwards them to whatever
+        plays the scene. A receiver that raises fails the step. Without one,
+        emitting and reading scene events stay hard errors: the local runtime
+        has no scene to send them to.
+        """
+        if not callable(receiver):
+            raise TypeError("[botlab] a scene event receiver must be callable")
+        self._scene_event_receiver = receiver
+
     def emitScene(self, event):
-        raise RuntimeError(
-            "[botlab] Simulation.emit_scene() needs a simulator-side scene module; "
-            "the local botlab-python runtime has none"
-        )
+        if self._scene_event_receiver is None:
+            raise RuntimeError(
+                "[botlab] Simulation.emit_scene() needs a simulator-side scene module; "
+                "the local botlab-python runtime has none (register one with "
+                "LocalRuntimeSession.register_scene_event_receiver)"
+            )
+        if not self._in_plan_step or not isinstance(event, dict):
+            raise RuntimeError(
+                "[botlab] scene events require a controller step and an event object"
+            )
+        self._scene_events.append(deepcopy(event))
+        self._scene_event_receiver(deepcopy(event))
 
     def sceneEvents(self):
-        raise RuntimeError(
-            "[botlab] Simulation.scene_events needs a simulator-side scene module; "
-            "the local botlab-python runtime has none"
-        )
+        if self._scene_event_receiver is None:
+            raise RuntimeError(
+                "[botlab] Simulation.scene_events needs a simulator-side scene module; "
+                "the local botlab-python runtime has none (register one with "
+                "LocalRuntimeSession.register_scene_event_receiver)"
+            )
+        return [deepcopy(event) for event in self._scene_events]
 
     def observeSensor(self, sensor_id, channel=None):
         return self._physics.sensor_observation(sensor_id, channel)
@@ -1473,6 +1569,8 @@ class LocalRuntimeSession:
                     step_index = 0
                     self._broadcast_reset_pose()
                     continue
+            self._scene_events.clear()
+            self._step_inference_calls, self._step_inference_ns = 0, 0
             frame = Frame(dt, step_index * dt, step_index)
             self._current_frame = frame
             self._current_step = step_index
@@ -1564,6 +1662,7 @@ class LocalRuntimeSession:
         self._active_step_limit = None
         self._run_revision += 1
         self._rgb_previews.clear()
+        self._scene_events.clear()
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
@@ -1589,6 +1688,8 @@ class LocalRuntimeSession:
         self._sample_report(step_index)
         # A hook may request a scene reset after inference. Discard that plan's
         # output and rebuild the first action from reset state before physics.
+        self._scene_events.clear()
+        self._step_inference_calls, self._step_inference_ns = 0, 0
         for attempt in range(2):
             if self._active_step_limit is None and self._run_step_limit is not None:
                 self._active_step_limit = self._run_step_limit(self._fill_parameters)
@@ -1644,6 +1745,8 @@ class LocalRuntimeSession:
         self._current_step = step_index
         self._sample_report(step_index)
         self._custom_step_actions.clear()
+        self._scene_events.clear()
+        self._step_inference_calls, self._step_inference_ns = 0, 0
         # Freeze every controlled robot before the first callback, async groups
         # included, so each controller reads one frame of the whole scene.
         self._step_observations = {
