@@ -241,7 +241,13 @@ def _check_spec(shape: list[int], spec: dict | None) -> None:
 
 
 def tensor(value: object, spec: dict | None = None):
-    """Validate one tensor value (ndarray or Python sequence) as finite float32."""
+    """Validate one tensor value as finite float32.
+
+    HIL v2 binary frames always decode/encode numpy float32 arrays. The Python
+    sequence branch below is retained strictly for the local `botlab run` HTTP
+    JSON boundary (`host.py:_http_tensor`), where browser `/hil/infer` sends
+    JSON number arrays.
+    """
     np = _np()
     if isinstance(value, np.ndarray):
         if value.dtype != np.float32:
