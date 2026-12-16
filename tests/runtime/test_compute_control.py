@@ -1,0 +1,485 @@
+"""``LocalRuntimeSession.compute_control``: one control step computed from a
+snapshot the caller supplies, with the physics owned elsewhere.
+
+The controller consumes a frame and emits buffers without owning the clock:
+parameters and raw input override one call only, a reset the controller asks
+for goes to the caller, nothing touches the local physics. Ported from the
+OMO runtime's control-contract tests, with bp's explicit ramp clock
+(``now_seconds`` in the fill context) and full-vector ``Robot.observe()``.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from botlab import ControllerInput, ControllerOutput, open_headless
+from tests.test_headless import IDENTITY_ONNX, _pendulum_project
+
+np = pytest.importorskip("numpy")
+pytest.importorskip("mujoco")
+pytest.importorskip("onnxruntime")
+
+
+def _project(tmp_path, controller):
+    project = _pendulum_project(tmp_path / "project", IDENTITY_ONNX)
+    path = project / "controller.py"
+    declarations = path.read_text().partition("def create_controller")[0]
+    path.write_text(declarations + controller)
+    return project
+
+
+class InputSnapshot:
+    """A producer that fills every binding from hand-made samples and hands
+    back a raw state; it records what the session asked for."""
+
+    def __init__(self, session, state, slots=None, now=None):
+        self.session = session
+        self.state = state
+        self.slots = slots or {}
+        self.actions = []
+        self.parameters = []
+
+    def __call__(self, last_action, read_parameter):
+        self.actions.append(None if last_action is None else np.array(last_action).tolist())
+        self.parameters.append(read_parameter("gain"))
+        for binding in self.session.observation_bindings():
+            kind = binding["type"]
+            self.slots.setdefault(kind, [[1.0, 2.0, 3.0]])
+            binding["processor"].set_data_all(self.slots[kind])
+        return self.state
+
+
+def test_custom_step_uses_one_external_frame_and_restores_live_inputs(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import Controller, Sensor
+
+camera = Sensor("pole", config={"outputMode": "depth", "width": 2, "height": 1})
+
+def create_controller(sim):
+    robot.bind_observations(xyz=robot.body_position("pole"))
+
+    class Custom(Controller):
+        async def step(self, sample, frame):
+            assert sample == robot.observe()
+            assert sample["joint_torque"] == [0.75]
+            assert sample["xyz"] == [1., 2., 3.]
+            assert camera.observe()["data"] == [0.25, 0.5]
+            assert robot.key_pressed("KeyW")
+            value = sample["joint_position"][0] + sim.parameters.get("gain")
+            sim.metrics.update({"value": value})
+            sim.emit_scene({"value": value})
+            return await actor.predict([value])
+
+    return Custom(robot)
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.register_scene_event_receiver(lambda event: None)
+        session.reset_for_run(reset_physics=False)
+        session._physics = None  # a computed step never reads the local simulator
+        data = SimpleNamespace(qpos=[0.25], qvel=[0.5], ctrl=[0.0], actuator_force=[0.75], time=0.0)
+        sample = InputSnapshot(session, data, slots={"obs-camera": [[0.25, 0.5]]})
+        from botlab._runtime import _command_input
+
+        before = _command_input.pressed_keys()
+        result = session.compute_control(ControllerInput(
+            index=0, fill_observations=sample, parameters={"gain": 2.0},
+            commands=[{"type": "keys", "pressed": ["KeyW"]}],
+        ))
+        assert isinstance(result, ControllerOutput)
+        assert result.control == [2.25]
+        assert result.substep_pd is None and result.action is None
+        assert result.frame.index == 0 and not result.completed
+        assert result.metrics == {"value": 2.25}
+        assert result.scene_events == [{"value": 2.25}]
+        assert result.calls == 1 and result.inference_ms > 0
+        assert result.claimed_keys == ["KeyW"]
+        # The overrides held for the call only; the state is the caller's.
+        assert sample.parameters == [2.0]
+        assert session._fill_parameters("gain") == 1
+        assert _command_input.pressed_keys() == before
+        assert data.ctrl == [0.0] and run.physics.data.time == 0
+        # The snapshot's camera frame is what the controller observed.
+        kinds = sorted(binding["type"] for binding in session.observation_bindings())
+        assert kinds == ["obs-camera", "obs-mujoco-query"]
+
+
+def test_discard_output_and_resample_once_on_reset(tmp_path):
+    project = _project(tmp_path, '''
+def create_controller(sim):
+    def modify(action, frame):
+        assert robot.key_pressed("space")
+        if frame.index == 5:
+            sim.request_reset("restart")
+        sim.emit_scene({"index": frame.index})
+        return [action[0] + sim.parameters.get("gain")]
+    return PolicyController(robot, control=robot.commands("gain").action(modify=modify))
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.register_scene_event_receiver(lambda event: None)
+        session.reset_for_run(reset_physics=False)
+        session._physics = None
+        actions, resets, clock = [], [], []
+
+        def sample(last, parameter):
+            from botlab._runtime._observations import fill_observation
+
+            actions.append(None if last is None else list(last))
+            for binding in session.observation_bindings():
+                fill_observation(
+                    binding, {"model": None, "data": None, "parameters": parameter, "now_seconds": clock[-1]},
+                )
+
+        def reset(reason, spec):
+            resets.append((reason, spec))
+            clock.append(0.0)  # the caller's clock restarts with the scene
+            return 0.0
+
+        clock.append(5 * 0.02)
+        result = session.compute_control(ControllerInput(
+            index=5, last_action=[-1.0], fill_observations=sample, reset=reset,
+            parameters={"gain": 2.0}, commands=[{"type": "keys", "pressed": ["Space"]}],
+        ))
+        # The pre-reset output is discarded; the step is rebuilt from the
+        # reset sample, with no action to feed back.
+        assert actions == [[-1.0], None]
+        assert resets == [("restart", None)]
+        assert result.scene_events == [{"index": 0}]
+        assert result.frame.index == 0 and list(result.control) == [4.0]
+        assert result.readback == {"gain": 2.0}
+        assert result.claimed_keys == ["Space"]
+        assert run.physics.data.time == 0 and run.physics.data.ctrl.tolist() == [0.0]
+
+        # Overrides are restored even when the sample is rejected.
+        def fail(last, parameter):
+            assert session.key_pressed("KeyW") and parameter("gain") == 0
+            raise RuntimeError("sample rejected")
+
+        clock.append(0.06)
+        with pytest.raises(RuntimeError, match="sample rejected"):
+            session.compute_control(ControllerInput(
+                index=6, fill_observations=fail, parameters={"gain": 0.0},
+                commands=[{"type": "keys", "pressed": ["KeyW"]}],
+            ))
+        assert session._fill_parameters("gain") == 1
+        assert not session.key_pressed("KeyW")
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_callback_ctrl_width_is_independent_of_scalar_joint_count(tmp_path, count):
+    """The ctrl width is the robot's action dimension, not its joint count:
+    a passive robot (0) still runs a frame, two actuators take two values."""
+    project = _project(tmp_path, '''
+from botlab import Controller
+
+class Custom(Controller):
+    def reset(self):
+        pass
+
+    def step(self, sample, frame):
+        return [0.125] * WIDTH
+
+def create_controller(sim):
+    return Custom(robot)
+'''.replace("WIDTH", str(count)))
+    controller = project / "controller.py"
+    controller.write_text(
+        controller.read_text().replace('"actionDimension": 1', f'"actionDimension": {count}')
+    )
+    joints = "".join(
+        f'<joint name="hinge{index}" type="hinge" axis="{axis}"/>'
+        for index, axis in enumerate(("0 1 0", "1 0 0"))
+    )
+    actuators = "".join(
+        f'<position joint="hinge{index}" ctrlrange="-1 1"/>' for index in range(count)
+    )
+    (project / "assets" / "robot.xml").write_text(f"""<mujoco>
+  <option timestep="0.005"/>
+  <worldbody>
+    <body name="pole">
+      {joints}
+      <geom type="capsule" fromto="0 0 0 0 0 -1" size="0.05" mass="1"/>
+    </body>
+  </worldbody>
+  <actuator>{actuators}</actuator>
+</mujoco>
+""")
+    with open_headless(project) as run:
+        run.step()
+        assert run.last_output.action_buffers() == {"ctrl": [0.125] * count}
+        assert run.physics.data.time == pytest.approx(0.02)
+
+
+def test_callback_motion_reset_maps_joints_and_restarts_at_the_requested_clock(tmp_path):
+    from tests.conftest import write_motion_npz
+
+    project = _project(tmp_path, '''
+from botlab import Controller, Motion
+motion = Motion("assets/clip.npz", name="move")
+
+def create_controller(sim):
+    class Move(Controller):
+        def step(self, sample, frame):
+            if frame.index == 8:
+                sim.reset_to(motion, frame=2, root_body=0, joint_indices=[1], reason="switch")
+            return self.robot.position_pd(sample["joint_position"], kp=4.0, kd=1.0, effort_limit=10.0)
+
+    return Move(robot)
+''')
+    write_motion_npz(project / "assets" / "clip.npz", dofs=2)
+    with open_headless(project) as run:
+        session = run.session
+        session.reset_for_run(reset_physics=False)
+        session._physics = None
+        data = SimpleNamespace(qpos=[0.25], qvel=[0.0], ctrl=[0.0], actuator_force=[0.0], time=0.0)
+
+        def reset(reason, spec):
+            assert reason == "switch"
+            assert spec == {"motionId": "move", "frame": 2, "rootBody": 0, "jointIndices": [1]}
+            data.qpos = [0.75]
+            return 2 / 50
+
+        step = session.compute_control(ControllerInput(
+            index=8, fill_observations=InputSnapshot(session, data), reset=reset,
+        ))
+        assert step.frame.index == 2 and step.frame.time == pytest.approx(2 / 50)
+        assert step.action_buffers() == {"substepPd": {
+            "target": [0.75], "kps": [4.0], "kds": [1.0],
+            "effortMin": [-10.0], "effortMax": [10.0],
+            "ctrlIndices": [0], "qposIndices": [0], "qvelIndices": [0],
+        }}
+
+
+def test_session_introspection_for_a_plan(tmp_path):
+    """What an external driver asks the session before stepping."""
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        assert session.has_custom_controller is False
+        assert session.has_controller_group is False
+        (plan,) = session.compiled_plans()
+        assert plan["robot_id"] is None
+        types = [node["type"] for node in plan["nodes"]]
+        assert types[0] == "obs-commands" and types[-1] == "out-mujoco"
+        assert "model-onnx" in types
+        assert plan["executor"] is session._executor
+        assert plan["output"]["kind"] == "raw"
+        # A single plan's raw output is the whole ctrl vector: the snapshot
+        # need not carry the scene's current ctrl (a controller group does).
+        assert session.controller_fields() == set()
+        kinds = [binding["type"] for binding in session.observation_bindings()]
+        assert kinds == ["obs-commands"]
+        (command_plan,) = session.command_plans()
+        assert command_plan["owner"] is None
+        assert [node["id"] for node in command_plan["nodes"]] == ["commands"]
+        # A plan has no state machines and no sensors to observe.
+        assert session._machines == {}
+
+
+def test_introspection_is_stable_across_steps(tmp_path):
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        before = [
+            (plan["owner"], [(node["id"], node["type"]) for node in plan["nodes"]])
+            for plan in session.command_plans()
+        ]
+        ids = [id(binding) for binding in session.observation_bindings()]
+        run.step()
+        assert [
+            (plan["owner"], [(node["id"], node["type"]) for node in plan["nodes"]])
+            for plan in session.command_plans()
+        ] == before
+        assert [id(binding) for binding in session.observation_bindings()] == ids
+
+
+def test_controller_fields_for_a_custom_controller(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import Controller
+
+class Custom(Controller):
+    def reset(self):
+        pass
+
+    def step(self, sample, frame):
+        return [0.0]
+
+def create_controller(sim):
+    robot.bind_observations(xyz=robot.body_position("pole"))
+    return Custom(robot)
+''')
+    with open_headless(project) as run:
+        session = run.session
+        assert session.has_custom_controller is True
+        assert session.compiled_plans() == ()
+        assert session.controller_fields() == {"ctrl", "actuator_force"}
+        assert session.command_plans() == []
+        bindings = session.observation_bindings()
+        robot_id = run.manifest["resources"][0]["id"]
+        assert [(b["type"], b.get("field"), b.get("owner")) for b in bindings] == [
+            ("obs-mujoco-query", "xyz", robot_id)
+        ]
+        assert bindings[0]["nodeId"] == f"{robot_id}:field:xyz"
+        assert bindings[0]["qposOffset"] == 0 and bindings[0]["qvelOffset"] == 0
+
+
+def test_step_native_matches_the_headless_step(tmp_path):
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        session.reset_for_run()
+        outputs = [session.step_native(index, None) for index in range(3)]
+        assert all(isinstance(output, ControllerOutput) for output in outputs)
+        assert [output.frame.index for output in outputs] == [0, 1, 2]
+        assert session.steps_completed == 3
+        assert outputs[-1].control == [1.0]
+        assert outputs[-1].metrics == {}
+        assert outputs[-1].scene_events == []
+        assert outputs[-1].decisions == []
+        assert outputs[-1].readback == {"gain": 1.0}
+        assert outputs[-1].calls == 1
+        assert run.physics.data.time == pytest.approx(3 * 0.02)
+
+
+def test_reset_for_run_can_leave_the_physics_alone(tmp_path):
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        session.reset_for_run()
+        run.step()
+        run.step()
+        assert run.physics.data.time > 0
+        state = run.physics.data.qpos.copy()
+        session.reset_for_run(reset_physics=False)
+        assert session.completed is False
+        assert run.physics.data.qpos.tolist() == state.tolist()
+        assert session.steps_completed == 2  # the session's counter is the caller's
+
+
+def test_compute_control_refuses_a_closed_or_completed_session(tmp_path):
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        session.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            session.compute_control(ControllerInput(index=0, fill_observations=lambda *_: None))
+
+
+def test_invalid_input_samples_are_refused_before_anything_runs(tmp_path):
+    with open_headless(_pendulum_project(tmp_path / "project", IDENTITY_ONNX)) as run:
+        session = run.session
+        session.reset_for_run(reset_physics=False)
+        session._physics = None
+        asked = []
+
+        def sample(last, parameter):
+            asked.append(1)
+
+        with pytest.raises(ValueError, match="duplicate input sample"):
+            session.compute_control(ControllerInput(
+                index=0, fill_observations=sample,
+                commands=[{"type": "keys", "pressed": []}, {"type": "keys", "pressed": []}],
+            ))
+        with pytest.raises(ValueError, match="unknown command type"):
+            session.compute_control(ControllerInput(
+                index=0, fill_observations=sample, commands=[{"type": "play", "playing": True}],
+            ))
+        assert asked == []
+
+
+def test_snapshot_without_a_sensor_frame_is_explicit(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import Controller, Sensor
+
+camera = Sensor("pole", config={"outputMode": "depth", "width": 2, "height": 1})
+
+def create_controller(sim):
+    class Custom(Controller):
+        def reset(self):
+            pass
+
+        def step(self, sample, frame):
+            return [0.0]
+
+    class Watch(Controller):
+        def reset(self):
+            pass
+
+        def step(self, sample, frame):
+            return [camera.observe()["data"][0]]
+
+    return Watch(robot)
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.reset_for_run(reset_physics=False)
+        session._physics = None
+        data = SimpleNamespace(qpos=[0.0], qvel=[0.0], ctrl=[0.0], actuator_force=[0.0], time=0.0)
+        with pytest.raises(RuntimeError, match='did not include sensor "pole"'):
+            session.compute_control(ControllerInput(
+                index=0, fill_observations=lambda *_: data,
+            ))
+
+
+def test_local_custom_controller_reset_stays_immediate(tmp_path):
+    """bp's own physics: a custom controller's in-step reset applies at once,
+    as before; only a caller-supplied reset handler defers it."""
+    project = _project(tmp_path, '''
+import sys
+from botlab import Controller
+
+RECORDED = []
+
+class Reset(Controller):
+    def __init__(self, robot, sim):
+        super().__init__(robot)
+        self.sim = sim
+
+    def reset(self):
+        RECORDED.append("controller reset")
+
+    def step(self, sample, frame):
+        RECORDED.append(("step", frame.index))
+        if frame.index == 2:
+            self.sim.request_reset("again")
+        return [0.0]
+
+def create_controller(sim):
+    return Reset(robot, sim)
+''')
+    with open_headless(project) as run:
+        import sys
+
+        run.steps(4)
+        recorded = sys.modules["controller"].RECORDED
+        # One callback per step, the reset applied inside step 2 (the physics
+        # clock restarts), the controller's reset() run by the run reset only.
+        assert recorded == ["controller reset", ("step", 0), ("step", 1), ("step", 2), ("step", 3)]
+        # The reset landed inside step 2: the clock restarted there, so two
+        # periods of physics have run since.
+        assert run.physics.data.time == pytest.approx(2 * 0.02)
+
+
+def test_available_metrics_reduces_the_bindings_of_a_step(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import PolicyController
+
+def create_controller(sim):
+    # The metric is the only reader of the projected gravity.
+    action = actor(robot.commands("gain")).action()
+    return PolicyController(robot, control=action, metrics={"g": robot.projected_gravity()[[2]]})
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.reset_for_run(reset_physics=False)
+        session._physics = None
+        before = [binding["type"] for binding in session.observation_bindings()]
+        assert sorted(before) == ["obs-commands", "obs-projected-gravity"]
+        missing = {b["nodeId"] for b in session.observation_bindings()
+                   if b["type"] == "obs-projected-gravity"}
+        with session.available_metrics(missing) as bindings:
+            # Only the commands node is left to fill; the metric over the
+            # missing source is not published while the context holds.
+            assert [binding["type"] for binding in bindings] == ["obs-commands"]
+            assert session._metric_bindings == []
+            executor = session.compiled_plans()[0]["executor"]
+            assert [b["type"] for b in executor.observation_bindings] == ["obs-commands"]
+            assert [step[0] for step in executor._steps].count("commands") == 1
+        assert sorted(b["type"] for b in session.observation_bindings()) == sorted(before)
+        assert len(session._metric_bindings) == 1

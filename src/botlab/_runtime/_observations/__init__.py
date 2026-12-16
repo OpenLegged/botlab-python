@@ -77,6 +77,7 @@ Requires the runtime extras (``numpy``, ``mujoco``).
 """
 
 import math
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -626,8 +627,11 @@ def fill_observation(binding, context):
 
     ``binding``: ``{"nodeId", "type", "data", "processor", "qposOffset",
     "qvelOffset", "namePrefix"}`` (same shape as the engine's observation
-    bindings). ``context``: ``{"model", "data", "last_action", "parameters",
-    "height_scan", "camera_frames", "ray_scan", "sensor_samples"}`` —
+    bindings; a controller group's also carry ``owner``, the robot whose plan
+    compiled the node). ``context``: ``{"model", "data", "last_action",
+    "parameters", "height_scan", "camera_frames", "ray_scan",
+    "sensor_samples"}`` — ``last_action`` is one action, or ``{robot_id:
+    action}`` for a group (an ``obs-actions`` node then reads its owner's) —
     ``height_scan``/``camera_frames`` are callables taking the node data spec
     (bind ``model``/``data`` with ``functools.partial``), invoked only for the
     matching node types; ``ray_scan``/``sensor_samples`` take the binding and
@@ -720,6 +724,11 @@ def fill_observation(binding, context):
     if node_type == "obs-commands":
         _write_command_parameters(binding["data"], context)
 
+    previous = context.get("last_action")
+    if node_type == "obs-actions" and binding.get("owner") and isinstance(previous, Mapping):
+        # A controller group's snapshot carries one action per robot: a node
+        # reads the action of the robot whose plan compiled it.
+        previous = previous[binding["owner"]]
     values = get_mujoco_observation(
         node_type,
         {
@@ -727,7 +736,7 @@ def fill_observation(binding, context):
             "model": context["model"],
             "data": context["data"],
             "nodeData": binding.get("data"),
-            "lastAction": context.get("last_action"),
+            "lastAction": previous,
             "qposOffset": binding.get("qposOffset", 0),
             "qvelOffset": binding.get("qvelOffset", 0),
             "snapshot": context.get("snapshot"),

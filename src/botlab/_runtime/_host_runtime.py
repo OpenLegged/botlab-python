@@ -17,14 +17,23 @@ import select
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 
+from .._control import ControllerInput, ControllerOutput
 from .._host import (
     SENSOR_SAMPLES_NODE_TYPE,
     declare_sensor_samples_width,
     physics_steps_per_control_tick,
 )
 from ..sdk._runtime_types import Frame
+from ._physics_ctrl import (
+    compose_scoped_actions,
+    controller_action,
+    robot_observation,
+    sensor_snapshot,
+    single_pd_payload,
+)
 from ._processors._model import InferenceObservable
 
 _DISPLAY_POLL_SECONDS = 0.005
@@ -95,6 +104,18 @@ def _sampling_node_copy(node):
     ):
         return {**node, "data": dict(node["data"])}
     return node
+
+
+def scoped_node_id(owner, node_id):
+    """Qualify a plan node id with the robot whose controller compiled it.
+
+    Controllers compile independently, so ids are only unique inside their
+    own graph; anything shared outside it (a bound field, a telemetry entry)
+    carries the owner. The escaping keeps the split unambiguous.
+    """
+    if owner is None:
+        return node_id
+    return str(owner).replace("%", "%25").replace(":", "%3A") + ":" + node_id
 
 
 def _with_imu_sensors(nodes, robot_id):
@@ -174,6 +195,14 @@ class PooledModelRuntime(InferenceObservable):
         return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()
 
 
+def _marks_filled(method, binding):
+    def filling(*args, **kwargs):
+        binding["filled"] = True
+        return method(*args, **kwargs)
+
+    return filling
+
+
 class LocalRuntimeSession:
     """Physics-agnostic driver; adapters provide MuJoCo, models and display.
 
@@ -240,7 +269,32 @@ class LocalRuntimeSession:
         self._run_revision = 0
         self._substep_observer = None
         self._custom_step_active = False
-        self._custom_step_actions = set()
+        # robot id -> robot-local payload of the action a custom controller
+        # produced in the step being computed; composed once the step ends.
+        self._custom_step_actions = {}
+        # robot id -> control layout (MujocoPhysics.robot_layout) of every
+        # robot a controller group or a custom controller drives, and the
+        # cached absolute indices of a single plan's substep PD view.
+        self._layouts = {}
+        self._pd_index_cache = {}
+        # A custom controller's Robot.bind_observations fields and sensor
+        # cameras as observation bindings: the step's snapshot producer fills
+        # them like a plan's nodes (``observation_bindings``).
+        self._custom_bindings = []
+        self._sensor_bindings = {}
+        # proc-state-machine nodes by their namespaced id: step telemetry.
+        self._machines = {}
+        # The metrics the controller published most recently (validated).
+        self._metrics = {}
+        # Set while a step is computed: whether a reset request waits for the
+        # step's callbacks to end (the caller resets) and whether the
+        # snapshot comes from the session's own physics.
+        self._defer_reset = False
+        self._snapshot_from_physics = True
+        # The validated physical-input samples of the step being computed.
+        self._step_samples = ()
+        # The ControllerOutput of the last step_native (None before the first).
+        self.last_output = None
         # Latest processed RGB preview per sensor (float32 HWC); nothing renders it.
         self._rgb_previews = {}
         self._control_hz = control_hz
@@ -452,6 +506,10 @@ class LocalRuntimeSession:
         self._plan_output = plan.get("output") or {}
         self._plan_robot_id = plan.get("robot")
         self._modifier = modifier
+        if self._plan_output.get("pdNodeId"):
+            self._layouts = {self._plan_robot_id: self._physics.robot_layout(self._plan_robot_id)}
+        self._machines.clear()
+        self._register_machines(executor, nodes, "")
         reset_specs = [node.get("data", {}).get("resetOnChange") for node in nodes
                        if node.get("data", {}).get("resetOnChange") is not None]
         if reset_specs:
@@ -691,6 +749,19 @@ class LocalRuntimeSession:
                 binding["qvelOffset"] = scope["qvel_start"]
                 binding["namePrefix"] = scope["name_prefix"]
             binding["scanKey"] = namespace + binding["nodeId"]
+            # The plan's robot: whose last action an ``obs-actions`` node of a
+            # controller group reads when the snapshot carries one per robot.
+            binding["owner"] = robot_id
+
+    def _register_machines(self, executor, nodes, namespace):
+        """Remember the ``proc-state-machine`` nodes by the namespaced id the
+        page knows them by: their state after a step is telemetry."""
+        for node in nodes:
+            if node.get("type") != "proc-state-machine":
+                continue
+            processor = executor.get_processor(node["id"])
+            if processor is not None:
+                self._machines[namespace + node["id"]] = processor
 
     def _register_controller_group(self, controllers, registry):
         """Native controller group: one compiled plan per declared robot.
@@ -753,9 +824,14 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
-        self._report_controller(
-            "policy", [(None, entry["nodes"], entry["executor"]) for entry in groups]
-        )
+        # Every plan's robot is driven through its layout: resolve them once.
+        self._layouts = {
+            entry["robot_id"]: self._physics.robot_layout(entry["robot_id"]) for entry in groups
+        }
+        self._machines.clear()
+        for index, entry in enumerate(groups, start=1):
+            self._register_machines(entry["executor"], entry["nodes"], f"controller-{index}:")
+        self._report_controller("policy")
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
 
@@ -944,7 +1020,47 @@ class LocalRuntimeSession:
         self._step_robot_ids = ids
         if unbound := self._observation_bindings.keys() - set(ids):
             raise RuntimeError(f"observations for unknown robots: {sorted(unbound)}")
+        self._layouts = {robot_id: self._physics.robot_layout(robot_id) for robot_id in ids}
+        self._machines.clear()
+        self._bind_custom_observations(botlab_host.project_state().manifest()["resources"])
         self._report_controller("custom")
+
+    def _bind_custom_observations(self, resources):
+        """The custom controller's observation bindings: one
+        ``ObservationProcessor`` per ``Robot.bind_observations`` field, in its
+        robot's scope, and one ``obs-camera`` binding per declared sensor.
+        The step's snapshot producer fills them exactly like a plan's nodes;
+        inside the step ``observe()`` / ``observeSensor()`` read what was
+        filled."""
+        from ._observations import ObservationProcessor
+
+        def bind(node_id, kind, data, **scope):
+            processor = ObservationProcessor()
+            processor.init(dict(data, nodeType=kind, nodeId=node_id), [])
+            binding = dict(type=kind, nodeId=node_id, data=data, processor=processor, **scope)
+            self._custom_bindings.append(binding)
+            return binding
+
+        for robot_id, fields in self._observation_bindings.items():
+            layout = self._layouts[robot_id]
+            for name, signal in fields.items():
+                bind(
+                    scoped_node_id(robot_id, "field:" + name), signal["type"], signal["data"],
+                    owner=robot_id, field=name, namePrefix=layout["name_prefix"],
+                    qposOffset=layout["qpos_start"], qvelOffset=layout["qvel_start"],
+                )
+        for item in resources:
+            if item.get("kind") != "sensor":
+                continue
+            sensor_id = str(item["id"])
+            binding = bind("sensor:" + sensor_id, "obs-camera", dict(item.get("config") or {}))
+            # Whether this step's snapshot carried the camera: a local run
+            # renders it on demand, an external snapshot must bring it.
+            binding["filled"] = False
+            processor = binding["processor"]
+            for name in ("set_data_all", "set_data"):
+                setattr(processor, name, _marks_filled(getattr(processor, name), binding))
+            self._sensor_bindings[sensor_id] = binding
 
     def registerObservations(self, robot_id, bindings):
         """``Robot.bind_observations(...)``: bound in create_controller, before
@@ -1039,6 +1155,26 @@ class LocalRuntimeSession:
         return [deepcopy(event) for event in self._scene_events]
 
     def observeSensor(self, sensor_id, channel=None):
+        if self._custom_step_active:
+            binding = self._sensor_bindings.get(str(sensor_id))
+            if binding is None:
+                # Unknown sensors fail the way the physics adapter says so.
+                return self._physics.sensor_observation(sensor_id, channel)
+            if binding["filled"]:
+                # The snapshot producer brought this step's frame.
+                return sensor_snapshot(
+                    dict(binding["data"], nodeId=binding["nodeId"]),
+                    binding["processor"].output_buffers,
+                    self._current_frame.index + 1,
+                )
+            if self._snapshot_from_physics:
+                # A local run renders on demand, exactly as outside a step.
+                return self._physics.sensor_observation(sensor_id, channel)
+            raise RuntimeError(
+                f'[botlab] the observation snapshot of control step {self._current_frame.index} '
+                f'did not include sensor "{sensor_id}"; fill its obs-camera binding '
+                "(LocalRuntimeSession.observation_bindings) or do not observe it"
+            )
         return self._physics.sensor_observation(sensor_id, channel)
 
     def publishRgbPreview(self, sensor_id, data, height=None, width=None):
@@ -1082,18 +1218,24 @@ class LocalRuntimeSession:
         return None if frame is None else frame.copy()
 
     def applyAction(self, robot_id, action):
-        if self._custom_step_active:
-            if robot_id not in self._step_robot_ids:
-                raise RuntimeError(
-                    f'[botlab] No custom controller is registered for robot "{robot_id}"'
-                )
-            if robot_id in self._custom_step_actions:
-                raise RuntimeError(
-                    f'[botlab] Controller.step must produce exactly one action for robot "{robot_id}"'
-                )
-        self._physics.apply_action(robot_id, action)
-        if self._custom_step_active:
-            self._custom_step_actions.add(robot_id)
+        if not self._custom_step_active:
+            # Outside a step the physics adapter queues it, as before.
+            self._physics.apply_action(robot_id, action)
+            return
+        if robot_id not in self._step_robot_ids:
+            raise RuntimeError(
+                f'[botlab] No custom controller is registered for robot "{robot_id}"'
+            )
+        if robot_id in self._custom_step_actions:
+            raise RuntimeError(
+                f'[botlab] Controller.step must produce exactly one action for robot "{robot_id}"'
+            )
+        # Held until the step's callbacks end, then composed with the other
+        # robots' into the one payload the physics owner applies
+        # (``ControllerOutput``): the step must not touch the physics itself.
+        self._custom_step_actions[robot_id] = controller_action(
+            robot_id, self._layouts[robot_id], action
+        )
 
     async def predictModel(self, resource_id, inputs):
         if self._models is None:
@@ -1135,6 +1277,9 @@ class LocalRuntimeSession:
             if not math.isfinite(number):
                 raise ValueError(f'[botlab] Metric "{key}" must be finite')
             values[str(key)] = number
+        # What the controller published most recently, for the step's
+        # telemetry (ControllerOutput.metrics); it survives until a reset.
+        self._metrics = values
         if self._report is not None:
             self._report.record_metrics(self.current_step, values)
         if self._display is not None:
@@ -1177,7 +1322,10 @@ class LocalRuntimeSession:
         print(f"[botlab] reset requested {where}: {reason}", file=sys.stderr)
         if self._report is not None:
             self._report.record_reset(step, str(reason), spec)
-        if self._in_plan_step:
+        if self._in_plan_step and self._defer_reset:
+            # A plan step, or a step whose caller resets the physics: the
+            # request waits for the step's callbacks to end, then the first
+            # action is rebuilt from the reset state.
             self._pending_plan_reset = (reason, spec)
             return None
         return self._apply_reset(reason, spec)
@@ -1380,6 +1528,8 @@ class LocalRuntimeSession:
 
         self._run_revision += 1
         self._rgb_previews.clear()
+        self._scene_events.clear()
+        self._metrics = {}
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
@@ -1418,29 +1568,123 @@ class LocalRuntimeSession:
             )
         return self._physics_hz // self._control_hz
 
-    def _policy_action(self):
-        node_id = self._plan_output.get("policyActionNodeId")
-        processor = self._executor.get_processor(node_id) if node_id else None
+    @property
+    def has_custom_controller(self):
+        """A Python ``Controller`` drives the robots (``Simulation.run`` with
+        custom controllers): its step is a callback, not a compiled plan."""
+        return self._step_callback is not None
+
+    @property
+    def has_controller_group(self):
+        """One compiled plan per robot drives the scene."""
+        return bool(self._groups)
+
+    def compiled_plans(self):
+        """The compiled plans in controller order — ``{"robot_id", "executor",
+        "nodes", "output"}`` each — for an external driver that fills the
+        observations itself: one entry per robot for a controller group, a
+        single entry (``robot_id`` None) for one plan, nothing for a custom
+        controller. ``executor.observation_bindings`` are the bindings to
+        fill; ``nodes`` and ``output`` describe the plan as registered."""
+        if self._groups:
+            return tuple(self._groups)
+        if self._executor is None:
+            return ()
+        return ({"robot_id": None, "executor": self._executor,
+                 "nodes": self._plan_nodes, "output": self._plan_output},)
+
+    def controller_fields(self):
+        """Raw state a snapshot must carry next to the observation nodes.
+
+        A custom controller's ``Robot.observe()`` needs ``ctrl`` and
+        ``actuator_force``; a controller group with a plan writing raw
+        control needs ``ctrl`` (the slots no plan owns are kept as they are).
+        A single plan's raw output is the whole ctrl vector, so it needs
+        nothing."""
+        if self.has_custom_controller:
+            return {"ctrl", "actuator_force"}
+        if any(plan["output"].get("kind") == "raw" for plan in self._groups):
+            return {"ctrl"}
+        return set()
+
+    def observation_bindings(self):
+        """Every observation binding the registered controller reads, in the
+        order a step fills them: each compiled plan's, or for a custom
+        controller its ``Robot.bind_observations`` fields (scoped to their
+        robot, with an ``owner`` and a ``field``) and its sensor cameras.
+        ``ControllerInput.fill_observations`` fills exactly these."""
+        if self.has_custom_controller:
+            return list(self._custom_bindings)
+        return [binding for plan in self.compiled_plans()
+                for binding in plan["executor"].observation_bindings]
+
+    def command_plans(self):
+        """The registered ``obs-commands`` nodes by owner, as the page's
+        controls HUD, claimed keys, touch buttons and parameter rows derive
+        from them (the browser bridge's ``commandNodes`` intro frame)."""
+        def command_nodes(nodes):
+            return [
+                {"id": node.get("id"), "type": node["type"], "data": deepcopy(node.get("data") or {})}
+                for node in nodes
+                if node.get("type") == "obs-commands"
+            ]
+
+        return [{"owner": plan["robot_id"], "nodes": command_nodes(plan["nodes"])}
+                for plan in self.compiled_plans()]
+
+    @contextmanager
+    def available_metrics(self, unavailable):
+        """Run the next steps with some observation sources missing.
+
+        ``unavailable`` names the observation nodes a snapshot cannot supply.
+        Inside the context the controller's ``metrics=`` signals that read one
+        of them (or anything downstream of one) are left out, while every
+        sink, the feedback action and the other metrics stay; the context
+        yields ``self.observation_bindings()`` reduced the same way, which is
+        what the caller fills. Nothing is read from an unavailable source.
+        """
+        metrics, machines = self._metric_bindings, self._machines
+        if not metrics or self._executor is None:
+            yield self.observation_bindings()
+            return
+        with self._executor.available_metrics(unavailable, (m[1] for m in metrics)) as needed:
+            try:
+                self._metric_bindings = [m for m in metrics if id(m[1]) in needed]
+                self._machines = {key: machine for key, machine in machines.items()
+                                  if id(machine) in needed}
+                yield self.observation_bindings()
+            finally:
+                self._metric_bindings, self._machines = metrics, machines
+
+    @staticmethod
+    def _policy_action(plan):
+        """The plan's policy action as a float32 copy safe to retain and feed back."""
+        import numpy as np
+
+        node_id = plan["output"].get("policyActionNodeId")
+        processor = plan["executor"].get_processor(node_id) if node_id else None
         buffer = processor.output_buffers[0] if processor else None
         if buffer is None:
             raise RuntimeError(
                 "[botlab] PolicyController policy action output is unavailable"
             )
-        return buffer
+        return np.array(buffer, dtype=np.float32)
 
-    def _group_control_payload(self):
+    def _group_control_payload(self, data=None):
         """Read each robot's plan output and compose one physics payload.
 
         Mirrors composePythonRobotActions (src/domain/python/pythonScopedActions.ts):
-        the scope math and overlap checks live in MujocoPhysics.compose_payloads.
+        the scope math and overlap checks live in compose_scoped_actions. The
+        ctrl slots the scene already holds are kept — a snapshot that carries
+        ``ctrl`` (``controller_fields()``) hands them in; a static preflight
+        without state starts from zeros.
         """
         import numpy as np
 
-        physics = self._physics
         actions = {}
         for entry in self._groups:
             robot_id = entry["robot_id"]
-            layout = physics.robot_layout(robot_id)
+            layout = self._layouts[robot_id]
             dimension = layout["dimension"]
             output = entry["output"]
             executor = entry["executor"]
@@ -1474,10 +1718,24 @@ class LocalRuntimeSession:
                         f'for robot "{robot_id}"'
                     )
                 actions[robot_id] = ("pd", view)
-        ctrl, substep_pd = physics.compose_payloads(actions)
+        if data is not None and self.controller_fields():
+            current = data.ctrl
+        else:
+            span = max(layout["actuator_start"] + layout["dimension"]
+                       for layout in self._layouts.values())
+            current = np.zeros(span)
+        ctrl, substep_pd = compose_scoped_actions(self._layouts, actions, current)
         return (ctrl.tolist() if ctrl is not None else None), substep_pd
 
-    def _control_payload(self):
+    def _control_payload(self, data=None):
+        """``(ctrl, substep_pd)`` the registered controller produced in the
+        step, before physics advances. Custom controllers answer
+        ``(None, None)`` here: their payload is composed from the actions
+        they applied (``_evaluate``)."""
+        if self.has_custom_controller:
+            return None, None
+        if self._groups:
+            return self._group_control_payload(data)
         output = self._plan_output
         if output.get("kind") == "raw":
             node_id = output.get("controlNodeId")
@@ -1497,8 +1755,11 @@ class LocalRuntimeSession:
         if view is None:
             raise RuntimeError("[botlab] PolicyController PD output is unavailable")
         # The PD processor emits robot-local indices, just like a controller
-        # group. Resolve all three absolute index arrays before worker stepping.
-        return self._physics.compose_payloads({self._plan_robot_id: ("pd", view)})
+        # group; one owner needs no ctrl buffer or concatenation.
+        robot_id = self._plan_robot_id
+        return None, single_pd_payload(
+            robot_id, self._layouts[robot_id], view, self._pd_index_cache
+        )
 
     def _fill_parameters(self, name):
         import botlab_host
@@ -1551,11 +1812,8 @@ class LocalRuntimeSession:
 
     def _run_group(self, max_control_steps):
         """Drive a native controller group: one compiled plan per robot."""
-        import numpy as np
-
         interactive = self._interactive_display(max_control_steps)
         pacer = _Pacer(self._control_hz) if interactive else None
-        dt = 1.0 / self._control_hz
         self._reset_group_rollout()
         last_actions = {entry["robot_id"]: None for entry in self._groups}
 
@@ -1569,45 +1827,9 @@ class LocalRuntimeSession:
                     step_index = 0
                     self._broadcast_reset_pose()
                     continue
-            self._scene_events.clear()
-            self._step_inference_calls, self._step_inference_ns = 0, 0
-            frame = Frame(dt, step_index * dt, step_index)
-            self._current_frame = frame
-            self._current_step = step_index
-            self._sample_report(step_index)
-            for entry in self._groups:
-                self._physics.fill_observations(
-                    entry["executor"],
-                    last_action=last_actions[entry["robot_id"]],
-                    parameters=self._fill_parameters,
-                )
-            self._in_plan_step = True
-            try:
-                for entry in self._groups:
-                    entry["executor"].step(frame=frame)
-            finally:
-                self._in_plan_step = False
-            self._publish_plan_metrics()
-            for entry in self._groups:
-                node_id = entry["output"].get("policyActionNodeId")
-                processor = (
-                    entry["executor"].get_processor(node_id) if node_id else None
-                )
-                buffer = processor.output_buffers[0] if processor else None
-                if buffer is None:
-                    raise RuntimeError(
-                        "[botlab] PolicyController policy action output is unavailable "
-                        f'for robot "{entry["robot_id"]}"'
-                    )
-                last_actions[entry["robot_id"]] = np.array(buffer, dtype=np.float32)
-            ctrl, substep_pd = self._group_control_payload()
-            self._physics.step_substeps(
-                self.decimation, ctrl=ctrl, substep_pd=substep_pd,
-                observer=self._substep_observer,
-            )
-            self._physics.after_control_step()
+            result = self.step_native(step_index, last_actions)
+            frame, last_actions = result.frame, result.action
             self._broadcast_display(frame)
-            self.steps_completed = step_index + 1
             step_index += 1
             if interactive:
                 pacer.wait()
@@ -1650,8 +1872,14 @@ class LocalRuntimeSession:
     # primitives below, so a phase added here cannot silently skip the
     # headless verification path (or vice versa).
 
-    def reset_for_run(self, placement="initial"):
-        """The reset preamble every rollout performs before its first step."""
+    def reset_for_run(self, placement="initial", *, reset_physics=True):
+        """The reset preamble every rollout performs before its first step.
+
+        ``reset_physics=False`` leaves the physics state alone: a simulation
+        the caller owns elsewhere (a remote simulator, a device) resets it
+        itself and asks for the session's half only — controller reset
+        callbacks, input ramps, executors, counters, scene events, metrics.
+        """
         from ._command_input import reset_input_state
         from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
@@ -1663,45 +1891,119 @@ class LocalRuntimeSession:
         self._run_revision += 1
         self._rgb_previews.clear()
         self._scene_events.clear()
+        self._metrics = {}
+        for binding in self._custom_bindings:
+            binding["processor"].reset()
         if self._reset_callback is not None:
             self._call_maybe_async(self._reset_callback())
         clear_pose_velocity_states()
         reset_input_state()
         reset_camera_observation_state()
-        if self._executor is not None:
-            self._executor.reset()
-        self._physics.reset(placement)
+        for plan in self.compiled_plans():
+            plan["executor"].reset()
+        if reset_physics:
+            self._physics.reset(placement)
 
-    def plan_step(self, step_index, last_action):
-        """Advance one compiled-plan control step.
+    def compute_control(self, inputs: ControllerInput) -> ControllerOutput:
+        """Compute exactly one control step, independent of where physics runs.
 
-        ``last_action`` is the previous step's returned action (``None``
-        before the first). Returns ``(frame, action, ctrl, substep_pd)``
-        where ``action`` is a float32 copy safe to retain and feed back.
+        The caller owns the snapshot: ``inputs.fill_observations`` fills
+        :meth:`observation_bindings` from it and returns the raw state. The
+        session runs the registered controller once — plans, or a custom
+        controller's ``step`` against the frozen snapshot — and returns what
+        it produced; the caller applies the buffers to its own physics and
+        feeds ``action`` back as the next call's ``last_action``. Parameter
+        and raw-input overrides (``inputs.parameters``, ``inputs.commands``)
+        hold for this call only. A reset the controller asks for goes to
+        ``inputs.reset`` when given (the step is then rebuilt from the reset
+        state before returning); without it the session's own physics resets,
+        as in a local run. Nothing here steps the physics.
         """
-        import numpy as np
-
+        if self._closed:
+            raise RuntimeError("controller session is closed")
         if self.completed:
             raise RuntimeError("run is completed; reset before stepping again")
-        dt = 1.0 / self._control_hz
-        self._current_step = step_index
-        self._sample_report(step_index)
-        # A hook may request a scene reset after inference. Discard that plan's
-        # output and rebuild the first action from reset state before physics.
+        if inputs.parameters is None and inputs.commands is None:
+            return self._evaluate(inputs)
+        import botlab_host
+
+        from ._command_input import restore_input_snapshot, set_input_snapshot
+        from ._display import parse_input_snapshot
+
+        state = botlab_host.project_state()
+        previous = {}
+        commands = None
+        try:
+            for name, value in (inputs.parameters or {}).items():
+                previous[name] = self._fill_parameters(name)
+                state.set_parameter(name, value)
+            if inputs.commands is not None:
+                # The same validation the display socket applies to the page.
+                self._step_samples = parse_input_snapshot(inputs.commands)
+                commands = set_input_snapshot(self._step_samples)
+            return self._evaluate(inputs)
+        finally:
+            if commands is not None:
+                restore_input_snapshot(commands)
+            for name, value in previous.items():
+                state.set_parameter(name, value)
+
+    def _begin_step(self):
+        """What one control step accumulates: scene events, inference
+        telemetry and which sensors the snapshot carried."""
         self._scene_events.clear()
         self._step_inference_calls, self._step_inference_ns = 0, 0
+        for binding in self._sensor_bindings.values():
+            binding["filled"] = False
+
+    def _sample_native(self, last_action, parameters):
+        """``fill_observations`` for the session's own physics: every plan
+        against its robot's last action, then a custom controller's bound
+        fields. Sensors are not rendered here — a local run observes them on
+        demand. Returns the live physics state."""
+        for plan in self.compiled_plans():
+            action = last_action
+            if self._groups and last_action is not None:
+                action = last_action.get(plan["robot_id"])
+            self._physics.fill_observations(
+                plan["executor"], last_action=action, parameters=parameters,
+            )
+        fields = [binding for binding in self._custom_bindings if "field" in binding]
+        if fields:
+            self._physics.fill_bindings(fields, last_action, parameters)
+        return getattr(self._physics, "data", None)
+
+    def _evaluate(self, inputs):
+        """Run the controller once against a snapshot; rebuild once on reset."""
+        from ._command_input import queried_key_codes, reset_input_state, set_input_snapshot
+        from ._observations import clear_pose_velocity_states
+
+        plans = self.compiled_plans()
+        if not plans and not self.has_custom_controller:
+            raise RuntimeError(
+                "local runtime has no controller; call Simulation.run() before running"
+            )
+        dt = 1.0 / self._control_hz
+        self._current_step = inputs.index
+        self._defer_reset = inputs.reset is not None
+        self._snapshot_from_physics = inputs.fill_observations is self._sample_native
+        last_action = inputs.last_action
+        data = None
         for attempt in range(2):
+            self._begin_step()
             if self._active_step_limit is None and self._run_step_limit is not None:
                 self._active_step_limit = self._run_step_limit(self._fill_parameters)
-            index = step_index - self._plan_step_offset
+            index = inputs.index - self._plan_step_offset
             frame = Frame(dt, index * dt, index)
             self._current_frame = frame
-            self._physics.fill_observations(
-                self._executor, last_action=last_action, parameters=self._fill_parameters,
-            )
+            data = inputs.fill_observations(last_action, self._fill_parameters)
             self._in_plan_step = True
             try:
-                self._executor.step(frame=frame)
+                if self.has_custom_controller:
+                    self._compute_custom(frame, data)
+                else:
+                    for plan in plans:
+                        plan["executor"].step(frame=frame)
             finally:
                 self._in_plan_step = False
             if self._pending_plan_reset is None:
@@ -1710,52 +2012,82 @@ class LocalRuntimeSession:
             self._pending_plan_reset = None
             if attempt:
                 raise RuntimeError("[botlab] controller requested reset again on its first reset frame")
-            start_time = self._apply_reset(reason, spec)
-            from ._command_input import reset_input_state
-            from ._observations import clear_pose_velocity_states
-
+            start_time = inputs.reset(reason, spec)
             clear_pose_velocity_states()
             reset_input_state()
-            self._executor.reset()
-            self._plan_step_offset = step_index - round(float(start_time or 0) / dt)
+            if inputs.commands is not None:
+                # The reset dropped the touch state; the step's own samples rule.
+                set_input_snapshot(self._step_samples)
+            for plan in plans:
+                plan["executor"].reset()
+            for binding in self._custom_bindings:
+                binding["processor"].reset()
+            if self._reset_callback is not None:
+                self._call_maybe_async(self._reset_callback())
+            self._plan_step_offset = inputs.index - round(float(start_time or 0) / dt)
             self._completed_steps = 0
             self._active_step_limit = None
             last_action = None
-        self._publish_plan_metrics()
-        action = np.array(self._policy_action(), dtype=np.float32)
-        if self._report is not None and self._report.records_io:
-            self._report.record_action(step_index, action)
-        ctrl, substep_pd = self._control_payload()
-        self._physics.step_substeps(
-            self.decimation, ctrl=ctrl, substep_pd=substep_pd,
-            observer=self._substep_observer,
-        )
-        self._physics.after_control_step()
-        self.steps_completed = step_index + 1
+
+        if self.has_custom_controller:
+            action = ctrl = substep_pd = None
+            if self._custom_step_actions:
+                if not hasattr(data, "ctrl"):
+                    raise RuntimeError(
+                        "[botlab] a custom controller step composes its actions onto the "
+                        "snapshot's ctrl (see LocalRuntimeSession.controller_fields)"
+                    )
+                ctrl, substep_pd = compose_scoped_actions(
+                    self._layouts, self._custom_step_actions, data.ctrl
+                )
+                ctrl = ctrl.tolist() if ctrl is not None else None
+        else:
+            self._publish_plan_metrics()
+            action = (
+                {plan["robot_id"]: self._policy_action(plan) for plan in plans}
+                if self._groups else self._policy_action(plans[0])
+            )
+            ctrl, substep_pd = self._control_payload(data)
         self._completed_steps += 1
         self.completed = (self._active_step_limit is not None
                           and self._completed_steps >= self._active_step_limit)
-        return frame, action, ctrl, substep_pd
+        decisions = []
+        for name, machine in self._machines.items():
+            code, steps = (float(slot[0]) for slot in machine.output_buffers[:2])
+            if code.is_integer() and steps.is_integer():
+                decisions.append({
+                    "nodeId": name, "stateCode": int(code), "elapsedSteps": int(steps),
+                    "simTime": getattr(data, "time", frame.time),
+                })
+        return ControllerOutput(
+            frame=frame, action=action, control=ctrl, substep_pd=substep_pd,
+            completed=self.completed, metrics=dict(self._metrics),
+            decisions=decisions, scene_events=list(self._scene_events),
+            calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
+            readback=self.command_readback(), claimed_keys=sorted(self._queried_keys | queried_key_codes()),
+        )
 
-    def custom_step(self, step_index):
-        """Advance one custom-controller control step (no plan payload)."""
-        dt = 1.0 / self._control_hz
-        frame = Frame(dt, step_index * dt, step_index)
-        self._current_frame = frame
-        self._current_step = step_index
-        self._sample_report(step_index)
+    def _compute_custom(self, frame, data):
+        """A custom controller's step against one frozen snapshot."""
+        import numpy as np
+
         self._custom_step_actions.clear()
-        self._scene_events.clear()
-        self._step_inference_calls, self._step_inference_ns = 0, 0
-        # Freeze every controlled robot before the first callback, async groups
-        # included, so each controller reads one frame of the whole scene.
+        # Freeze every robot and named field before the first callback,
+        # async groups included, so each controller reads one frame.
         self._step_observations = {
-            robot_id: self._robot_observation(robot_id)
-            for robot_id in self._step_robot_ids or ()
+            robot_id: robot_observation(layout, data)
+            for robot_id, layout in self._layouts.items()
         }
+        for binding in self._custom_bindings:
+            if "field" not in binding:
+                continue
+            values = binding["processor"].output_buffers[0]
+            if len(values) != binding["data"]["dim"] or not np.isfinite(values).all():
+                raise ValueError(f"[botlab] invalid observation {binding['nodeId']!r}")
+            self._step_observations[binding["owner"]][binding["field"]] = values.tolist()
         self._custom_step_active = True
         try:
-            self._call_maybe_async(self._step_callback(dt, frame.time, frame.index))
+            self._call_maybe_async(self._step_callback(frame.dt, frame.time, frame.index))
         finally:
             self._custom_step_active = False
             self._step_observations = {}
@@ -1768,10 +2100,55 @@ class LocalRuntimeSession:
                 "[botlab] Controller.step must produce exactly one action for: "
                 + ", ".join(missing)
             )
-        self._physics.step_substeps(self.decimation, observer=self._substep_observer)
+
+    def step_native(self, step_index, last_action=None) -> ControllerOutput:
+        """Advance one control step on the session's own physics and return
+        what it produced: ``compute_control`` fed from the live state, then
+        exactly one period of physics substeps with the resulting payload.
+
+        ``last_action`` is the previous step's returned action (``None``
+        before the first; a ``{robot_id: action}`` mapping for a controller
+        group). The buffers of the result are the live ones of the step.
+        """
+        self._current_step = step_index
+        self._sample_report(step_index)
+        result = self.compute_control(ControllerInput(
+            index=step_index, last_action=last_action,
+            fill_observations=self._sample_native,
+            # A plan's in-step reset is announced when requested, applied
+            # once the step's callbacks end and rebuilt before physics steps.
+            # A custom controller's resets the physics at once, as it always
+            # did here; a caller that resets elsewhere passes its own handler.
+            reset=None if self.has_custom_controller else self._apply_reset,
+        ))
+        if (self._report is not None and self._report.records_io
+                and not self.has_custom_controller and not self._groups):
+            self._report.record_action(step_index, result.action)
+        if result.control is None and result.substep_pd is None:
+            self._physics.step_substeps(self.decimation, observer=self._substep_observer)
+        else:
+            self._physics.step_substeps(
+                self.decimation, ctrl=result.control, substep_pd=result.substep_pd,
+                observer=self._substep_observer,
+            )
         self._physics.after_control_step()
         self.steps_completed = step_index + 1
-        return frame
+        self.last_output = result
+        return result
+
+    def plan_step(self, step_index, last_action):
+        """Advance one compiled-plan control step.
+
+        ``last_action`` is the previous step's returned action (``None``
+        before the first). Returns ``(frame, action, ctrl, substep_pd)``
+        where ``action`` is a float32 copy safe to retain and feed back.
+        """
+        result = self.step_native(step_index, last_action)
+        return result.frame, result.action, result.control, result.substep_pd
+
+    def custom_step(self, step_index):
+        """Advance one custom-controller control step and return its frame."""
+        return self.step_native(step_index).frame
 
     def _broadcast_display(self, frame):
         if self._display is not None:

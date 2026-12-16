@@ -59,6 +59,8 @@ class HeadlessRun:
         self.session = session
         self._step_index = 0
         self._last_action = None
+        # The ControllerOutput of the last step (None before the first).
+        self.last_output = None
         self._closed = False
         self._reset_done = False
         # The assembly chdir'd into the project; close() returns the caller to
@@ -207,16 +209,21 @@ class HeadlessRun:
             self._last_action = action
             control = None if ctrl is None else np.array(ctrl, dtype=np.float32)
             self._step_index += 1
-            return StepRecord(frame, action, control, substep_pd)
-
-        if session._step_callback is None:
+            record = StepRecord(frame, action, control, substep_pd)
+        elif session._step_callback is not None:
+            frame = session.custom_step(self._step_index)
+            self._step_index += 1
+            record = StepRecord(frame, None, None, None)
+        else:
             raise RuntimeError(
                 "headless run has no controller; the project's main.py never called "
                 "Simulation.run()"
             )
-        frame = session.custom_step(self._step_index)
-        self._step_index += 1
-        return StepRecord(frame, None, None, None)
+        # The same step as ControllerOutput (telemetry, scene events, the
+        # buffers as the physics owner applied them); its buffers are the
+        # live ones of the step just run.
+        self.last_output = session.last_output
+        return record
 
     def steps(self, count, on_step=None) -> list[StepRecord]:
         """Run up to ``count`` control steps, stopping on completion or if physics asks."""

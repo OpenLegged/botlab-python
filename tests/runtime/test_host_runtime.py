@@ -55,6 +55,31 @@ class SpyPhysics:
         self.bound = [7.0, 8.0, 9.0]
         self.stop_after = stop_after
         self.control_steps = 0
+        self.fill_requests = []
+        self.layouts = {}
+        # The raw state a custom controller's step freezes: the fields of
+        # Robot.observe() are read off it (complete qpos/qvel vectors).
+        self.data = SimpleNamespace(
+            qpos=[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            qvel=[0.0] * 6 + [1.0, 2.0, 3.0],
+            ctrl=[0.0, 0.0, 0.0],
+            actuator_force=[0.5, 0.25, 0.0],
+            time=0.0,
+        )
+
+    LAYOUT = {
+        "dimension": 3, "qpos_offset": 7, "qvel_offset": 6, "actuator_start": 0,
+        "qpos_start": 0, "qvel_start": 0, "name_prefix": "", "ctrl_order": None,
+    }
+
+    def robot_layout(self, robot_id):
+        return self.layouts.get(robot_id, dict(self.LAYOUT))
+
+    def fill_bindings(self, bindings, last_action=None, parameters=None):
+        self.calls.append("fill_bindings")
+        self.fill_requests.append(list(bindings))
+        for binding in bindings:
+            binding["processor"].set_data(list(self.bound))
 
     def fill_observations(self, executor, last_action=None, parameters=None):
         self.calls.append("fill")
@@ -284,7 +309,9 @@ class SessionPlanLoopTest(unittest.TestCase):
                 }
 
         physics = SpyPhysics(stop_after=1)
-        physics.compose_payloads = mock.Mock(side_effect=lambda actions: (None, actions["robot-1"][1]))
+        # One joint, floating base: the PD view's robot-local indices land
+        # after the base in the composed model.
+        physics.layouts["robot-1"] = {**SpyPhysics.LAYOUT, "dimension": 1, "qpos_offset": 7, "qvel_offset": 6}
         session = _host_runtime.LocalRuntimeSession(
             physics,
             registry={**FAKE_REGISTRY, "proc-pd": PdStub},
@@ -308,8 +335,14 @@ class SessionPlanLoopTest(unittest.TestCase):
         self.assertEqual(len(pd_calls), 1)
         _label, _steps, ctrl, substep_pd = pd_calls[0]
         self.assertIsNone(ctrl)
-        self.assertEqual(substep_pd["target"], [0.5])
-        physics.compose_payloads.assert_called_once_with({"robot-1": ("pd", substep_pd)})
+        self.assertEqual(substep_pd["target"].tolist(), [0.5])
+        self.assertEqual(substep_pd["kps"].tolist(), [40.0])
+        self.assertEqual(substep_pd["effort_min"].tolist(), [-10.0])
+        # The processor's robot-local indices, shifted into the model by the
+        # robot's layout; a single PD owner composes no ctrl buffer.
+        self.assertEqual(substep_pd["ctrl_indices"].tolist(), [0])
+        self.assertEqual(substep_pd["qpos_indices"].tolist(), [7])
+        self.assertEqual(substep_pd["qvel_indices"].tolist(), [6])
 
     def test_plan_metrics_publish_scalar_node_outputs_every_step(self):
         display = FakeDisplay()
@@ -429,16 +462,32 @@ class SessionCustomLoopTest(unittest.TestCase):
         def step_callback(dt, time, index):
             observation = session.observe("robot-1")
             seen.append((observation, dt, time, index))
-            session.applyAction("robot-1", [float(index)])
+            session.applyAction("robot-1", [float(index)] * 3)
 
         session.registerStep(step_callback, ["robot-1"])
         steps = session.run()
         self.assertEqual(steps, 2)
-        self.assertEqual(seen[0], ({"joint_position": [1.0, 2.0, 3.0]}, 0.02, 0.0, 0))
-        self.assertEqual(physics.applied, [[0.0], [1.0]])
+        # The frozen frame: the Robot.observe() fields read off the physics
+        # state in the robot's layout (complete qpos/qvel vectors).
+        first, dt, time, index = seen[0]
+        self.assertEqual((dt, time, index), (0.02, 0.0, 0))
+        self.assertEqual(first["joint_position"], [1.0, 2.0, 3.0])
+        self.assertEqual(first["joint_velocity"], [1.0, 2.0, 3.0])
+        self.assertEqual(first["qpos"], physics.data.qpos)
+        self.assertEqual(first["qvel"], physics.data.qvel)
+        self.assertEqual(first["joint_torque"], [0.5, 0.25, 0.0])
+        self.assertEqual(first["base_position"], [0.0, 0.0, 1.0])
+        self.assertEqual(first["base_quaternion"], [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(first["base_velocity"], physics.data.qvel[:6])
+        # The step never queues into the adapter: the actions of the step are
+        # composed into one payload that the physics owner applies.
+        self.assertEqual(physics.applied, [])
+        # No plan and no bound field: nothing is filled, the frame is read
+        # off the state and each step is one payload application.
         self.assertEqual(
-            physics.calls[:5],
-            ["reset", ("observe", "robot-1"), ("apply", "robot-1", [0.0]), ("step", 4, None, None), "after"],
+            physics.calls,
+            ["reset", ("step", 4, [0.0, 0.0, 0.0], None), "after",
+             ("step", 4, [1.0, 1.0, 1.0], None), "after"],
         )
 
 
@@ -504,17 +553,28 @@ class SessionObservationBindingTest(unittest.TestCase):
             first["tool"].append(99.0)
             first["joint_position"][0] = -1.0
             seen.append(session.observe("robot-1"))
-            session.applyAction("robot-1", [0.0])
+            session.applyAction("robot-1", [0.0] * 3)
 
         session.registerStep(step_callback, ["robot-1"])
         self.assertEqual(session.run(), 2)
         # Every read of a step returns the frame frozen before the callback,
         # bound fields included, each read its own copy.
-        self.assertEqual(seen, [self.WITH_TOOL, self.WITH_TOOL])
-        self.assertEqual(
-            physics.observation_requests,
-            [("robot-1", {"tool": self.QUERY})] * 2,
-        )
+        picked = [
+            {name: entry[name] for name in ("joint_position", "tool")} for entry in seen
+        ]
+        self.assertEqual(picked, [self.WITH_TOOL, self.WITH_TOOL])
+        # The bound field is an observation binding of its robot's scope that
+        # the step's snapshot filled; the live read is not used inside a step.
+        self.assertEqual(physics.observation_requests, [])
+        self.assertEqual(len(physics.fill_requests), 2)
+        for request in physics.fill_requests:
+            (binding,) = request
+            self.assertEqual(
+                (binding["type"], binding["field"], binding["owner"], binding["nodeId"]),
+                ("obs-mujoco-query", "tool", "robot-1", "robot-1:field:tool"),
+            )
+            self.assertEqual(binding["data"], self.QUERY["data"])
+            self.assertEqual((binding["qposOffset"], binding["qvelOffset"]), (0, 0))
 
     def test_observe_outside_a_step_reads_the_live_state(self):
         session, physics = self.make_session()
@@ -1045,14 +1105,16 @@ class PooledModelRuntimePathTest(unittest.TestCase):
         async def step_callback(dt, time, index):
             await asyncio.sleep(0)
             observation = await session_loop_probe(session)
-            session.applyAction("robot-1", [float(observation["joint_position"][0]) + index])
+            session.applyAction("robot-1", [float(observation["joint_position"][0]) + index] * 3)
 
         async def session_loop_probe(current_session):
             return current_session.observe("robot-1")
 
         session.registerStep(step_callback, ["robot-1"])
         self.assertEqual(session.run(), 2)
-        self.assertEqual(physics.applied, [[1.0], [2.0]])
+        steps = [call for call in physics.calls if isinstance(call, tuple) and call[0] == "step"]
+        self.assertEqual([call[2] for call in steps], [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]])
+        self.assertEqual(physics.applied, [])
 
     def test_async_action_hook_modifier_runs_inside_plan_loop(self):
         from botlab._runtime._processors._output import ActionHookProcessor

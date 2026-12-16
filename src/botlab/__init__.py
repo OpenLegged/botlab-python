@@ -23,6 +23,11 @@ from . import _host
 # already installed.
 sys.modules.setdefault("botlab_host", _host)
 
+# One control step of a project's controller, computed from a snapshot the
+# caller supplies: the second public surface next to open_headless, for
+# drivers that own the physics themselves (hardware, replay, remote simulation).
+from ._control import ControllerInput, ControllerOutput, ObservationFrame  # noqa: E402
+
 # Headless verification lives outside the SDK: it adapts the runner's
 # assembly (_runtime/run.py) into a step-by-step public API.
 from ._headless import HeadlessRun, StepRecord, load_motion, open_headless  # noqa: E402
@@ -118,6 +123,8 @@ from .sdk import (  # noqa: E402
 
 __all__ = [
     "Controller",
+    "ControllerInput",
+    "ControllerOutput",
     "Frame",
     "HeadlessRun",
     "HistoryBuffer",
@@ -171,6 +178,7 @@ __all__ = [
     "normalize",
     "observe",
     "observation_profile",
+    "ObservationFrame",
     "one_hot",
     "one_hot_index",
     "open_headless",
