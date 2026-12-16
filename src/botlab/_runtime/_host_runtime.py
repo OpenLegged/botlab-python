@@ -19,6 +19,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
+from types import MappingProxyType
 
 from .._control import ControllerInput, ControllerOutput
 from .._host import (
@@ -121,8 +122,11 @@ def scoped_node_id(owner, node_id):
 def _with_imu_sensors(nodes, robot_id):
     """Write ``imuSensors`` on every observation node (mujocoPolicyController.parseNode).
 
-    Plans that predate the field preferred IMU sensors exactly when the plan's
-    robot resource id was "g1"; absence keeps that, resolved once here.
+    Plans that predate the field preferred IMU sensors exactly when the
+    observed robot's resource id was "g1"; absence keeps that, resolved once
+    here. The observed robot is the node's own ``data.robot`` reference when
+    it has one, else the plan's robot: a node of one controller reading
+    another robot takes that robot's rule.
     """
     resolved = []
     for node in nodes:
@@ -138,7 +142,7 @@ def _with_imu_sensors(nodes, robot_id):
                 "imuSensors must be a boolean"
             )
         if flag is None:
-            flag = robot_id == "g1"
+            flag = (_observation_robot_reference(data) or robot_id) == "g1"
         resolved.append(dict(node, data=dict(data, imuSensors=flag)))
     return resolved
 
@@ -474,6 +478,10 @@ class LocalRuntimeSession:
         self._metric_bindings = []
         self._sample_substeps = None
         if controllers is not None:
+            if modifier is not None and (
+                not isinstance(modifier, (tuple, list)) or len(modifier) != len(controllers)
+            ):
+                raise ValueError("a controller group requires one modifier slot per controller")
             # The bridge declares the sampling width before it looks at anything else
             # in the controllers; a dry run on copies keeps that order for a group whose
             # sampling nodes are wrong. The compile of each sub-plan writes the width.
@@ -486,7 +494,7 @@ class LocalRuntimeSession:
             if any("endAfterSteps" in node.get("data", {})
                    for entry in controllers for node in entry.get("nodes", [])):
                 raise ValueError("end_after_steps requires a single controller")
-            self._register_controller_group(controllers, registry)
+            self._register_controller_group(controllers, registry, modifier)
             return
 
         executor = PlanExecutor(registry)
@@ -494,7 +502,7 @@ class LocalRuntimeSession:
         edges = self._resolve_plan_references(plan["edges"])
         nodes = _with_imu_sensors(nodes, plan.get("robot"))
         self._declare_sensor_samples_width([(plan.get("robot"), nodes)])
-        nodes = self._inject_motion_data(nodes)
+        nodes = self._inject_motion_data(nodes, {})
         self._resolve_model_paths(nodes)
         metrics = plan.get("metrics")
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
@@ -530,7 +538,7 @@ class LocalRuntimeSession:
                 end_specs[0], botlab_host.project_state().manifest()["parameters"],
             )
         if modifier is not None:
-            self._attach_action_hook(modifier)
+            self._attach_action_hook(modifier, executor, nodes)
         self._declare_scans([("", plan.get("robot"), nodes)])
         self._publish_command_nodes()
         self._report_controller("policy", [(None, nodes, executor)])
@@ -696,7 +704,7 @@ class LocalRuntimeSession:
             self._published_claimed = codes
             self._display.publish_intro({"type": "claimedKeys", "codes": codes})
 
-    def _compile_sub_plan(self, registry, sub_plan):
+    def _compile_sub_plan(self, registry, sub_plan, motion_assets):
         from ._executor import PlanExecutor
 
         executor = PlanExecutor(registry)
@@ -704,7 +712,7 @@ class LocalRuntimeSession:
         edges = self._resolve_plan_references(sub_plan["edges"])
         nodes = _with_imu_sensors(nodes, sub_plan.get("robot"))
         self._declare_sensor_samples_width([(sub_plan.get("robot"), nodes)])
-        nodes = self._inject_motion_data(nodes)
+        nodes = self._inject_motion_data(nodes, motion_assets)
         self._resolve_model_paths(nodes)
         metrics = sub_plan.get("metrics")
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
@@ -742,6 +750,8 @@ class LocalRuntimeSession:
                         f'[SimulationEngine] observation node "{binding["nodeId"]}" '
                         f'references robot "{reference}", which has no scene offsets'
                     )
+            if binding["type"] == "obs-actions" and reference is not None and reference != default_robot:
+                raise RuntimeError("[botlab] obs-actions may only read its own robot's last action")
             robot_id = default_robot if reference is None else reference
             if robot_id is not None:
                 scope = self._physics.robot_scope(robot_id)
@@ -749,9 +759,9 @@ class LocalRuntimeSession:
                 binding["qvelOffset"] = scope["qvel_start"]
                 binding["namePrefix"] = scope["name_prefix"]
             binding["scanKey"] = namespace + binding["nodeId"]
-            # The plan's robot: whose last action an ``obs-actions`` node of a
-            # controller group reads when the snapshot carries one per robot.
-            binding["owner"] = robot_id
+            # The robot whose plan compiled the node: whose last action an
+            # ``obs-actions`` node reads when the snapshot carries one per robot.
+            binding["owner"] = default_robot
 
     def _register_machines(self, executor, nodes, namespace):
         """Remember the ``proc-state-machine`` nodes by the namespaced id the
@@ -763,13 +773,15 @@ class LocalRuntimeSession:
             if processor is not None:
                 self._machines[namespace + node["id"]] = processor
 
-    def _register_controller_group(self, controllers, registry):
+    def _register_controller_group(self, controllers, registry, modifiers=None):
         """Native controller group: one compiled plan per declared robot.
 
         Mirrors the browser bridge (botlabBridge.ts): each sub-plan is
         compiled independently and drives its own robot scope; observation
         bindings get the robot's composed-model scope so reads and writes
-        land in the right slices.
+        land in the right slices. ``modifiers`` aligns with the controllers:
+        the ``Signal.action(modify=...)`` callable of each sub-plan's policy
+        action, or ``None`` for a sub-plan without one.
         """
         if not isinstance(controllers, list) or not controllers:
             raise RuntimeError(
@@ -803,11 +815,12 @@ class LocalRuntimeSession:
 
         groups = []
         scan_plans = []
+        motion_assets = {}
         try:
             for index, (sub_plan, robot_id) in enumerate(
                 zip(controllers, plan_robot_ids, strict=True), start=1
             ):
-                executor, nodes = self._compile_sub_plan(registry, sub_plan)
+                executor, nodes = self._compile_sub_plan(registry, sub_plan, motion_assets)
                 # The bridge namespaces a group's node ids (``controller-N:``);
                 # the scans filed for this plan use the same key.
                 namespace = f"controller-{index}:"
@@ -819,6 +832,9 @@ class LocalRuntimeSession:
                     "output": sub_plan.get("output") or {},
                 })
                 scan_plans.append((namespace, robot_id, nodes))
+            for entry, modify in zip(groups, modifiers or (None,) * len(groups), strict=True):
+                if modify is not None:
+                    self._attach_action_hook(modify, entry["executor"], entry["nodes"])
         except Exception:
             for entry in groups:
                 entry["executor"].dispose()
@@ -835,11 +851,16 @@ class LocalRuntimeSession:
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
 
-    def _inject_motion_data(self, nodes):
+    def _inject_motion_data(self, nodes, motion_assets):
         """Motion bytes load host-side (browser: asset registry); inject locally.
 
         Returns a new node list — the caller's plan stays untouched, matching
-        the offline host's deep-copy behavior.
+        the offline host's deep-copy behavior. ``motion_assets`` is the
+        registration's cache: a clip is loaded once however many nodes, or
+        sub-plans of a controller group, read it, and every node shares that
+        one read-only copy of its channels (a mapping proxy over arrays with
+        writing turned off). Each processor still owns its playback position,
+        sampling indices and output buffers.
         """
         motion_types = ("proc-motion-reference", "proc-motion-sample")
         injected = []
@@ -852,9 +873,18 @@ class LocalRuntimeSession:
             ):
                 source = data.get("motionSource") or data.get("motionPath")
                 if source:
-                    enriched = dict(data)
-                    enriched["motionData"] = self._physics.load_motion(str(source))
-                    injected.append(dict(node, data=enriched))
+                    key = str(source)
+                    if key not in motion_assets:
+                        import numpy as np
+
+                        clip = self._physics.load_motion(key)
+                        for name, values in clip.items():
+                            if isinstance(values, np.ndarray):
+                                values.setflags(write=False)
+                            elif isinstance(values, list):
+                                clip[name] = tuple(values)
+                        motion_assets[key] = MappingProxyType(clip)
+                    injected.append(dict(node, data=dict(data, motionData=motion_assets[key])))
                     continue
             injected.append(node)
         return injected
@@ -950,14 +980,17 @@ class LocalRuntimeSession:
 
         return modify
 
-    def _attach_action_hook(self, modifier):
-        hook_nodes = [node for node in self._plan_nodes if node["type"] == "proc-action-hook"]
+    def _attach_action_hook(self, modifier, executor, nodes):
+        """Wire one ``Signal.action(modify=...)`` callable to the
+        ``proc-action-hook`` nodes of the plan ``executor`` compiled from
+        ``nodes`` (a controller group has one hook per sub-plan)."""
+        hook_nodes = [node for node in nodes if node["type"] == "proc-action-hook"]
         if not hook_nodes:
             raise RuntimeError(
                 "plan carries a Signal.action(modify=...) but has no proc-action-hook node"
             )
         for node in hook_nodes:
-            processor = self._executor.get_processor(node["id"])
+            processor = executor.get_processor(node["id"])
             if processor is None:
                 raise RuntimeError(f"action hook node {node['id']} was not compiled")
             # ActionHookProcessor calls run(action) with one argument; the SDK
@@ -1975,7 +2008,7 @@ class LocalRuntimeSession:
 
     def _evaluate(self, inputs):
         """Run the controller once against a snapshot; rebuild once on reset."""
-        from ._command_input import queried_key_codes, reset_input_state, set_input_snapshot
+        from ._command_input import reset_input_state, set_input_snapshot
         from ._observations import clear_pose_velocity_states
 
         plans = self.compiled_plans()
@@ -2064,8 +2097,22 @@ class LocalRuntimeSession:
             completed=self.completed, metrics=dict(self._metrics),
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
-            readback=self.command_readback(), claimed_keys=sorted(self._queried_keys | queried_key_codes()),
+            readback=self.command_readback(),
+            claimed_keys=sorted(self._queried_keys | self._declared_user_input_keys()),
         )
+
+    def _declared_user_input_keys(self):
+        """The key codes this session's ``obs-user-input`` nodes declare: the
+        page claims them (preventDefault) and forwards them, like the keys a
+        Python controller asks ``key_pressed`` about. Read off the registered
+        plans, so another session's nodes in the same process do not count."""
+        return {
+            str(code)
+            for plan in self.compiled_plans()
+            for node in plan["nodes"]
+            if node.get("type") == "obs-user-input"
+            for code in (node.get("data") or {}).get("keys") or ()
+        }
 
     def _compute_custom(self, frame, data):
         """A custom controller's step against one frozen snapshot."""

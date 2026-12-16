@@ -1642,3 +1642,145 @@ class CommandNodeOwnershipTest(unittest.TestCase):
         self.assertEqual(session._command_node_ids, ())
         self.assertNotIn("b", command_input._keyboard_states)
         session.close()  # idempotent
+
+
+class GroupRegistrationTest(unittest.TestCase):
+    """A controller group's modifiers: one slot per sub-plan, none optional
+    by accident; a rejected registration leaves the session as it was."""
+
+    def tearDown(self):
+        botlab_host.set_runtime_session(None)
+        botlab_host.project_state().reset()
+
+    def make_session(self):
+        _declare_two_robots()
+        session = _host_runtime.LocalRuntimeSession(
+            GroupSpyPhysics(GROUP_LAYOUTS), registry=FAKE_REGISTRY
+        )
+        self.addCleanup(session.close)
+        return session
+
+    @staticmethod
+    def sub_plan(robot_id, values):
+        return _group_plan(robot_id, values)
+
+    def test_modifier_slots_must_align_with_the_controllers(self):
+        session = self.make_session()
+        group = {"version": 1, "controllers": [self.sub_plan("first", [1.0, 2.0]),
+                                               self.sub_plan("second", [9.0, 8.0])]}
+        for bad in (lambda action, frame: action, [lambda a, f: a], [None, None, None]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                ValueError, "one modifier slot per controller"
+            ):
+                session.registerPolicyController(group, modifier=bad)
+        self.assertFalse(session.has_controller_group)
+        # All-None is the plain group, and a rejected re-registration keeps
+        # the plans that were already running.
+        session.registerPolicyController(group, modifier=[None, None])
+        first_executors = [entry["executor"] for entry in session.compiled_plans()]
+        with self.assertRaises(ValueError):
+            session.registerPolicyController(group, modifier=[lambda a, f: a])
+        self.assertEqual([entry["executor"] for entry in session.compiled_plans()], first_executors)
+
+    def test_a_modifier_needs_its_sub_plans_hook_node(self):
+        from botlab._runtime._processors._output import ActionHookProcessor
+
+        _declare_two_robots()
+        session = _host_runtime.LocalRuntimeSession(
+            GroupSpyPhysics(GROUP_LAYOUTS),
+            registry={**FAKE_REGISTRY, "proc-action-hook": ActionHookProcessor},
+        )
+        self.addCleanup(session.close)
+
+        def with_hook(robot_id, values):
+            plan = self.sub_plan(robot_id, values)
+            plan["nodes"].insert(1, {"id": "hook", "type": "proc-action-hook", "data": {}})
+            plan["edges"] = [{"id": "e1", "source": "c", "target": "hook"},
+                             {"id": "e2", "source": "hook", "target": "sink"}]
+            plan["output"].update(policyActionNodeId="hook", controlNodeId="hook")
+            return plan
+
+        group = {"version": 1, "controllers": [with_hook("first", [1.0, 2.0]),
+                                               self.sub_plan("second", [9.0, 8.0])]}
+        with self.assertRaisesRegex(RuntimeError, "no proc-action-hook node"):
+            session.registerPolicyController(group, modifier=[lambda a, f: a, lambda a, f: a])
+        self.assertFalse(session.has_controller_group)
+        # The slot without a hook takes None; the one with it takes the callable.
+        seen = []
+
+        def double(action, frame):
+            seen.append(list(action))
+            return [value * 2 for value in action]
+
+        session.registerPolicyController(group, modifier=[double, None])
+        self.assertEqual(session.run(max_control_steps=1), 1)
+        physics = session._physics
+        self.assertEqual(seen, [[1.0, 2.0]])
+        steps = [call for call in physics.calls if isinstance(call, tuple) and call[0] == "step"]
+        self.assertEqual(steps, [("step", 4, [2.0, 4.0, 9.0, 8.0], None)])
+
+    def test_obs_actions_reads_only_its_own_robots_action(self):
+        _declare_two_robots()
+        session = _host_runtime.LocalRuntimeSession(
+            GroupSpyPhysics(GROUP_LAYOUTS), registry={**FAKE_REGISTRY, "obs-actions": ObsStub}
+        )
+        self.addCleanup(session.close)
+
+        def plan(robot_id, values, reference=None):
+            entry = self.sub_plan(robot_id, values)
+            data = {"dim": 2} if reference is None else {"dim": 2, "robot": reference}
+            entry["nodes"].insert(0, {"id": "act", "type": "obs-actions", "data": data})
+            entry["edges"] = [{"id": "e0", "source": "act", "target": "sink"}]
+            return entry
+
+        group = {"version": 1, "controllers": [plan("first", [1.0, 2.0]),
+                                               plan("second", [9.0, 8.0], "first")]}
+        with self.assertRaisesRegex(
+            RuntimeError, "obs-actions may only read its own robot's last action"
+        ):
+            session.registerPolicyController(group)
+        self.assertFalse(session.has_controller_group)
+        session.registerPolicyController({
+            "version": 1,
+            "controllers": [plan("first", [1.0, 2.0]), plan("second", [9.0, 8.0])],
+        })
+        # Each binding names the robot whose plan compiled it, whatever node
+        # type it is: that is whose last action an obs-actions node reads.
+        owners = [(entry["robot_id"], binding["nodeId"], binding["owner"])
+                  for entry in session._groups
+                  for binding in entry["executor"].observation_bindings]
+        self.assertEqual(owners, [("first", "act", "first"), ("second", "act", "second")])
+
+
+class ImuSensorsNodeRobotTest(unittest.TestCase):
+    """C10: ``imuSensors`` follows the robot the node observes."""
+
+    def captured(self, robot, reference=None):
+        seen = {}
+
+        class Probe(ConstantSource):
+            def init(self, config, input_dims):
+                seen.update(config)
+                ConstantSource.init(self, config, input_dims)
+
+        data = {"values": [1.0]}
+        if reference:
+            data["robot"] = reference
+        plan = {"nodes": [{"id": "c", "type": "obs-constant", "data": data},
+                          {"id": "sink", "type": "out-scope", "data": {}}],
+                "edges": [{"id": "e", "source": "c", "target": "sink"}]}
+        if robot is not None:
+            plan["robot"] = robot
+        session = _host_runtime.LocalRuntimeSession(
+            SpyPhysics(), registry={**FAKE_REGISTRY, "obs-constant": Probe}
+        )
+        self.addCleanup(session.close)
+        session.registerPolicyController(plan)
+        return seen.get("imuSensors")
+
+    def test_the_nodes_robot_reference_decides(self):
+        self.assertIs(self.captured("robot", reference="g1"), True)
+        self.assertIs(self.captured("g1", reference="robot"), False)
+        # Without a reference the plan's robot decides, as before.
+        self.assertIs(self.captured("g1"), True)
+        self.assertIs(self.captured("robot"), False)

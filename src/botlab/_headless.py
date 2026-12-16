@@ -145,15 +145,16 @@ class HeadlessRun:
         clear_injected_commands(node_id)
 
     def _command_node(self, node_id) -> dict:
-        """Validate one mapped commands node from the live plan and describe it."""
-        if self.session._executor is None:
+        """Validate one mapped commands node from the live plans and describe it."""
+        plans = self.session.compiled_plans()
+        if not plans:
             raise RuntimeError(
                 "[botlab] command injection needs a compiled policy plan; this "
                 "project runs a custom controller"
             )
         node_id = str(node_id)
         known = []
-        for binding in self.session._executor.observation_bindings:
+        for binding in self.session.observation_bindings():
             data = binding.get("data") or {}
             if binding["type"] != "obs-commands" or data.get("commandEncoding") != "mapped":
                 continue
@@ -200,16 +201,16 @@ class HeadlessRun:
         if not self._reset_done:
             self.reset()
         session = self.session
-        if session._executor is not None:
+        if session.compiled_plans():
             import numpy as np
 
-            frame, action, ctrl, substep_pd = session.plan_step(
-                self._step_index, self._last_action
-            )
-            self._last_action = action
-            control = None if ctrl is None else np.array(ctrl, dtype=np.float32)
+            # One plan or a controller group: the action is an array, or one
+            # array per robot for a group.
+            result = session.step_native(self._step_index, self._last_action)
+            self._last_action = result.action
+            control = None if result.control is None else np.array(result.control, dtype=np.float32)
             self._step_index += 1
-            record = StepRecord(frame, action, control, substep_pd)
+            record = StepRecord(result.frame, result.action, control, result.substep_pd)
         elif session._step_callback is not None:
             frame = session.custom_step(self._step_index)
             self._step_index += 1

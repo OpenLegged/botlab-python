@@ -14,6 +14,7 @@ import pytest
 
 from botlab import ControllerInput, ControllerOutput, open_headless
 from tests.test_headless import IDENTITY_ONNX, _pendulum_project
+from tests.test_native_run_multirobot import NATIVE_GROUP_CONTROLLER
 
 np = pytest.importorskip("numpy")
 pytest.importorskip("mujoco")
@@ -483,3 +484,134 @@ def create_controller(sim):
             assert [step[0] for step in executor._steps].count("commands") == 1
         assert sorted(b["type"] for b in session.observation_bindings()) == sorted(before)
         assert len(session._metric_bindings) == 1
+
+
+# ---------------------------------------------------------------------------
+# controller groups: one modifier per sub-plan, clips shared per registration
+# ---------------------------------------------------------------------------
+
+GROUP_DECLARATIONS = NATIVE_GROUP_CONTROLLER.partition("def create_controller")[0]
+
+
+def group_project(tmp_path, controller, files=None):
+    from tests.test_native_run_multirobot import _project
+
+    return _project(tmp_path, GROUP_DECLARATIONS + controller, files)
+
+
+def test_group_modifiers_and_mixed_payloads_preserve_external_ctrl(tmp_path):
+    """C12: each sub-plan may carry its own modify hook; a mixed raw/PD group
+    composes onto the snapshot's ctrl and keeps the slots nobody owns."""
+    project = group_project(tmp_path, '''
+from botlab import PolicyController, constant
+
+def create_controller(sim):
+    def raw(action, frame):
+        return [action[0] + frame.index]
+
+    async def target(action, frame):
+        return [action[0] - frame.index]
+
+    return [
+        PolicyController(second, target=constant([3.0]).action(modify=target),
+                         kp=5.0, kd=1.0, effort_limit=10.0),
+        PolicyController(first, control=constant([2.0]).action(modify=raw)),
+    ]
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.reset_for_run(reset_physics=False)
+        assert session.controller_fields() == {"ctrl"}
+        assert session.has_controller_group is True
+        assert [plan["robot_id"] for plan in session.compiled_plans()] == ["second", "first"]
+        session._physics = None
+        data = SimpleNamespace(ctrl=[0.0, 0.25], qpos=run.physics.data.qpos.copy(),
+                               qvel=run.physics.data.qvel.copy())
+
+        def sample(last, parameters):
+            from botlab._runtime._observations import fill_observation
+
+            for binding in session.observation_bindings():
+                fill_observation(binding, {"model": run.physics.model, "data": data, "parameters": parameters})
+            return data
+
+        result = session.compute_control(ControllerInput(index=1, fill_observations=sample))
+        assert result.action_buffers() == {
+            "ctrl": [3.0, 0.25],
+            "substepPd": {
+                "target": [2.0], "kps": [5.0], "kds": [1.0],
+                "effortMin": [-10.0], "effortMax": [10.0],
+                "ctrlIndices": [1], "qposIndices": [15], "qvelIndices": [13],
+            },
+        }
+        # Each plan's policy action is what its hook returned at frame index 1.
+        assert result.action["second"].tolist() == [2.0] and result.action["first"].tolist() == [3.0]
+        assert data.ctrl == [0.0, 0.25] and run.physics.data.time == 0.0
+
+
+def test_group_modifiers_run_locally_too(tmp_path):
+    project = group_project(tmp_path, '''
+from botlab import PolicyController, constant
+
+def create_controller(sim):
+    def scaled(action, frame):
+        return [action[0] * (frame.index + 1)]
+
+    return [
+        PolicyController(first, control=constant([0.5]).action(modify=scaled)),
+        PolicyController(second, control=constant([0.25]).action()),
+    ]
+''')
+    with open_headless(project) as run:
+        session = run.session
+        session.reset_for_run()
+        first = session.step_native(0, {"first": None, "second": None})
+        second = session.step_native(1, first.action)
+        # The hook sees the frame index of its own plan; the other plan is untouched.
+        assert first.control == [0.5, 0.25]
+        assert second.control == [1.0, 0.25]
+        assert first.action == {"first": np.float32([0.5]), "second": np.float32([0.25])}
+
+
+def test_motion_channels_are_immutable_and_shared_only_during_one_compile(tmp_path, monkeypatch):
+    from botlab._runtime._physics import MujocoPhysics
+    from tests.conftest import write_motion_npz
+
+    project = group_project(tmp_path, '''
+from botlab import Motion, PolicyController, clock
+clip = Motion("clip.npz")
+
+def create_controller(sim):
+    def make(robot, offset):
+        time = clock(unit="steps") * 0.02 + offset
+        values = clip.sample(time, channel="joint_position", indices=["joint_0"])
+        return PolicyController(robot, control=values.action())
+    return [make(first, 0.0), make(second, 0.02)]
+''')
+    original = MujocoPhysics.load_motion
+    calls = []
+
+    def load(self, source):
+        calls.append(source)
+        return original(self, source)
+
+    monkeypatch.setattr(MujocoPhysics, "load_motion", load)
+    for index, frames in enumerate((4, 5)):
+        write_motion_npz(project / "clip.npz", frames=frames, dofs=1)
+        with open_headless(project) as run:
+            samples = []
+            for plan in run.session.compiled_plans():
+                node, = [n for n in plan["nodes"] if n["type"] == "proc-motion-sample"]
+                samples.append((node["data"]["motionData"], plan["executor"].get_processor(node["id"])))
+            (clip, first), (other_clip, second) = samples
+            # One load per registration, however many sub-plans read the clip.
+            assert len(calls) == index + 1
+            assert clip is other_clip and clip["frame_count"] == frames
+            assert first is not second and not np.shares_memory(first.output_buffers[0], second.output_buffers[0])
+            assert np.shares_memory(first._frames, second._frames)
+            with pytest.raises(TypeError):
+                clip["fps"] = 0
+            with pytest.raises(ValueError, match="read-only"):
+                clip["joint_position"][0] = 0
+            np.testing.assert_allclose(run.step().control, clip["joint_position"][:2])
+            np.testing.assert_allclose(run.step().control, clip["joint_position"][1:3], rtol=1e-6)
