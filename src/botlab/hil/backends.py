@@ -15,7 +15,7 @@ from typing import Any
 from ._onnx import require_embedded_tensors
 from .protocol import HilError
 
-PROVIDERS = {"cpu": "CPUExecutionProvider", "xnnpack": "XnnpackExecutionProvider"}
+CPU_PROVIDER = "CPUExecutionProvider"
 
 
 def _static_positive_shape(shape: list[Any]) -> tuple[int, ...] | None:
@@ -37,14 +37,11 @@ class OnnxRuntimeBackend:
         self,
         *,
         threads: int = 2,
-        provider: str = "cpu",
         allow_spinning: bool = False,
         io_binding: bool = True,
     ):
         if type(threads) is not int or not 1 <= threads <= 64:
             raise HilError("ORT threads must be an integer between 1 and 64")
-        if provider not in PROVIDERS:
-            raise HilError(f"Unsupported ORT provider {provider!r}; choose cpu or xnnpack")
         if not isinstance(allow_spinning, bool):
             raise HilError("ORT allow_spinning must be a boolean")
         if not isinstance(io_binding, bool):
@@ -56,7 +53,7 @@ class OnnxRuntimeBackend:
             raise HilError("Install numpy and onnxruntime on the target to use this backend") from exc
         self.np, self.ort = np, ort
         self.threads = threads
-        self.provider = PROVIDERS[provider]
+        self.provider = CPU_PROVIDER
         self.allow_spinning = allow_spinning
         self.io_binding = io_binding
         available = ort.get_available_providers()
@@ -64,13 +61,11 @@ class OnnxRuntimeBackend:
             raise HilError(
                 f"ORT provider {self.provider} is not available in this onnxruntime build; "
                 f"available: {', '.join(available)}")
-        self.available = available
 
     def describe(self):
         return {
             "backend": "onnxruntime",
             "provider": self.provider,
-            "providers": list(self.available),
             "intra_op_threads": self.threads,
             "inter_op_threads": 1,
             "allow_spinning": self.allow_spinning,
@@ -81,9 +76,7 @@ class OnnxRuntimeBackend:
 
     def load(self, path: Path):
         options = self.ort.SessionOptions()
-        # XNNPACK maintains its own intra-op pool; official ORT tuning keeps ORT's
-        # CPU pool at 1 thread to prevent dual thread-pool oversubscription.
-        options.intra_op_num_threads = 1 if self.provider == "XnnpackExecutionProvider" else self.threads
+        options.intra_op_num_threads = self.threads
         options.inter_op_num_threads = 1
         options.execution_mode = self.ort.ExecutionMode.ORT_SEQUENTIAL
         options.graph_optimization_level = self.ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -92,11 +85,7 @@ class OnnxRuntimeBackend:
         )
         content = path.read_bytes()
         require_embedded_tensors(content)
-        providers: list[Any] = [self.provider]
-        if self.provider == "XnnpackExecutionProvider":
-            providers = [("XnnpackExecutionProvider", {"intra_op_num_threads": self.threads}),
-                         "CPUExecutionProvider"]
-        session = self.ort.InferenceSession(content, sess_options=options, providers=providers)
+        session = self.ort.InferenceSession(content, sess_options=options, providers=[self.provider])
 
         def ports(items):
             result = []

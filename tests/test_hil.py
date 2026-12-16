@@ -229,8 +229,6 @@ def test_builtin_ort_uses_real_inference_and_rejects_external_weights(tmp_path):
     from botlab.hil.backends import create_backend
     with pytest.raises(HilError, match="threads"):
         create_backend("onnxruntime", {"threads": 0})
-    with pytest.raises(HilError, match="provider"):
-        create_backend("onnxruntime", {"provider": "bpu"})
     backend = create_backend("onnxruntime")
     assert backend.describe()["intra_op_threads"] == 2
     assert backend.describe()["inter_op_threads"] == 1
@@ -246,71 +244,6 @@ def test_builtin_ort_uses_real_inference_and_rejects_external_weights(tmp_path):
     # External tensors are intentionally unsupported; only the uploaded artifact is readable.
     with pytest.raises(HilError, match="External ONNX tensor"):
         backend.load(assets / "external_weights.onnx")
-
-
-def test_builtin_ort_configures_optional_xnnpack_provider(monkeypatch):
-    import sys
-    import types
-
-    from botlab.hil.backends import create_backend
-
-    created = {}
-
-    class SessionOptions:
-        intra_op_num_threads = None
-        inter_op_num_threads = None
-        execution_mode = None
-        graph_optimization_level = None
-
-        def __init__(self):
-            self.configs = {}
-
-        def add_session_config_entry(self, key, value):
-            self.configs[key] = value
-
-    class Input:
-        name = "x"
-        type = "tensor(float)"
-        shape = [1]
-
-    class Output:
-        name = "y"
-        type = "tensor(float)"
-        shape = [1]
-
-    class Session:
-        def __init__(self, content, sess_options=None, providers=None):
-            created["options"] = sess_options
-            created["providers"] = providers
-
-        def get_inputs(self):
-            return [Input()]
-
-        def get_outputs(self):
-            return [Output()]
-
-        def run(self, _, feeds):
-            return [feeds["x"]]
-
-    fake = types.SimpleNamespace(
-        SessionOptions=SessionOptions,
-        InferenceSession=Session,
-        ExecutionMode=types.SimpleNamespace(ORT_SEQUENTIAL=0),
-        GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL=99),
-        get_available_providers=lambda: ["XnnpackExecutionProvider", "CPUExecutionProvider"],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
-    backend = create_backend("onnxruntime", {"threads": 3, "provider": "xnnpack", "io_binding": False})
-    assert backend.describe()["provider"] == "XnnpackExecutionProvider"
-    assert backend.describe()["intra_op_threads"] == 3
-    backend.load(Path(__file__).parent / "assets" / "identity.onnx")
-    assert created["providers"] == [
-        ("XnnpackExecutionProvider", {"intra_op_num_threads": 3}),
-        "CPUExecutionProvider",
-    ]
-    assert created["options"].intra_op_num_threads == 1
-    assert created["options"].inter_op_num_threads == 1
-    assert created["options"].configs["session.intra_op.allow_spinning"] == "0"
 
 
 @pytest.mark.parametrize("message", [b"\x3a\x03\x2a\x01\x68", b"\x3a\xff", b"\x00"])

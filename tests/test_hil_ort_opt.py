@@ -1,13 +1,11 @@
-"""Tests for ORT-CPU inference optimizations: IOBinding, spinning, graph opt, XNNPACK."""
+"""Tests for ORT-CPU inference optimizations: IOBinding, spinning, graph opt."""
 from __future__ import annotations
 
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from botlab.hil.backends import OnnxRuntimeBackend
-from botlab.hil.protocol import HilError
 
 MODEL_PATH = Path(__file__).parent / "assets" / "identity.onnx"
 
@@ -58,20 +56,17 @@ def test_ort_iobinding_matches_plain_session_run_across_calls():
     plain_backend.close(h_plain)
 
 
-def test_xnnpack_provider_hard_fails_when_unavailable_and_configures_single_ort_thread(monkeypatch):
+def test_ort_session_options_match_describe(monkeypatch):
     import onnxruntime as ort
 
-    if "XnnpackExecutionProvider" not in ort.get_available_providers():
-        with pytest.raises(HilError, match="XnnpackExecutionProvider is not available"):
-            OnnxRuntimeBackend(threads=2, provider="xnnpack")
-
-    # Simulate an onnxruntime build that includes XnnpackExecutionProvider and
-    # verify ORT's own intra_op_num_threads is pinned to 1 to avoid dual-pool contention.
     captured = {}
 
     class FakeSession:
         def __init__(self, content, sess_options, providers):
-            captured["intra_op_num_threads"] = sess_options.intra_op_num_threads
+            captured["intra"] = sess_options.intra_op_num_threads
+            captured["inter"] = sess_options.inter_op_num_threads
+            captured["mode"] = sess_options.execution_mode
+            captured["opt"] = sess_options.graph_optimization_level
             captured["providers"] = providers
 
         def get_inputs(self):
@@ -80,12 +75,11 @@ def test_xnnpack_provider_hard_fails_when_unavailable_and_configures_single_ort_
         def get_outputs(self):
             return []
 
-    monkeypatch.setattr(ort, "get_available_providers", lambda: ["XnnpackExecutionProvider", "CPUExecutionProvider"])
     monkeypatch.setattr(ort, "InferenceSession", FakeSession)
-    backend = OnnxRuntimeBackend(threads=4, provider="xnnpack", io_binding=False)
+    backend = OnnxRuntimeBackend(threads=3, allow_spinning=False, io_binding=False)
     backend.load(MODEL_PATH)
-    assert captured["intra_op_num_threads"] == 1
-    assert captured["providers"] == [
-        ("XnnpackExecutionProvider", {"intra_op_num_threads": 4}),
-        "CPUExecutionProvider",
-    ]
+    assert captured["intra"] == 3
+    assert captured["inter"] == 1
+    assert captured["mode"] == ort.ExecutionMode.ORT_SEQUENTIAL
+    assert captured["opt"] == ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    assert captured["providers"] == ["CPUExecutionProvider"]

@@ -368,7 +368,6 @@ def _validate_backend_options(options) -> None:
 def _backend_options(options) -> dict:
     return {
         "threads": options.ort_threads,
-        "provider": options.ort_provider,
         "allow_spinning": getattr(options, "ort_spinning", False),
     }
 
@@ -443,7 +442,7 @@ def _install(options) -> int:
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
          "--root", str(root), "--backend", options.backend,
-         "--ort-threads", str(options.ort_threads), "--ort-provider", options.ort_provider,
+         "--ort-threads", str(options.ort_threads),
          *(["--ort-spinning"] if getattr(options, "ort_spinning", False) else [])],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
@@ -488,8 +487,6 @@ def main(argv=None):
                             help="Backend inference deadline in seconds")
         parser.add_argument("--ort-threads", type=int, default=2,
                             help="ONNX Runtime intra-op threads (default: 2)")
-        parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
-                            help="ONNX Runtime execution provider (default: cpu)")
         parser.add_argument("--ort-spinning", action="store_true", default=False,
                             help="Allow ORT intra-op threads to busy-spin between runs (default: off to avoid starving sshd/gateway/agent)")
         parser.add_argument("--retry-interval", type=float, default=5.0,
@@ -514,8 +511,6 @@ def main(argv=None):
             parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
             parser.add_argument("--ort-threads", type=int, default=2,
                                 help="ONNX Runtime intra-op threads (default: 2)")
-            parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
-                                help="ONNX Runtime execution provider (default: cpu)")
             parser.add_argument("--ort-spinning", action="store_true", default=False,
                                 help="Allow ORT intra-op threads to busy-spin between runs (default: off)")
             parser.add_argument("--enable-linger", action="store_true",
@@ -528,7 +523,7 @@ def main(argv=None):
             if install:
                 _validate_backend_options(options)
             else:
-                options.ort_threads, options.ort_provider = 2, "cpu"
+                options.ort_threads = 2
             return (_install if install else _uninstall)(options)
         except HilError as exc:
             print(f"botlab-agent {argv[0]}: {exc}", file=sys.stderr)
@@ -545,8 +540,6 @@ def main(argv=None):
                         help="Backend inference deadline in seconds")
     parser.add_argument("--ort-threads", type=int, default=2,
                         help="ONNX Runtime intra-op threads (default: 2)")
-    parser.add_argument("--ort-provider", choices=("cpu", "xnnpack"), default="cpu",
-                        help="ONNX Runtime execution provider (default: cpu)")
     parser.add_argument("--ort-spinning", action="store_true", default=False,
                         help="Allow ORT intra-op threads to busy-spin between runs (default: off)")
     options = parser.parse_args(argv)
