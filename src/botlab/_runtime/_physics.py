@@ -547,10 +547,16 @@ class MujocoPhysics:
         }
         if bindings:
             # Robot.bind_observations(...) fields: sampled like the browser's
-            # captureNamedObservations, in the robot's own namespace.
+            # captureNamedObservations, in the robot's own namespace and scope.
             from ._observations import get_mujoco_observation
 
-            context = {"model": self.model, "data": self.data, "namePrefix": scope["name_prefix"]}
+            context = {
+                "model": self.model,
+                "data": self.data,
+                "namePrefix": scope["name_prefix"],
+                "qposOffset": scope["qpos_start"],
+                "qvelOffset": scope["qvel_start"],
+            }
             for name, signal in bindings.items():
                 context["nodeData"] = signal["data"]
                 values = get_mujoco_observation(signal["type"], context)

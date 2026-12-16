@@ -348,10 +348,8 @@ def _raw_state_end(node_data, start, source, label):
 
 
 def _imu_vector(context):
-    quat = _root_quaternion(context["model"], context["data"], context.get("nodeData"))
-    ang_vel = _base_angular_velocity(
-        context["model"], context["data"], context.get("nodeData")
-    )
+    quat = _root_quaternion(context)
+    ang_vel = _base_angular_velocity(context)
     return np.concatenate([quat, ang_vel]).astype(np.float32)
 
 
@@ -416,7 +414,7 @@ def _read_qvel(context):
 
 def _read_dof_pos(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data)
+    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qpos,
@@ -430,7 +428,7 @@ def _read_dof_pos(context):
 
 def _read_dof_vel(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data)
+    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qvel,
@@ -448,25 +446,16 @@ _OBSERVATION_READERS = {
     "obs-dof-pos": _read_dof_pos,
     "obs-dof-vel": _read_dof_vel,
     "obs-base-height": lambda context: transform_vector(
-        _base_height(context["model"], context["data"]), context.get("nodeData")
+        _base_height(context), context.get("nodeData")
     ),
     "obs-base-lin-vel": lambda context: transform_vector(
-        _base_linear_velocity(context["model"], context["data"], context.get("nodeData")),
-        context.get("nodeData"),
+        _base_linear_velocity(context), context.get("nodeData")
     ),
     "obs-base-ang-vel": lambda context: transform_vector(
-        _base_angular_velocity(context["model"], context["data"], context.get("nodeData")),
-        context.get("nodeData"),
+        _base_angular_velocity(context), context.get("nodeData")
     ),
     "obs-projected-gravity": lambda context: transform_vector(
-        projected_gravity_from_quaternion(
-            _projected_gravity_quaternion(
-                context["model"],
-                context["data"],
-                context.get("nodeData"),
-                context.get("namePrefix", ""),
-            )
-        ),
+        projected_gravity_from_quaternion(_projected_gravity_quaternion(context)),
         context.get("nodeData"),
     ),
     "obs-imu": lambda context: transform_vector(
@@ -474,9 +463,7 @@ _OBSERVATION_READERS = {
     ),
     "obs-constant": lambda context: constant_vector(context.get("nodeData")),
     "obs-commands": lambda context: _command_vector(
-        context.get("nodeData"),
-        context.get("nodeId"),
-        {"model": context["model"], "data": context["data"]},
+        context.get("nodeData"), context.get("nodeId"), context,
     ),
     "obs-actions": _actions_vector,
     "obs-mujoco-query": lambda context: transform_vector(
