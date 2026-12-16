@@ -360,7 +360,7 @@ def create_release_zip(project: LoadedProject) -> bytes:
     if plan is None:
         raise BotLabError(
             "Project archive carries no compiled plan (no compiled.json): this project runs "
-            "live Python (Signal.action(modify=...), a compute() node or a custom "
+            "live Python (scene effects, Signal.action(modify=...), a compute() node or a custom "
             "Controller.step()), which the embed runtime cannot execute. `botlab build` writes "
             "its project archive for the BotLab editor; a site needs a plan."
         )

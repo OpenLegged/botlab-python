@@ -60,6 +60,13 @@ class Hold(Controller):
         self._sim = sim
 
     def step(self, observation, frame):
+        assert len(observation["qpos"]) == 16 and len(observation["qvel"]) == 14
+        assert observation["qpos"] == observation["scene_qpos"]
+        assert observation["qvel"] == observation["scene_qvel"]
+        index = 0 if self.robot is first else 1
+        assert observation["robot_qpos"] == observation["qpos"][index * 8 : (index + 1) * 8]
+        assert observation["robot_qvel"] == observation["qvel"][index * 7 : (index + 1) * 7]
+        assert self.robot.observe() == observation
         if frame.index == 10:
             self._sim.request_reset("probe reset")
         return self.robot.position_pd(

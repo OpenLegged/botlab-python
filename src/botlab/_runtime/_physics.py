@@ -523,27 +523,23 @@ class MujocoPhysics:
         base = scope["qpos_start"]
         base_vel = scope["qvel_start"]
         actuator_force = np.asarray(self.data.actuator_force, dtype=np.float64)
+        qpos = np.asarray(self.data.qpos, dtype=np.float64).tolist()
+        qvel = np.asarray(self.data.qvel, dtype=np.float64).tolist()
+        robot_qpos = qpos[base : qpos_offset + dimension]
+        robot_qvel = qvel[base_vel : qvel_offset + dimension]
         result = {
-            "qpos": np.asarray(self.data.qpos, dtype=np.float64).tolist(),
-            "qvel": np.asarray(self.data.qvel, dtype=np.float64).tolist(),
-            "joint_position": np.asarray(
-                self.data.qpos[qpos_offset : qpos_offset + dimension],
-                dtype=np.float64,
-            ).tolist(),
-            "joint_velocity": np.asarray(
-                self.data.qvel[qvel_offset : qvel_offset + dimension],
-                dtype=np.float64,
-            ).tolist(),
+            "qpos": qpos,
+            "qvel": qvel,
+            "scene_qpos": qpos,
+            "scene_qvel": qvel,
+            "robot_qpos": robot_qpos,
+            "robot_qvel": robot_qvel,
+            "joint_position": qpos[qpos_offset : qpos_offset + dimension],
+            "joint_velocity": qvel[qvel_offset : qvel_offset + dimension],
             "joint_torque": actuator_force[actuator_start : actuator_start + dimension].tolist(),
-            "base_position": np.asarray(
-                self.data.qpos[base : base + 3], dtype=np.float64
-            ).tolist(),
-            "base_quaternion": np.asarray(
-                self.data.qpos[base + 3 : base + 7], dtype=np.float64
-            ).tolist(),
-            "base_velocity": np.asarray(
-                self.data.qvel[base_vel : base_vel + 6], dtype=np.float64
-            ).tolist(),
+            "base_position": robot_qpos[:3],
+            "base_quaternion": robot_qpos[3:7],
+            "base_velocity": robot_qvel[:6],
         }
         if bindings:
             # Robot.bind_observations(...) fields: sampled like the browser's

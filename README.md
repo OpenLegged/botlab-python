@@ -237,13 +237,37 @@ inside the project; missing files, cycles and dependencies escaping the project
 are reported before packaging. Native model transforms preserve that dependency
 layout, so terrain meshes do not need to be copied beneath the robot directory.
 
+## Control Plan v1 and robot observations
+
+`botlab build ./project --control-plan ./project/control-plan.json` writes a
+standalone graph document for a compatible runtime such as OMO. Include
+`--out ./project/project.botlab.zip` to also write a source archive. Build
+only trusted projects. The compiler runs their Python declarations.
+
+The JSON contains the resolved `manifest` and `compiledController`. The latter
+carries the graph version, engine ABI, required node types and `projectDigest`.
+Deploy the plan with its original text files and resources. The digest binds
+the manifest and source text. Transport integrity must cover the whole archive,
+including the plan and binary assets. The reserved root file `control-plan.json`
+is excluded from compilation inputs. Rebuild it after edits.
+
+A scene callback, `compute()`, action modifier or custom controller requires
+a live Python host. Export the source project for these cases. Static export
+fails when a callback would be lost.
+
+In a controller snapshot, `qpos` and `qvel` retain their scene-wide meaning.
+Use `scene_qpos` and `scene_qvel` to request it explicitly. The corresponding
+`robot_qpos` and `robot_qvel` select the current robot's root and joints.
+Use `joint_position` and `joint_velocity` for actuated joints alone. Signal
+graph indices supplied to `Robot.qpos()` and `Robot.qvel()` remain robot-local.
+
 ## Standalone site (`botlab build --site <dir>`)
 
 `botlab build --site docs/demo` writes a directory you can push to any static
 host — GitHub Pages included — around the `release.zip` the embed player
 fetches: the project archive (`project.botlab.zip`, exactly as `botlab build`
-writes it) plus its `compiled.json` as a root entry — the only place the
-compiled plan is written:
+writes it) plus its `compiled.json` as a root entry. The JSON matches the
+standalone Control Plan export.
 
 ```text
 docs/demo/

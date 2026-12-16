@@ -217,8 +217,9 @@ def test_bind_observations_validates_and_records_offline(clean_state):
                  "data": {"query": "sensor.data", "target": "load", "length": 6, "dim": 6}},
     }}
     # A bound field never shadows a built-in one, and is bound once.
-    with pytest.raises(ValueError, match="bind_observations invalid or reserved field 'qpos'"):
-        robot.bind_observations(qpos=robot.qpos([0, 1, 2]))
+    for field in ("qpos", "qvel", "scene_qpos", "scene_qvel", "robot_qpos", "robot_qvel"):
+        with pytest.raises(ValueError, match=f"bind_observations invalid or reserved field '{field}'"):
+            robot.bind_observations(**{field: robot.mujoco("qpos", 3)})
     with pytest.raises(ValueError, match="bind_observations invalid or reserved field ' padded '"):
         robot.bind_observations(**{" padded ": robot.mujoco("qpos", 3)})
     with pytest.raises(BotLabError, match='Invalid or duplicate observation name "tool"'):

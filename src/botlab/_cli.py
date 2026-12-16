@@ -165,14 +165,28 @@ def _cmd_build(args: argparse.Namespace) -> int:
     """Write the project archive (``project.botlab.zip``) locally, no upload.
 
     ``--site`` additionally assembles the static site around the site's own
-    ``release.zip`` — the project archive plus its ``compiled.json``, the only
-    artifact that carries the plan. Like the editor's save, the archive carries
+    ``release.zip``. ``--control-plan`` emits the same static manifest and
+    graph for a runtime. Like the editor's save, the archive carries
     the project identity file; it is minted here when the project has none.
     """
     project_dir = Path(args.project_dir or ".").resolve()
     ensure_project_identity(project_dir)
     project = load_project(project_dir)
     package = create_project_archive(project)
+    if args.control_plan:
+        from ._control_plan import export_control_plan
+        from ._project import PLAN_FILE
+
+        target = Path(args.control_plan).expanduser().resolve()
+        if target.is_relative_to(project_dir) and target != project_dir / PLAN_FILE:
+            raise BotLabError(f"Inside a project the control plan must be written to {PLAN_FILE}")
+        if args.out and Path(args.out).resolve() == target:
+            raise BotLabError("--out and --control-plan require different paths")
+        payload = export_control_plan(project)
+        target.write_bytes(payload)
+        print(f"[botlab] wrote {target} ({len(payload)} bytes)")
+        if not args.out and not args.site:
+            return 0
     if args.site:
         from ._site import build_site_directory
 
@@ -500,6 +514,11 @@ def build_parser() -> argparse.ArgumentParser:
         "the site's release.zip (the project archive plus compiled.json; serve it "
         "as-is, e.g. on GitHub Pages); without --out no separate project.botlab.zip "
         "is written",
+    )
+    build.add_argument(
+        "--control-plan", metavar="PATH",
+        help="write the static controller and manifest to PATH (control-plan.json inside the project). "
+        "Resources remain separate. Use --out to write the project archive too.",
     )
     build.set_defaults(func=_cmd_build)
 

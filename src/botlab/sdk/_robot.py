@@ -83,7 +83,8 @@ def _reusable_pd_vector(values, size):
 
 # observe() 的基础字段：bind_observations 的具名字段不得覆盖它们。
 _RESERVED_OBSERVATIONS = frozenset({
-    "qpos", "qvel", "joint_position", "joint_velocity", "joint_torque",
+    "qpos", "qvel", "scene_qpos", "scene_qvel", "robot_qpos", "robot_qvel",
+    "joint_position", "joint_velocity", "joint_torque",
     "base_position", "base_quaternion", "base_velocity",
     "__proto__", "constructor", "prototype",
 })
@@ -136,6 +137,11 @@ class Robot:
         botlab_host.registerObservations(self.id, bindings)
 
     def observe(self):
+        """Read one snapshot. qpos/qvel alias the complete scene_qpos/scene_qvel.
+
+        robot_qpos/robot_qvel start at this robot's root and stop after its joints.
+        The Signal methods qpos(indices) and qvel(indices) also use robot-local indices.
+        """
         return _host_snapshot(botlab_host.observe(self.id))
 
     def action_dimension(self):
