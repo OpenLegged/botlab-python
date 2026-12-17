@@ -43,7 +43,8 @@ from botlab.hil.wsstream import WebSocketStream, connect_gateway
 pytest.importorskip("websockets")
 from websockets.exceptions import ConnectionClosed  # noqa: E402
 from websockets.sync.client import connect as ws_connect  # noqa: E402
-from websockets.sync.server import serve as ws_serve  # noqa: E402
+
+from botlab._websocket import serve as ws_serve  # noqa: E402
 
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
@@ -53,10 +54,8 @@ LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameter
 
 
 def test_server_shutdown_releases_wakeup_pipe():
-    from botlab._websocket import serve
-
     direct = {"proxy": None} if "proxy" in inspect.signature(ws_connect).parameters else {}
-    with serve(lambda ws: None, "127.0.0.1", 0) as server:
+    with ws_serve(lambda ws: None, "127.0.0.1", 0) as server:
         handles = [getattr(server, name, None) for name in ("shutdown_watcher", "shutdown_notifier")]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
