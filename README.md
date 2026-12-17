@@ -67,10 +67,17 @@ policy-specific behavior.
 
 ## Hardware-in-the-loop
 
+For BotLab's **Add device** workflow and full controller deployment, follow the
+[OMO board guide](https://github.com/OpenLegged/onboard-magic-os/blob/1c9f7b2c093f0c467c70e060c6923e242de986a1/docs/hil-assistant.en.md).
+One OMO service handles both SSH forwarding and a direct LAN or USB network
+connection. Use the installation command from your version of BotLab.
+
+### Standalone model inference
+
 Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
 BotLab can inspect a clean system, help configure a supported network interface,
 and install its Agent plus matching Linux inference dependencies. The board needs
-a booted Linux system, Python 3.10+ and reachable SSH; it does not need BotLab,
+a booted Linux system, Python 3.8+ and reachable SSH; it does not need BotLab,
 robot-specific programs, pip or Internet access preinstalled. New SSH host keys
 require explicit verification; passwords are transient.
 
@@ -86,10 +93,10 @@ target manager keeps multiple projects and versions under `~/botlab/projects/`; 
 at a time. The CLI also supports `botlab target discover/add/inspect/provision`,
 `botlab deploy --target <name>`, and `botlab run --hil <name>`.
 
-This unreleased implementation uses ONNX Runtime CPU on compatible Linux
-ARM64/x86_64 targets over verified SSH forwarding. It is model-service HIL, not
-full-controller deployment or hard real-time scheduling. RDK X5 is an example;
-BPU/MCU support and per-project dependency environments are not implemented.
+The standalone Agent runs ONNX Runtime CPU on compatible Linux ARM64/x86_64
+targets over verified SSH forwarding. It serves model inference while the host
+runs the controller. Existing scripts can keep using `botlab-agent` and
+`botlab-hil-gateway`. OMO embeds the SDK and manages its own board service.
 Install the matching SDK and browser runtime. See the [HIL guide](docs/hil.md)
 for first connection, CLI commands, deployment layout and current limits.
 
@@ -237,13 +244,37 @@ inside the project; missing files, cycles and dependencies escaping the project
 are reported before packaging. Native model transforms preserve that dependency
 layout, so terrain meshes do not need to be copied beneath the robot directory.
 
+## Control Plan v1 and robot observations
+
+`botlab build ./project --control-plan ./project/control-plan.json` writes a
+standalone graph document for a compatible runtime such as OMO. Include
+`--out ./project/project.botlab.zip` to also write a source archive. Build
+only trusted projects. The compiler runs their Python declarations.
+
+The JSON contains the resolved `manifest` and `compiledController`. The latter
+carries the graph version, engine ABI, required node types and `projectDigest`.
+Deploy the plan with its original text files and resources. The digest binds
+the manifest and source text. Transport integrity must cover the whole archive,
+including the plan and binary assets. The reserved root file `control-plan.json`
+is excluded from compilation inputs. Rebuild it after edits.
+
+A scene callback, `compute()`, action modifier or custom controller requires
+a live Python host. Export the source project for these cases. Static export
+fails when a callback would be lost.
+
+In a controller snapshot, `qpos` and `qvel` retain their scene-wide meaning.
+Use `scene_qpos` and `scene_qvel` to request it explicitly. The corresponding
+`robot_qpos` and `robot_qvel` select the current robot's root and joints.
+Use `joint_position` and `joint_velocity` for actuated joints alone. Signal
+graph indices supplied to `Robot.qpos()` and `Robot.qvel()` remain robot-local.
+
 ## Standalone site (`botlab build --site <dir>`)
 
 `botlab build --site docs/demo` writes a directory you can push to any static
 host — GitHub Pages included — around the `release.zip` the embed player
 fetches: the project archive (`project.botlab.zip`, exactly as `botlab build`
-writes it) plus its `compiled.json` as a root entry — the only place the
-compiled plan is written:
+writes it) plus its `compiled.json` as a root entry. The JSON matches the
+standalone Control Plan export.
 
 ```text
 docs/demo/
@@ -393,6 +424,12 @@ report has no `robots` key and is exactly the documented layout.
   mistakes.
 - [Error guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/error-guide.md)
   — error messages, causes, and fixes.
+- [Embedding and extension points](https://github.com/OpenLegged/botlab-python/blob/main/docs/embedding.md)
+  (Chinese) — driving a compiled controller from another physics owner
+  (`ControllerInput` / `ControllerOutput` / `LocalRuntimeSession.compute_control`),
+  session introspection, scene-event receivers, inference observers, the
+  substep executor limiter, the versioned plan description and the plan-kernel
+  injection point, passive robots, and the HIL store/gateway extension points.
 - [ONNX export guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
 - The same documents ship inside the wheel as `botlab/docs/`, so local AI
@@ -543,6 +580,11 @@ match; ordinary or malformed JSON remains a project input. Updating a generated
 result therefore does not change the compiled project or add it to the archive.
 
 ## Development
+
+Python 3.8 or newer. The sources are kept importable on the floor version:
+`tests/test_python_310_compatibility.py` parses every packaged module with the
+3.8 grammar and refuses unguarded 3.11+ standard-library names, and CI runs
+the suite on 3.10 as well.
 
 ```bash
 uv venv

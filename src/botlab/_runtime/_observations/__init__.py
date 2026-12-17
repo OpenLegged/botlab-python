@@ -77,17 +77,16 @@ Requires the runtime extras (``numpy``, ``mujoco``).
 """
 
 import math
+from collections.abc import Mapping
 
 import numpy as np
 
 try:
     import mujoco
 except ImportError as _error:  # pragma: no cover - environment guard
-    raise ImportError(
-        "[_observations] the native observation layer requires the mujoco "
-        'runtime extra (pip install '
-        '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
-    ) from _error
+    from .._deps import RUNTIME_INSTALL_HINT
+
+    raise ImportError(f"The native observation layer requires mujoco. {RUNTIME_INSTALL_HINT}") from _error
 
 # Names this package dispatches through, pulled from the submodules. The
 # redundant ``as`` aliases are deliberate re-exports of names that other modules
@@ -204,10 +203,13 @@ class ObservationProcessor:
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._camera_node_id = None
+        # obs-constant: the declared values, parsed once at the first fill.
+        self._constant = None
 
     def init(self, config, input_dims=None):
         config = config or {}
         self._camera_node_id = None
+        self._constant = None
         output_dims = config.get("outputDims")
         if isinstance(output_dims, (list, tuple, np.ndarray)):
             buffers = []
@@ -245,7 +247,7 @@ class ObservationProcessor:
             self.output_buffers[0] = np.zeros(int(math.floor(value)), dtype=np.float32)
 
     def set_data(self, data):
-        self._set_output_data(0, data)
+        self.set_output_data(0, data)
 
     def reset(self):
         """Controller reset hook: re-anchor the camera noise stream."""
@@ -255,12 +257,13 @@ class ObservationProcessor:
     def set_data_all(self, outputs):
         self.output_buffers = [None] * len(outputs)
         for slot, data in enumerate(outputs):
-            self._set_output_data(slot, data)
+            self.set_output_data(slot, data)
 
     def compute(self, inputs=None):
         """Data is updated via set_data externally (no-op, like the TS class)."""
 
-    def _set_output_data(self, slot, data):
+    def set_output_data(self, slot, data):
+        """Write ``data`` into output slot ``slot`` (zero-copy for float32)."""
         array = np.asarray(data)
         if array.dtype == np.float32:
             # Keep the exact buffer object for the common 1-D case so
@@ -277,6 +280,19 @@ class ObservationProcessor:
                 self.output_buffers.append(None)
             self.output_buffers[slot] = np.zeros(len(values), dtype=np.float32)
         self.output_buffers[slot][:] = values
+
+    #: Internal alias kept for existing callers.
+    _set_output_data = set_output_data
+
+
+# The unwrapped accessors, captured before anyone installs wrapped class
+# methods: a fast filler may keep the zero-copy float32 aliasing of set_data
+# while checking that the processor still runs the original implementation.
+_SET_DATA = ObservationProcessor.set_data
+_SET_OUTPUT_DATA = ObservationProcessor.set_output_data
+#: Public names of the unwrapped accessors for external fillers.
+SET_DATA = _SET_DATA
+SET_OUTPUT_DATA = _SET_OUTPUT_DATA
 
 
 # Every obs-* node type of SimulationEngine.ts's ProcessorRegistry (the
@@ -348,10 +364,8 @@ def _raw_state_end(node_data, start, source, label):
 
 
 def _imu_vector(context):
-    quat = _root_quaternion(context["model"], context["data"], context.get("nodeData"))
-    ang_vel = _base_angular_velocity(
-        context["model"], context["data"], context.get("nodeData")
-    )
+    quat = _root_quaternion(context)
+    ang_vel = _base_angular_velocity(context)
     return np.concatenate([quat, ang_vel]).astype(np.float32)
 
 
@@ -416,7 +430,7 @@ def _read_qvel(context):
 
 def _read_dof_pos(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data)
+    start = context.get("qposOffset", 0) + _root_qpos_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qpos,
@@ -430,7 +444,7 @@ def _read_dof_pos(context):
 
 def _read_dof_vel(context):
     model, data, node_data = context["model"], context["data"], context.get("nodeData")
-    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data)
+    start = context.get("qvelOffset", 0) + _root_qvel_offset(model, data, context)
     return transform_vector(
         _float32_slice(
             data.qvel,
@@ -448,25 +462,16 @@ _OBSERVATION_READERS = {
     "obs-dof-pos": _read_dof_pos,
     "obs-dof-vel": _read_dof_vel,
     "obs-base-height": lambda context: transform_vector(
-        _base_height(context["model"], context["data"]), context.get("nodeData")
+        _base_height(context), context.get("nodeData")
     ),
     "obs-base-lin-vel": lambda context: transform_vector(
-        _base_linear_velocity(context["model"], context["data"], context.get("nodeData")),
-        context.get("nodeData"),
+        _base_linear_velocity(context), context.get("nodeData")
     ),
     "obs-base-ang-vel": lambda context: transform_vector(
-        _base_angular_velocity(context["model"], context["data"], context.get("nodeData")),
-        context.get("nodeData"),
+        _base_angular_velocity(context), context.get("nodeData")
     ),
     "obs-projected-gravity": lambda context: transform_vector(
-        projected_gravity_from_quaternion(
-            _projected_gravity_quaternion(
-                context["model"],
-                context["data"],
-                context.get("nodeData"),
-                context.get("namePrefix", ""),
-            )
-        ),
+        projected_gravity_from_quaternion(_projected_gravity_quaternion(context)),
         context.get("nodeData"),
     ),
     "obs-imu": lambda context: transform_vector(
@@ -474,9 +479,7 @@ _OBSERVATION_READERS = {
     ),
     "obs-constant": lambda context: constant_vector(context.get("nodeData")),
     "obs-commands": lambda context: _command_vector(
-        context.get("nodeData"),
-        context.get("nodeId"),
-        {"model": context["model"], "data": context["data"]},
+        context.get("nodeData"), context.get("nodeId"), context,
     ),
     "obs-actions": _actions_vector,
     "obs-mujoco-query": lambda context: transform_vector(
@@ -629,8 +632,11 @@ def fill_observation(binding, context):
 
     ``binding``: ``{"nodeId", "type", "data", "processor", "qposOffset",
     "qvelOffset", "namePrefix"}`` (same shape as the engine's observation
-    bindings). ``context``: ``{"model", "data", "last_action", "parameters",
-    "height_scan", "camera_frames", "ray_scan", "sensor_samples"}`` —
+    bindings; a controller group's also carry ``owner``, the robot whose plan
+    compiled the node). ``context``: ``{"model", "data", "last_action",
+    "parameters", "height_scan", "camera_frames", "ray_scan",
+    "sensor_samples"}`` — ``last_action`` is one action, or ``{robot_id:
+    action}`` for a group (an ``obs-actions`` node then reads its owner's) —
     ``height_scan``/``camera_frames`` are callables taking the node data spec
     (bind ``model``/``data`` with ``functools.partial``), invoked only for the
     matching node types; ``ray_scan``/``sensor_samples`` take the binding and
@@ -642,6 +648,15 @@ def fill_observation(binding, context):
     node_id = binding["nodeId"]
     node_type = binding["type"]
     processor = binding["processor"]
+
+    if node_type == "obs-constant" and isinstance(processor, ObservationProcessor):
+        # The binding owns the values: parse the declaration once. A replay may
+        # still replace them with its own sample through set_data.
+        if processor._constant is None:
+            processor._constant = constant_vector(binding["data"])
+        # Downstream processors can retain or alias their input.
+        processor.set_data(processor._constant.copy())
+        return
 
     if node_type == CAMERA_OBSERVATION_NODE_TYPE:
         camera_frames = context.get("camera_frames")
@@ -714,6 +729,11 @@ def fill_observation(binding, context):
     if node_type == "obs-commands":
         _write_command_parameters(binding["data"], context)
 
+    previous = context.get("last_action")
+    if node_type == "obs-actions" and binding.get("owner") and isinstance(previous, Mapping):
+        # A controller group's snapshot carries one action per robot: a node
+        # reads the action of the robot whose plan compiled it.
+        previous = previous[binding["owner"]]
     values = get_mujoco_observation(
         node_type,
         {
@@ -721,7 +741,7 @@ def fill_observation(binding, context):
             "model": context["model"],
             "data": context["data"],
             "nodeData": binding.get("data"),
-            "lastAction": context.get("last_action"),
+            "lastAction": previous,
             "qposOffset": binding.get("qposOffset", 0),
             "qvelOffset": binding.get("qvelOffset", 0),
             "snapshot": context.get("snapshot"),

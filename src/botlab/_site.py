@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ._browser_runtime import ensure_browser_runtime
+from ._compat import is_relative_to
 from ._errors import BotLabError
 from ._project import python_release_project_digest
 from ._release import (
@@ -591,7 +592,7 @@ def _contained_file(root: Path, relative: str, label: str) -> Path:
     if not _is_safe_site_path(relative):
         raise BotLabError(f'{label} is unsafe: "{relative}".')
     resolved = (root / relative).resolve()
-    if not resolved.is_relative_to(root.resolve()):
+    if not is_relative_to(resolved, root.resolve()):
         raise BotLabError(f'{label} escapes its root: "{relative}".')
     return resolved
 

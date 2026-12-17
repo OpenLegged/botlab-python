@@ -156,14 +156,12 @@ def _resolve_entity_index(model, kind, count, raw_target, name_prefix=""):
     # an extra robot to `<prefix><name>`; an unprefixed name remains an
     # explicit scene-global escape.
     candidates = [f"{name_prefix}{target}", target] if name_prefix else [target]
-    found = {}
-    for index in range(count):
-        name = mujoco.mj_id2name(model, obj_type, index) or ""
-        if name in candidates and name not in found:
-            found[name] = index
     for candidate in candidates:
-        if candidate in found:
-            return found[candidate]
+        if "\x00" in candidate:
+            continue  # MuJoCo names cannot hold NUL; never hand one to the lookup.
+        index = mujoco.mj_name2id(model, obj_type, candidate)
+        if 0 <= index < count:
+            return index
     suffix = f' (robot namespace "{name_prefix}")' if name_prefix else ""
     raise _error("mujocoAccessRegistry", f'{kind} "{target}" was not found{suffix}')
 
@@ -199,7 +197,9 @@ def _next_address(addresses, current, total):
 
 
 def _data_field(model, data, field):
-    if field in _DERIVED_FIELDS:
+    if field in _DERIVED_FIELDS and not hasattr(data, field):
+        # A replay or device path may hand over a state that already carries
+        # the derived fields; only derive them when they are missing.
         return _derived_body_velocities(model, data)[field]
     try:
         return getattr(data, field)

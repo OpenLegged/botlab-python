@@ -658,3 +658,33 @@ def test_localized_parameter_labels():
 def test_invalid_localized_parameter_labels(label, message):
     with pytest.raises(BotLabError, match=message):
         _host._declared_parameter("speed", {"default": 0, "label": label})
+
+
+def test_passive_robot_declares_zero_action_dimension(session):
+    # actionDimension 0 is a passive robot (pythonDeclaredProject.ts): it is
+    # declared and observed, but owns no actuator slot.
+    session.declare_resource(
+        "robot", "Prop", "assets/prop/scene.xml", None, None,
+        {"actionDimension": 0, "jointQposOffset": 7, "jointQvelOffset": 6},
+    )
+    assert _host.actionDimension("Prop") == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("actionDimension", -1), ("actionDimension", True), ("actionDimension", 1.5),
+    ("jointQposOffset", -1), ("jointQvelOffset", -6),
+])
+def test_robot_config_rejects_negative_and_non_integer_values(session, field, value):
+    with pytest.raises(BotLabError, match=f"{field}"):
+        session.declare_resource(
+            "robot", "Robot", "assets/robot/scene.xml", None, None,
+            {"actionDimension": 1, "jointQposOffset": 7, "jointQvelOffset": 6, field: value},
+        )
+
+
+def test_zero_action_dimension_error_names_the_passive_case(session):
+    with pytest.raises(BotLabError, match="non-negative integer actionDimension \\(0 for a passive robot\\)"):
+        session.declare_resource(
+            "robot", "Robot", "assets/robot/scene.xml", None, None,
+            {"actionDimension": -2, "jointQposOffset": 7, "jointQvelOffset": 6},
+        )

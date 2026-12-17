@@ -23,6 +23,12 @@ from . import _host
 # already installed.
 sys.modules.setdefault("botlab_host", _host)
 
+# One control step of a project's controller, computed from a snapshot the
+# caller supplies: the second public surface next to open_headless, for
+# drivers that own the physics themselves (hardware, replay, remote simulation).
+from . import sdk  # noqa: E402
+from ._control import PD_COLUMNS, ControllerInput, ControllerOutput, ObservationFrame  # noqa: E402
+
 # Headless verification lives outside the SDK: it adapts the runner's
 # assembly (_runtime/run.py) into a step-by-step public API.
 from ._headless import HeadlessRun, StepRecord, load_motion, open_headless  # noqa: E402
@@ -115,15 +121,22 @@ from .sdk import (  # noqa: E402
     waypoint_tracking,
     where,
 )
+from .sdk._config import _parse_restricted_yaml as parse_restricted_yaml  # noqa: E402
+
+# Keep the native parser available by name without extending the browser SDK export list.
+sdk.parse_restricted_yaml = parse_restricted_yaml
 
 __all__ = [
     "Controller",
+    "ControllerInput",
+    "ControllerOutput",
     "Frame",
     "HeadlessRun",
     "HistoryBuffer",
     "Model",
     "Motion",
     "OutputChannel",
+    "PD_COLUMNS",
     "Parameters",
     "PolicyController",
     "PositionController",
@@ -171,6 +184,8 @@ __all__ = [
     "normalize",
     "observe",
     "observation_profile",
+    "ObservationFrame",
+    "parse_restricted_yaml",
     "one_hot",
     "one_hot_index",
     "open_headless",

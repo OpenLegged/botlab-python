@@ -130,7 +130,7 @@ def simulate(*, initial_mode=None, seconds=10, speed=0, switches=None, hold_keys
             mode = run.session._executor.get_processor("mode-switch")
             modes.append(int(mode.output_buffers[0][0]))
         _command_input.set_pressed_keys(())
-        gains = run.session._control_payload()[1]
+        gains = run.session.control_payload()[1]
         copied = {"kp": np.array(gains["kps"], copy=True), "kd": np.array(gains["kds"], copy=True)}
     finally:
         run.close()

@@ -42,6 +42,7 @@ import math
 import mujoco
 import numpy as np
 
+from ..._compat import zip
 from ._values import _error, _number
 
 RAY_SCAN_NODE_TYPE = "obs-ray-scan"

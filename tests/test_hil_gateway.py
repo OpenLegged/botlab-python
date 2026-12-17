@@ -9,31 +9,68 @@ project's control_hz) is measured on real hardware via `botlab target bench`.
 from __future__ import annotations
 
 import base64
+import errno
+import gc
 import hashlib
+import inspect
 import json
+import os
 import struct
 import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from botlab.hil import protocol
 from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway
 from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
-from botlab.hil.protocol import LEASE_RELEASE_CLOSE_CODE, HilError, gateway_endpoint, receive, send
+from botlab.hil.protocol import (
+    LEASE_RELEASE_CLOSE_CODE,
+    HilError,
+    decode_tensors,
+    encode_tensors,
+    gateway_endpoint,
+    receive,
+    send,
+)
 from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
 pytest.importorskip("websockets")
 from websockets.exceptions import ConnectionClosed  # noqa: E402
 from websockets.sync.client import connect as ws_connect  # noqa: E402
-from websockets.sync.server import serve as ws_serve  # noqa: E402
+
+from botlab._websocket import serve as ws_serve  # noqa: E402
 
 TOKEN = "gateway-test-token"
 DEVICE = "bench-board"
+# websockets 17.1+ gates the historical connect (a plain connection object)
+# behind legacy=True; 16.x, the Python 3.10 line, has only that behavior.
+LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameters else {}
+
+
+def test_server_shutdown_releases_wakeup_pipe():
+    direct = {"proxy": None} if "proxy" in inspect.signature(ws_connect).parameters else {}
+    with ws_serve(lambda ws: None, "127.0.0.1", 0) as server:
+        handles = [getattr(server, name, None) for name in ("shutdown_watcher", "shutdown_notifier")]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        with ws_connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}", **direct):
+            pass
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    del server
+    gc.collect()
+    for handle in handles:
+        if isinstance(handle, int):  # POSIX pipe in websockets 13.1 and 16.x
+            with pytest.raises(OSError) as error:
+                os.fstat(handle)
+            assert error.value.errno == errno.EBADF
 
 
 class EchoBackend:
@@ -47,21 +84,30 @@ class EchoBackend:
         return object(), spec, spec
 
     def infer(self, handle, inputs):
-        return {name: {"dtype": "float32", "shape": v["shape"],
-                       "data": [value * 2 for value in v["data"]]}
-                for name, v in inputs.items()}
+        return {name: value * 2 for name, value in inputs.items()}
 
     def close(self, handle):
         pass
+
+
+class BoardAgent(AgentState):
+    """Like OMO, intercept requests before delegating with the original signature."""
+
+    def dispatch(self, owner, request):
+        reply = super().dispatch(owner, request)
+        if request.get("op") == "infer":
+            reply["board_handled"] = True
+        return reply
 
 
 class AgentThread:
     """Resident board agent mirroring `botlab-agent connect`: one AgentState,
     redialing the gateway whenever a lease terminates or the link drops."""
 
-    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN):
+    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN,
+                 *, state_type=AgentState):
         self.endpoint, self.device, self.token = endpoint, device, token
-        self.state = AgentState(models_dir, EchoBackend())
+        self.state = state_type(models_dir, EchoBackend())
         self.stop = threading.Event()
         self.stream = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -119,8 +165,10 @@ def wait_replaced(server_gateway: Gateway, previous, device: str = DEVICE) -> No
 
 
 @pytest.fixture
-def gateway():
-    server_gateway = Gateway(TOKEN)
+def gateway(request, tmp_path, monkeypatch):
+    timing = getattr(request, "param", False)
+    monkeypatch.setattr(protocol, "TIMING", timing)
+    server_gateway = Gateway(TOKEN, timing_path=str(tmp_path / "relay.jsonl") if timing else None)
     server = ws_serve(server_gateway.handler, "127.0.0.1", 0,
                       max_size=64 * 1024 * 1024, ping_interval=5, ping_timeout=5)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -128,15 +176,18 @@ def gateway():
     yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", server_gateway
     server.shutdown()
     thread.join(timeout=5)
+    with server_gateway.timing_lock:
+        server_gateway._stop_timing()
 
 
 @pytest.fixture
-def board(tmp_path, monkeypatch, gateway):
+def board(request, tmp_path, monkeypatch, gateway):
     """Registered device plus a gateway target the HilHost can connect to."""
     endpoint, server_gateway = gateway
     monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
-    agent = AgentThread(endpoint, DEVICE, tmp_path / "models")
+    agent = AgentThread(endpoint, DEVICE, tmp_path / "models",
+                        state_type=getattr(request, "param", AgentState))
     wait_registered(server_gateway)
     save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
                  "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
@@ -163,7 +214,7 @@ def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketSt
     return WebSocketStream(ws_connect(
         f"{endpoint}/device/{device}",
         additional_headers=[("Authorization", f"Bearer {token}")],
-        open_timeout=5, max_size=64 * 1024 * 1024, legacy=True))
+        open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY))
 
 
 def test_gateway_end_to_end(board, tmp_path):
@@ -221,7 +272,7 @@ def dial_agent(endpoint: str, device: str = DEVICE):
     """Board-side channel with header auth, mirroring `botlab-agent connect`."""
     return ws_connect(f"{endpoint}/agent/{device}",
                       additional_headers=[("Authorization", f"Bearer {TOKEN}")],
-                      open_timeout=5, max_size=64 * 1024 * 1024, legacy=True)
+                      open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY)
 
 
 class AgentReplies:
@@ -249,7 +300,7 @@ class AgentReplies:
                 if not isinstance(message, bytes):
                     self.done.set()
                     return
-                payload = json.dumps({"ok": True, "version": 1}).encode()
+                payload = json.dumps({"ok": True, "version": 2}).encode()
                 raw.send(struct.pack("!I", len(payload)) + payload)
 
         threading.Thread(target=run, daemon=True).start()
@@ -323,7 +374,7 @@ def test_wsstream_records_gateway_close_code():
         thread.start()
         stream = WebSocketStream(ws_connect(
             f"ws://127.0.0.1:{server.socket.getsockname()[1]}",
-            open_timeout=5, legacy=True))
+            open_timeout=5, **LEGACY))
         try:
             with pytest.raises(OSError):
                 stream.recv(1)
@@ -352,7 +403,7 @@ def dial_unauthenticated(endpoint: str, device: str = DEVICE):
     """Browser-shaped dial: no Authorization header can be set on a WebSocket
     handshake, so the credential must travel in a leading text frame."""
     return ws_connect(f"{endpoint}/device/{device}", open_timeout=5,
-                      max_size=64 * 1024 * 1024, legacy=True)
+                      max_size=64 * 1024 * 1024, **LEGACY)
 
 
 def expect_close(raw) -> tuple[int, str]:
@@ -363,10 +414,12 @@ def expect_close(raw) -> tuple[int, str]:
     return close.code, close.reason
 
 
-def test_gateway_text_frame_auth(board, gateway):
+@pytest.mark.parametrize("board", [AgentState, BoardAgent], indirect=True)
+@pytest.mark.parametrize("gateway", [False, True], indirect=True, ids=["default", "timing"])
+def test_gateway_text_frame_auth(board, gateway, tmp_path):
     """The browser coordinator authenticates with one gateway-auth text frame,
     then runs the full device-chain flow unchanged."""
-    endpoint, _ = gateway
+    endpoint, relay = gateway
     raw = dial_unauthenticated(endpoint)
     raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
     stream = WebSocketStream(raw)
@@ -379,10 +432,29 @@ def test_gateway_text_frame_auth(board, gateway):
         digest = hashlib.sha256(content).hexdigest()
         send(stream, {"op": "load", "session": session, "sha256": digest,
                       "data": base64.b64encode(content).decode()})
-        assert receive(stream)["ok"] is True
+        loaded = receive(stream)
+        assert loaded["ok"] is True
+        descriptors, sections = encode_tensors(
+            {"x": np.array([1.0, 2.5], dtype=np.float32)}, loaded["inputs"])
         send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
-        assert receive(stream)["outputs"]["x"]["data"] == [2.0, 5.0]
+                      "inputs": descriptors}, sections=sections)
+        reply = receive(stream)
+        assert reply["ok"], reply.get("error")
+        if isinstance(board.state, BoardAgent):
+            assert reply["board_handled"] is True
+        outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
+        assert outputs["x"].tolist() == [2.0, 5.0]
+        log = tmp_path / "relay.jsonl"
+        if protocol.TIMING:
+            for key in ("validate_in_ms", "validate_out_ms", "ipc_ms", "encode_ms", "decode_ms"):
+                assert reply["timing"][key] >= 0
+            with relay.timing_lock:
+                records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert {record["dir"] for record in records} == {"up", "down"}
+            assert all(set(record) == {"dir", "bytes", "rx", "done"} for record in records)
+        else:
+            assert "timing" not in reply
+            assert not log.exists()
     finally:
         stream.close()
 
@@ -469,10 +541,12 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             digest = hashlib.sha256(content).hexdigest()
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
-            assert receive(stream)["ok"] is True
+            loaded = receive(stream)
+            assert loaded["ok"] is True
+            descriptors, sections = encode_tensors(
+                {"x": np.array([0, 0], dtype=np.float32)}, loaded["inputs"])
             send(stream, {"op": "infer", "session": stale_session, "seq": 99,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [0, 0]}}})
+                          "model": digest, "inputs": descriptors}, sections=sections)
             result = receive(stream)
             assert result["ok"] is False and "Stale" in result["error"]
         finally:
@@ -492,11 +566,15 @@ def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path)
             digest = hashlib.sha256(content).hexdigest()
             send(stream, {"op": "load", "session": session, "sha256": digest,
                           "data": base64.b64encode(content).decode()})
-            assert receive(stream)["ok"] is True
+            loaded = receive(stream)
+            assert loaded["ok"] is True
+            descriptors, sections = encode_tensors(
+                {"x": np.array([1, 1], dtype=np.float32)}, loaded["inputs"])
             send(stream, {"op": "infer", "session": session, "seq": 0,
-                          "model": digest,
-                          "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1, 1]}}})
-            assert receive(stream)["outputs"]["x"]["data"] == [2.0, 2.0]
+                          "model": digest, "inputs": descriptors}, sections=sections)
+            reply = receive(stream)
+            outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
+            assert outputs["x"].tolist() == [2.0, 2.0]
         finally:
             stream.close()
             fresh.close()

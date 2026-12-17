@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from botlab import open_headless
-from tests.runtime.test_camera_runtime import MAIN, MOUNT_YAML, require_gl, write_project  # noqa: F401
+from tests.runtime.test_camera_runtime import MOUNT_YAML, require_gl, write_project  # noqa: F401
 
 RGBD_PRESET = MOUNT_YAML + """\
 outputMode: rgbd

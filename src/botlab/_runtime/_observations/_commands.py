@@ -198,16 +198,17 @@ def _yaw_from_quaternion(qw, qx, qy, qz):
 
 
 def _root_pose_2d(context):
-    """``rootPose2d``: the root's world (x, y, yaw) pose."""
+    """``rootPose2d``: the root's world (x, y, yaw) pose, read inside the
+    observing robot's scope (``qposOffset`` / ``namePrefix`` of the context)."""
     model, data = context["model"], context["data"]
-    if _has_root_free_joint(model, data):
-        qpos = _flat(data.qpos, "data.qpos")
+    if _has_root_free_joint(model, data, context):
+        qpos = _flat(data.qpos, "data.qpos")[context.get("qposOffset", 0):]
         return (
             float(qpos[0]),
             float(qpos[1]),
             _yaw_from_quaternion(qpos[3], qpos[4], qpos[5], qpos[6]),
         )
-    index = _base_body_index(model)
+    index = _base_body_index(model, context.get("namePrefix"))
     xpos = _flat(data.xpos, "data.xpos")
     xquat = _flat(data.xquat, "data.xquat")
     pos_start = index * 3
@@ -250,10 +251,10 @@ def _write_command_mapping(output, mapping, label):
 
 def _command_key_list(raw, label):
     """``commandKeyList``: every mapping key normalizes like a binding key."""
-    from .._command_input import normalize_command_key_code
-
     if raw is None or raw == "":
         return []
+    from .._command_input import normalize_command_key_code
+
     if isinstance(raw, str):
         keys = [part for part in re.split(r"[\s,]+", raw) if part]
     elif isinstance(raw, (list, tuple)):

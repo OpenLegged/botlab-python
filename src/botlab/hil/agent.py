@@ -20,14 +20,18 @@ import time
 import uuid
 from pathlib import Path
 
-from .artifacts import ProjectStore, resources_of
+from .artifacts import MODEL_KINDS, UPLOAD_OPS, ProjectStore, dispatch_upload, resources_of
 from .protocol import (
     LEASE_RELEASE_CLOSE_CODE,
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
     SHA256,
+    VERSION,
     HilError,
+    Message,
+    decode_tensors,
     gateway_endpoint,
+    pack_tensors,
     ports,
     receive,
     send,
@@ -35,8 +39,45 @@ from .protocol import (
 )
 
 
+class StreamEnded(Exception):
+    """A registered agent operation ended its connection by design.
+
+    Raised by an ``AgentState(operations=...)`` handler that took the
+    connection over (a service on the device speaking its own protocol) when
+    that service closed. ``reason`` says which; the gateway link itself is
+    still up, so the agent dials again at once instead of backing off.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class InferReply(dict):
+    """Inference reply header with its ordered binary tensor sections attached."""
+
+    def __init__(self, header: dict, sections: list[bytes]):
+        super().__init__(header)
+        self.sections = sections
+
+
 class AgentState:
-    def __init__(self, models_dir: Path, backend, *, root: Path | None = None):
+    """One target device's state behind the agent's dispatch loop.
+
+    ``operations`` maps extra request ops to ``handler(state, owner, request)``
+    — device-side services beyond the built-in set. A handler runs outside the
+    state lock (it may hold the connection for as long as it likes); it
+    returns the reply, or takes the connection over and raises
+    :class:`StreamEnded` when done. A ``HilError`` it raises preserves the
+    lease, like a rejected management op; any other error ends the link.
+    """
+
+    def __init__(self, models_dir: Path, backend, *, root: Path | None = None, operations=None):
+        """See the class docstring for ``operations``."""
+        for name, handler in (operations or {}).items():
+            if not isinstance(name, str) or not name or not callable(handler):
+                raise TypeError("agent operations map non-empty op names to callable handlers")
+        self.operations = dict(operations or {})
         self.models_dir = Path(models_dir).expanduser().resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
@@ -52,7 +93,7 @@ class AgentState:
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
-                "protocol": 1, "calls": self.calls, **self.backend.describe(),
+                "protocol": VERSION, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
                 "loaded": self.loaded,
                 "state": "running" if self.session else "loaded" if self.loaded else "idle"}
@@ -84,9 +125,19 @@ class AgentState:
                 self.loaded = self.project_owner = None
             self.store.cancel_stagings(owner)
 
-    def dispatch(self, owner, request):
-        if request.get("op") == "infer":
-            return self._infer(owner, request)
+    def dispatch(self, owner, request, timing=None):
+        op = request.get("op")
+        if op == "infer":
+            if timing is None and isinstance(request, Message):
+                timing = request.local_timing
+            return self._infer(owner, request, timing)
+        if isinstance(request, Message) and len(request.binary):
+            raise HilError("Unexpected binary payload for non-infer operation")
+        operation = self.operations.get(op) if isinstance(op, str) else None
+        if operation is not None:
+            # A device-side service owns its own locking: it may take the
+            # connection over, which the state lock must not wait on.
+            return operation(self, owner, request)
         with self.lock:
             op = request.get("op")
             if op == "hello":
@@ -130,55 +181,48 @@ class AgentState:
         # existing ownership lease. The loaded release is protected below.
         if self.project_owner is not None and self.project_owner is not owner and op != "projects.remove":
             raise HilError("Target project is loaded by another connection")
-        if op == "projects.deploy":
+        if op in ("projects.deploy", "projects.stage"):
+            # The manifest names the backend that must run it; anything else
+            # is refused before a byte is stored.
             backend = self.backend.describe().get("backend")
-            manifest = request.get("artifact", {}).get("manifest", {})
-            if manifest.get("backend") != backend:
-                raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.deploy(request.get("artifact"))
-        if op == "projects.stage":
-            backend = self.backend.describe().get("backend")
-            manifest = request.get("manifest")
+            envelope = request.get("artifact") if op == "projects.deploy" else request
+            manifest = envelope.get("manifest") if isinstance(envelope, dict) else None
             if not isinstance(manifest, dict) or manifest.get("backend") != backend:
                 raise HilError(f"Deployment backend does not match target backend {backend}")
-            return self.store.stage(manifest, owner)
-        if op == "blob.put":
-            staging, digest, encoded = request.get("staging"), request.get("sha256"), request.get("data")
-            if not isinstance(encoded, str) or len(encoded) > ((MAX_CHUNK_BYTES + 2) // 3) * 4:
-                raise HilError("Blob chunk must be base64 within the chunk limit")
-            try:
-                content = base64.b64decode(encoded, validate=True)
-            except ValueError as exc:
-                raise HilError("Invalid blob chunk base64") from exc
-            return self.store.put_blob(staging, digest, content, owner)
-        if op == "projects.commit":
-            return self.store.commit(request.get("staging"), owner)
-        if op == "projects.cancel":
-            return self.store.cancel(request.get("staging"), owner)
+            if op == "projects.deploy":
+                return self.store.deploy(envelope)
+        if op in UPLOAD_OPS:
+            # Staged uploads: one dispatcher for the four operations, shared
+            # with anything else that deploys into the same root.
+            return dispatch_upload(self.store, owner, request)
         if op == "projects.load":
-            manifest = self.store.manifest(request.get("project_id"), request.get("build_id"),
-                                           verify_files=True)
-            if manifest["backend"] != self.backend.describe().get("backend"):
-                raise HilError("Deployment backend does not match target backend")
-            selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
-                         "name": manifest["project"]["name"], "resources": resources_of(manifest),
-                         "project_digest": manifest["project_digest"]}
-            self.store.select(selection["project_id"], selection["build_id"])
-            self.loaded, self.project_owner = selection, owner
-            return {"loaded": self.loaded}
+            # Verify, select and remember under one lock: a release removed
+            # between the check and the selection cannot be loaded.
+            with self.store.transaction():
+                manifest = self.store.manifest(request.get("project_id"), request.get("build_id"),
+                                               verify_files=True)
+                if manifest["backend"] != self.backend.describe().get("backend"):
+                    raise HilError("Deployment backend does not match target backend")
+                selection = {"project_id": manifest["project"]["id"], "build_id": manifest["build_id"],
+                             "name": manifest["project"]["name"], "resources": resources_of(manifest),
+                             "project_digest": manifest["project_digest"]}
+                self.store.select(selection["project_id"], selection["build_id"])
+                self.loaded, self.project_owner = selection, owner
+                return {"loaded": self.loaded}
         if op == "projects.unload":
             self.loaded = self.project_owner = None
             return {"loaded": None}
         if op == "projects.remove":
             project_id, build_id = request.get("project_id"), request.get("build_id")
-            if self.loaded and self.loaded["project_id"] == project_id and (
-                build_id is None or self.loaded["build_id"] == build_id
-            ):
-                raise HilError("Unload the project before deleting its loaded release")
-            return self.store.remove(project_id, build_id)
+            with self.store.transaction():
+                if self.loaded and self.loaded["project_id"] == project_id and (
+                    build_id is None or self.loaded["build_id"] == build_id
+                ):
+                    raise HilError("Unload the project before deleting its loaded release")
+                return self.store.remove(project_id, build_id)
         raise HilError("Unknown project operation")
 
-    def _infer(self, owner, request):
+    def _infer(self, owner, request, timing=None):
         with self.lock:
             if self.owner is not owner or not self.session or request.get("session") != self.session:
                 raise HilError("Stale or inactive HIL session")
@@ -189,21 +233,35 @@ class AgentState:
             if model not in self.models:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
-            feed = tensors(request.get("inputs"), inputs)
+            validate_started = time.perf_counter() if timing is not None else 0.0
+            raw = request.binary if isinstance(request, Message) else memoryview(b"")
+            feed = decode_tensors(request.get("inputs"), raw, inputs)
+            if timing is not None:
+                timing["validate_in_ms"] = (time.perf_counter() - validate_started) * 1000
             self.sequence = seq
             session = self.session
         # Native backend execution must never hold the management lock. The CLI
         # backend is a killable process with a bounded inference deadline.
         started = time.perf_counter()
-        result = self.backend.infer(handle, feed)
+        if timing is not None and callable(getattr(self.backend, "infer_timed", None)):
+            timing["worker"] = {}
+            result = self.backend.infer_timed(handle, feed, timing["worker"])
+        else:
+            result = self.backend.infer(handle, feed)
         elapsed = (time.perf_counter() - started) * 1000
+        if timing is not None:
+            timing["ipc_ms"] = elapsed
         with self.lock:
             if self.session != session or self.owner is not owner:
                 raise HilError("Inference finished after its session was stopped")
+            validate_started = time.perf_counter() if timing is not None else 0.0
             result = tensors(result, outputs)
+            descriptors, sections = pack_tensors(result, outputs)
+            if timing is not None:
+                timing["validate_out_ms"] = (time.perf_counter() - validate_started) * 1000
             self.calls += 1
-            return {"session": session, "seq": seq, "outputs": result,
-                    "inference_ms": elapsed, "calls": self.calls}
+            return InferReply({"session": session, "seq": seq, "outputs": descriptors,
+                               "inference_ms": elapsed, "calls": self.calls}, sections)
 
     def _blob_get(self, request):
         digest, offset, length = request.get("sha256"), request.get("offset", 0), request.get("length")
@@ -223,13 +281,17 @@ class AgentState:
         if len(self.models) >= 32:
             raise HilError("A session may load at most 32 models")
         if self.loaded:
-            entry = next((item for item in self.loaded["resources"] if item["sha256"] == digest), None)
+            # Only a model resource loads as a model: a data resource of the
+            # deployment that happens to share the digest is refused.
+            entry = next((item for item in self.loaded["resources"]
+                          if item["sha256"] == digest and item["kind"] in MODEL_KINDS), None)
             if entry is None:
                 raise HilError("Model is not part of the loaded deployment; build and deploy this project again")
-            self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
-            release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
-            path = self.store.blob_path(entry, release)
-            return self._load_path(digest, path)
+            # The verification and the lookup see one consistent store.
+            with self.store.transaction():
+                self.store.manifest(self.loaded["project_id"], self.loaded["build_id"], verify_files=True)
+                release = self.store.release_path(self.loaded["project_id"], self.loaded["build_id"])
+                return self._load_path(digest, self.store.blob_path(entry, release))
         if not isinstance(encoded, str) or len(encoded) > ((MAX_MODEL_BYTES + 2) // 3) * 4:
             raise HilError("Model exceeds the 32 MiB limit")
         try:
@@ -275,28 +337,56 @@ class AgentServer(socketserver.ThreadingTCPServer):
         super().__init__(address, AgentHandler)
 
 
-def serve_stream(state: AgentState, stream) -> None:
-    """Run the dispatch loop over any socket-shaped stream (TCP or gateway)."""
+def serve_stream(state: AgentState, stream) -> str | None:
+    """Run the dispatch loop over any socket-shaped stream (TCP or gateway).
+
+    Returns the reason a registered operation ended the connection
+    (:class:`StreamEnded`), or None for every other end. A stream may define
+    ``check_lease()``: it runs before every frame is dispatched, so a
+    connection whose lease was revoked elsewhere rejects the frames it
+    already had queued instead of serving them.
+    """
+    from .protocol import TIMING
+
     stream.settimeout(120)
     while True:
+        timing = {} if TIMING else None
         try:
-            message = receive(stream)
-        except TimeoutError:
+            message = receive(stream, timing)
+        except (TimeoutError, socket.timeout):
             # Idle keep-alive: a coordinator may compile for minutes before its
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        except HilError as exc:
+            # Protocol/version failures are terminal; answer once so a newer
+            # coordinator can surface the actionable upgrade hint.
+            try:
+                send(stream, {"ok": False, "error": str(exc)})
+            except OSError:
+                pass
+            return
+        if check := getattr(stream, "check_lease", None):
+            check()
         try:
+            # Board agents override dispatch(owner, request). The decoded message
+            # carries local timings through overrides that delegate to AgentState.
             result = state.dispatch(stream, message)
-            send(stream, {"ok": True, **result})
+            reply = {"ok": True, **result}
+            if timing is not None:
+                reply["timing"] = timing
+            send(stream, reply, timing, sections=getattr(result, "sections", ()))
+        except StreamEnded as ended:
+            return ended.reason
         except Exception as exc:
             # Management ops validate their candidates before touching ownership
             # (selection before lease swap, staging before blob writes), so a
             # rejected candidate is recoverable without unloading the current
-            # selection or dropping the link. All other execution/contract
-            # failures terminate the lease.
-            preserved = isinstance(message.get("op"), str) and any(
-                message["op"].startswith(prefix) for prefix in ("projects.", "blob.")
+            # selection or dropping the link. A registered operation's HilError
+            # is one of these. All other execution/contract failures terminate
+            # the lease.
+            preserved = isinstance(message.get("op"), str) and (
+                message["op"].startswith(("projects.", "blob.")) or message["op"] in state.operations
             ) and isinstance(exc, HilError)
             send(stream, {"ok": False, "error": str(exc),
                           **({"lease_preserved": True} if preserved else {})})
@@ -317,6 +407,24 @@ class AgentHandler(socketserver.BaseRequestHandler):
             self.server.state.disconnect(self.request)
 
 
+def _backend_arguments(parser):
+    parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+    parser.add_argument("--ort-threads", type=int, default=2, help="ONNX Runtime intra-op threads (1-64, default 2)")
+    parser.add_argument("--ort-spinning", action="store_true", help="Allow ORT threads to spin between runs")
+
+
+def _validate_backend_options(options) -> None:
+    if type(options.ort_threads) is not int or not 1 <= options.ort_threads <= 64:
+        raise HilError("--ort-threads must be an integer between 1 and 64")
+
+
+def _backend_options(options) -> dict:
+    return {
+        "threads": options.ort_threads,
+        "allow_spinning": getattr(options, "ort_spinning", False),
+    }
+
+
 def _connect(options) -> int:
     """Resident outbound mode: dial the gateway and serve frames over WebSocket."""
     from .worker import WorkerBackend
@@ -324,11 +432,12 @@ def _connect(options) -> int:
 
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
-        released = False
+        released, ended = False, None
         try:
             stream = connect_gateway(options.gateway, "agent", options.device, token)
         except HilError as exc:
@@ -339,7 +448,7 @@ def _connect(options) -> int:
             print(f"BotLab HIL agent: registered as {options.device} ({options.backend})", flush=True)
             dropped = False
             try:
-                serve_stream(state, stream)
+                ended = serve_stream(state, stream)
             except (OSError, EOFError, ValueError):
                 dropped = True
             finally:
@@ -350,9 +459,14 @@ def _connect(options) -> int:
                 print("BotLab HIL agent: lease released by the coordinator" if released
                       else "BotLab HIL agent: gateway link dropped",
                       file=sys.stderr, flush=True)
+            elif ended is not None:
+                # The gateway is still there; only a device-side operation
+                # closed its connection — the next coordinator should not
+                # wait out a backoff for it.
+                print(f"BotLab HIL agent: {ended}; dialing again", file=sys.stderr, flush=True)
         if options.retry_interval <= 0:
             return 0
-        if not released:
+        if not released and ended is None:
             time.sleep(options.retry_interval)
 
 
@@ -385,7 +499,9 @@ def _install(options) -> int:
         _agent_unit(root), f"BotLab HIL gateway agent ({options.device})",
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
-         "--root", str(root), "--backend", options.backend],
+         "--root", str(root), "--backend", options.backend,
+         "--ort-threads", str(options.ort_threads),
+         *(["--ort-spinning"] if options.ort_spinning else [])],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
     _report_install(summary)
@@ -424,7 +540,7 @@ def main(argv=None):
         parser.add_argument("--device", required=True, help="device ID to register as")
         parser.add_argument("--root", type=Path, default=Path("~/botlab"), help="Agent and project storage root")
         parser.add_argument("--models-dir", type=Path, help="Legacy model cache (default: ROOT/cache/models)")
-        parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+        _backend_arguments(parser)
         parser.add_argument("--inference-timeout", type=float, default=3.0,
                             help="Backend inference deadline in seconds")
         parser.add_argument("--retry-interval", type=float, default=5.0,
@@ -433,6 +549,7 @@ def main(argv=None):
         options = parser.parse_args(argv[1:])
         try:
             options.gateway = gateway_endpoint(options.gateway)
+            _validate_backend_options(options)
         except HilError as exc:
             print(f"botlab-agent connect: {exc}", file=sys.stderr)
             return 1
@@ -445,7 +562,7 @@ def main(argv=None):
         if install:
             parser.add_argument("--gateway", required=True, help="ws:// gateway origin (loopback only)")
             parser.add_argument("--device", required=True, help="device ID to register as")
-            parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+            _backend_arguments(parser)
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
@@ -453,6 +570,8 @@ def main(argv=None):
                             help="Agent and project storage root (keys the unit name)")
         options = parser.parse_args(argv[1:])
         try:
+            if install:
+                _validate_backend_options(options)
             return (_install if install else _uninstall)(options)
         except HilError as exc:
             print(f"botlab-agent {argv[0]}: {exc}", file=sys.stderr)
@@ -464,14 +583,19 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=50051)
     parser.add_argument("--root", type=Path, default=Path("~/botlab"), help="Agent and project storage root")
     parser.add_argument("--models-dir", type=Path, help="Legacy model cache (default: ROOT/cache/models)")
-    parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+    _backend_arguments(parser)
     parser.add_argument("--inference-timeout", type=float, default=3.0,
                         help="Backend inference deadline in seconds")
     options = parser.parse_args(argv)
+    try:
+        _validate_backend_options(options)
+    except HilError as exc:
+        parser.error(str(exc))
     from .worker import WorkerBackend
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     with AgentServer((options.host, options.port), state) as server:
         print(f"BotLab HIL agent: {options.host}:{server.server_address[1]} ({options.backend})", flush=True)
         try:
@@ -486,3 +610,13 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+__all__ = [
+    "StreamEnded",
+    "AgentState",
+    "AgentServer",
+    "AgentHandler",
+    "serve_stream",
+    "main",
+]

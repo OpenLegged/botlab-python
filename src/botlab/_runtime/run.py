@@ -176,6 +176,42 @@ def _robot_format(path):
     return "xml"
 
 
+def _adapt_mjcf_schema(documents, mujoco_module):
+    """Translate equivalent MJCF attributes in staged XML for older MuJoCo."""
+    if not hasattr(mujoco_module.MjModel, "light_directional"):
+        return
+    # The light and texture schemas changed independently. Only convert
+    # supported roles, leaving unknown elements for MuJoCo to diagnose.
+    schema = set(mujoco_module.mj_printSchema(False, False).split())
+    roles = {"rgb", "occlusion", "roughness", "metallic", "normal", "opacity",
+             "emissive", "rgba", "orm"}
+    if not hasattr(mujoco_module, "mjtMeshInertia") and "shellinertia" in schema:
+        # Older MuJoCo sets shell inertia on each referencing geom.
+        references = {}
+        for document in documents:
+            for geom in document.iter("geom"):
+                if geom.get("mesh"):
+                    references.setdefault(geom.get("mesh"), []).append(geom)
+        for document in documents:
+            for mesh in document.iter("mesh"):
+                geoms = references.get(mesh.get("name"))
+                if (mesh.get("inertia") == "shell" and geoms
+                        and all("shellinertia" not in g.attrib for g in geoms)):
+                    del mesh.attrib["inertia"]
+                    for geom in geoms:
+                        geom.set("shellinertia", "true")
+    for document in documents:
+        for light in document.iter("light"):
+            if light.get("type") in ("directional", "spot") and "directional" not in light.attrib:
+                directional = light.attrib.pop("type") == "directional"
+                light.set("directional", "true" if directional else "false")
+        if "layer" not in schema and "rgb" in schema:
+            for material in document.iter("material"):
+                for layer in material.findall("layer"):
+                    if layer.get("role") in roles:
+                        layer.tag = layer.attrib.pop("role")
+
+
 def _load_model_with_transform(source, transform, mujoco_module, entry_transform=None):
     """Stage only the model dependency closure, preserving sibling directories."""
     import os
@@ -188,6 +224,7 @@ def _load_model_with_transform(source, transform, mujoco_module, entry_transform
     source = Path(os.path.abspath(source))
     documents, assets = mjcf_dependencies(
         source, transform=transform, entry_transform=entry_transform,
+        model_transform=lambda docs: _adapt_mjcf_schema(docs, mujoco_module),
     )
     common = Path(os.path.commonpath([str(path.parent) for path in set(documents) | assets]))
     with tempfile.TemporaryDirectory(prefix="botlab-model-") as temporary:
@@ -339,7 +376,12 @@ def _display_port(environ):
 
 
 def _attach_failure(primary_error, message):
-    primary_error.add_note(message)
+    # Exception notes arrived in Python 3.11; on 3.10 the message is printed
+    # instead of being lost with the traceback.
+    if hasattr(primary_error, "add_note"):
+        primary_error.add_note(message)
+    else:
+        print(message, file=sys.stderr)
 
 
 def _write_report(report, *, failure, interrupted, steps_requested, session):
@@ -409,9 +451,11 @@ def main(argv=None):
                 port=_display_port(os.environ),
             )
             display.start()
+            # Python 3.8 buffers stderr when NativeRunner reads it through a pipe.
             print(
                 f"[botlab.run] display ready: {display.url}",
                 file=sys.stderr,
+                flush=True,
             )
 
         import botlab_host as active_host

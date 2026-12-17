@@ -296,6 +296,10 @@ class MujocoPhysicsTest(unittest.TestCase):
         self.assertEqual(len(base["qpos"]), physics.model.nq)
         self.assertEqual(len(base["qvel"]), physics.model.nv)
         self.assertEqual(base["qpos"][:1], [0.25])
+        self.assertEqual(base["scene_qpos"], base["qpos"])
+        self.assertEqual(base["scene_qvel"], base["qvel"])
+        self.assertEqual(base["robot_qpos"], [0.25])
+        self.assertEqual(base["robot_qvel"], [0.0])
         self.assertEqual(base["joint_position"], [0.25])
         self.assertEqual(base["joint_velocity"], [0.0])
 

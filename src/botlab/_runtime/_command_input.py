@@ -379,6 +379,28 @@ def set_touch(enabled, button_ids):
     _INPUT["touch_buttons"] = frozenset(button_ids)
 
 
+def set_input_snapshot(samples):
+    """Install one complete physical-input snapshot (the ``keys`` / ``gamepad``
+    / ``touch`` samples of :func:`botlab._runtime._display.parse_input_snapshot`),
+    returning the state to hand to :func:`restore_input_snapshot` afterwards.
+
+    A source without a sample in ``samples`` is neutral for the call: the
+    snapshot is complete, not a patch.
+    """
+    previous = _INPUT.copy()
+    by_type = {sample["type"]: sample for sample in samples}
+    set_pressed_keys(by_type.get("keys", {}).get("pressed", ()))
+    set_gamepads(by_type.get("gamepad", {}).get("pads", ()))
+    touch = by_type.get("touch", {})
+    set_touch(touch.get("active", False), touch.get("pressed", ()))
+    return previous
+
+
+def restore_input_snapshot(previous):
+    """Put back the state :func:`set_input_snapshot` returned."""
+    _INPUT.update(previous)
+
+
 def gamepads():
     """Every pad the page reported, connected or not (``navigator.getGamepads()``)."""
     return _INPUT["gamepads"]
@@ -435,10 +457,13 @@ def report_command_readback(node_id, node_data, values):
     }
 
 
-def command_readback():
+def command_readback(node_ids=None):
+    """The last command values by parameter name: every node's, or only the
+    nodes named in ``node_ids`` (one session's or plan's nodes, when several
+    share the process)."""
     merged = {}
-    for values in _readback.values():
-        merged.update(values)
+    for node_id in _readback if node_ids is None else node_ids:
+        merged.update(_readback.get(node_id, ()))
     return merged
 
 
@@ -460,8 +485,9 @@ def release_all_command_nodes():
     a pad claimed and its last vector in the merged readback."""
     for node_id in list(_readback.keys() | _gamepad_runtimes.keys() | _manual_active_by_node.keys()):
         release_command_node(node_id)
+    suffix = ":keyboard"
     for key in list(_keyboard_states):
-        release_command_node(key.removesuffix(":keyboard"))
+        release_command_node(key[:-len(suffix)] if key.endswith(suffix) else key)
 
 
 def command_node_manual_active(node_id):
@@ -472,12 +498,14 @@ def _key_is_pressed(code):
     return code is not None and code in _INPUT["pressed_keys"]
 
 
-def keyboard_axis_command_active(config, dim):
+def keyboard_axis_command_active(config, dim, *, bindings=None):
     if not obs._is_integer(dim) or dim < 1:
         raise ValueError("[keyboardCommands] command dim must be a positive integer")
+    if bindings is None:
+        bindings = command_key_axis_bindings(config, int(dim))
     return any(
         _key_is_pressed(binding["increase"]) or _key_is_pressed(binding["decrease"])
-        for binding in command_key_axis_bindings(config, int(dim))
+        for binding in bindings
     )
 
 
@@ -517,9 +545,10 @@ def _move_linearly(current, target, max_step):
     return current + math.copysign(max_step, delta)
 
 
-def keyboard_command_vector(node_id, config, output, now_seconds):
+def keyboard_command_vector(node_id, config, output, now_seconds, *, bindings=None):
     dim = len(output)
-    bindings = command_key_axis_bindings(config, dim)
+    if bindings is None:
+        bindings = command_key_axis_bindings(config, dim)
 
     raw_ramp = config.get("rampRate")
     ramp_rate = DEFAULT_KEYBOARD_COMMAND_RAMP_RATE if raw_ramp is None else obs._number(raw_ramp)
@@ -1345,18 +1374,22 @@ def _required_command_node_id(node_id, mode):
     return node_id
 
 
-def _shared_keyboard_gamepad_command_vector(node_id, config, output, now_seconds):
+def _shared_keyboard_gamepad_command_vector(
+    node_id, config, output, now_seconds, *, bindings=None
+):
     neutral = output.copy()
     gamepad_output = gamepad_command_vector(node_id, config, output, now_seconds)
     keyboard_output = keyboard_command_vector(
-        f"{node_id}:keyboard", config, neutral.copy(), now_seconds
+        f"{node_id}:keyboard", config, neutral.copy(), now_seconds, bindings=bindings
     )
     magnitude = command_magnitude_flags(config, len(output))
     for index in range(len(output)):
         if magnitude[index] and float(keyboard_output[index]) != 0:
             # 幅值轴：键盘输出即最终值（静息 0）；无键盘指令时交给摇杆（未连接时摇杆侧已归 0）。
             gamepad_output[index] = keyboard_output[index]
-    for binding in command_key_axis_bindings(config, len(output)):
+    if bindings is None:
+        bindings = command_key_axis_bindings(config, len(output))
+    for binding in bindings:
         if magnitude[binding["index"]]:
             continue
         keyboard_delta = float(keyboard_output[binding["index"]]) - float(neutral[binding["index"]])
@@ -1395,23 +1428,26 @@ def _interactive_command_state(node_id, config, output, now_seconds):
     neutral = output.copy()
     command = output
     mode = config.get("commandMode")
-    if mode == "keyboard":
-        command = keyboard_command_vector(
-            _required_command_node_id(node_id, "keyboard"), config, output, now_seconds
-        )
-    if mode == "gamepad":
+    keyboard_active = False
+    if mode in ("keyboard", "keyboard-gamepad"):
+        # The ramp, the merge and the manual-override test share one
+        # validated mapping per sample; a changed mapping applies next sample.
+        bindings = command_key_axis_bindings(config, len(output))
+        if mode == "keyboard":
+            command = keyboard_command_vector(
+                _required_command_node_id(node_id, mode), config, output, now_seconds,
+                bindings=bindings,
+            )
+        else:
+            command = _shared_keyboard_gamepad_command_vector(
+                _required_command_node_id(node_id, mode), config, output, now_seconds,
+                bindings=bindings,
+            )
+        keyboard_active = keyboard_axis_command_active(config, len(command), bindings=bindings)
+    elif mode == "gamepad":
         command = gamepad_command_vector(
-            _required_command_node_id(node_id, "gamepad"), config, output, now_seconds
+            _required_command_node_id(node_id, mode), config, output, now_seconds
         )
-    if mode == "keyboard-gamepad":
-        command = _shared_keyboard_gamepad_command_vector(
-            _required_command_node_id(node_id, "keyboard-gamepad"), config, output, now_seconds
-        )
-
-    keyboard_active = (
-        mode in ("keyboard", "keyboard-gamepad")
-        and keyboard_axis_command_active(config, len(command))
-    )
     # 幅值轴的静息是 0 不是参数值（gamepad 未连接时 command 已被归 0，参数值会造成假活跃）。
     magnitude = command_magnitude_flags(config, len(command))
     axis_active = False

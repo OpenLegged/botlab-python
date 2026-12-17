@@ -40,6 +40,7 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `robot.base_height()` | 1 | |
 | `robot.joint_position(order=, default=, scale=)` | actionDim | `default` 不自动填——减参考位姿是算法选择 |
 | `robot.joint_velocity(order=, default=, scale=)` | actionDim | |
+| `robot.joint(name).position()` / `robot.joint(name).velocity()` | 1 | 按 `jointNames` 中的原生顺序读取关节位置或速度 |
 | `robot.last_action()` | actionDim | 上一帧 `Signal.action()` 的值 |
 | `robot.imu(order=, scale=)` | — | |
 | `robot.qpos(indices, default=, scale=)` / `qvel(...)` | len(indices) | 直接按 MuJoCo 索引读 |
@@ -56,6 +57,22 @@ manifest（`observation`）；浏览器运行时把 `world_bodies` 发布给特�
 | `camera.gimbal_angles(max_age=)` | 2 | preset 带 `gimbal` 的相机：该帧实际的 `[pan, tilt]`（弧度） |
 | 相机 preset 字段 | — | 语义 / 热成像 / 排除 / 投影 / 云台见[相机](#相机输出模式排除投影与云台原生运行时) |
 | `user_input(keys)` | len(keys) + 84 | 键码（`KeyboardEvent.code`）去重后按声明顺序取按下标志，再接 4 个手柄槽位（各 4 轴 + 17 按钮）；无设备读 0；用 `UserInput(values, keys)` 解读，见[逐帧 Python 计算节点](#逐帧-python-计算节点compute) |
+
+### 按名称读取关节
+
+在机器人 preset 中按模型原生顺序填写 `jointNames`。例如，两个关节的模型在
+`actionDimension: 2` 时可声明 `jointNames: [left_hip, right_hip]`。
+
+```python
+position = robot.joint("left_hip").position()
+velocity = robot.joint("right_hip").velocity()
+```
+
+两者都返回标量 `Signal`。这里的 `position` 与
+`robot.joint_position(order="native").at(0)` 编译成相同的控制图。
+`policyJointOrder` 不影响名称查找。按名称读取时，`jointNames` 必须有
+`actionDimension` 个互不重复的非空字符串，名称不能有首尾空白。
+表缺失、格式错误或找不到指定关节时会报错。模型调整原生顺序后请同步更新 preset 并重新编译。
 
 ## 处理/组合节点（Signal → Signal）
 
@@ -110,6 +127,9 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 
 `robot.policy_order` / `motor_order` / `action_scale` / `default_angles` / `kp` / `kd` /
 `effort_limit`。preset 缺字段直接报错指名字段，无静默兜底。
+
+> 程序侧的公共面（`ControllerInput` / `ControllerOutput`、`compute_control`、观察者、
+> 内核注入点、子步限幅等）见 [embedding.md](embedding.md)。
 
 ## 其余工具（纯 Python，构图期用）
 

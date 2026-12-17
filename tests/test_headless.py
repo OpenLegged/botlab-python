@@ -452,3 +452,59 @@ def test_end_after_steps_rejects_invalid_declarations(pendulum_project, limit):
     with pytest.raises(ValueError, match="end_after_steps"):
         with open_headless(pendulum_project):
             pass
+
+
+PASSIVE_MJCF = PENDULUM_MJCF.replace(
+    '  <actuator>\n    <position joint="hinge" ctrlrange="-1 1"/>\n  </actuator>\n', ""
+)
+PASSIVE_CONTROLLER = '''\
+from botlab import Controller, Robot, project
+
+project("Passive Prop", control_hz=50, physics_hz=200)
+robot = Robot("assets/robot.xml", config={
+    "actionDimension": 0,
+    "jointQposOffset": 0,
+    "jointQvelOffset": 0,
+    "defaultJointPositions": [],
+    "actionScale": 1.0,
+})
+
+
+class Watch(Controller):
+    """A passive robot still runs: the controller observes and returns no action."""
+
+    def reset(self):
+        pass
+
+    def step(self, observation, frame):
+        # The passive robot is still observed: its (empty) joint slice comes through.
+        assert observation["joint_position"] == [] and observation["qvel"] == [0.0]
+        return []
+
+
+def create_controller(sim):
+    return Watch(robot)
+'''
+
+
+def test_passive_robot_runs_with_an_empty_action(tmp_path: Path):
+    project = _pendulum_project(tmp_path / "passive", IDENTITY_ONNX)
+    (project / "assets" / "robot.xml").write_text(PASSIVE_MJCF, encoding="utf-8")
+    (project / "controller.py").write_text(PASSIVE_CONTROLLER, encoding="utf-8")
+    with open_headless(project) as run:
+        assert run.physics.model.nu == 0
+        run.step()
+        run.step()
+        assert run.physics.data.time == pytest.approx(0.04)
+        assert run.physics.data.ctrl.shape == (0,)
+
+
+def test_passive_robot_rejects_a_non_empty_action(tmp_path: Path):
+    project = _pendulum_project(tmp_path / "passive", IDENTITY_ONNX)
+    (project / "assets" / "robot.xml").write_text(PASSIVE_MJCF, encoding="utf-8")
+    (project / "controller.py").write_text(
+        PASSIVE_CONTROLLER.replace("return []", "return [0.0]"), encoding="utf-8"
+    )
+    with open_headless(project) as run:
+        with pytest.raises(ValueError, match="ctrl action must contain 0 values"):
+            run.step()

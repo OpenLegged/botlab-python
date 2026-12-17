@@ -1,4 +1,10 @@
-"""Control-vector layout, scoped action composition and per-substep PD."""
+"""Control-vector layout, scoped action composition and per-substep PD.
+
+The pure functions build and validate a control payload or a robot's
+observation from a layout and a state alone: no ``MujocoPhysics`` instance is
+needed, so a caller that owns another physics (a device, a replay, a remote
+simulator) composes the same bytes the local adapter would.
+"""
 
 import numpy as np
 
@@ -26,6 +32,195 @@ def mapped_index(indices, index, source_length, field_name):
             f"outside source length {source_length}"
         )
     return int(source_index)
+
+
+def robot_observation(layout, data):
+    """The fields of ``Robot.observe()`` for one robot, read off one state.
+
+    ``qpos`` / ``qvel`` are the complete model vectors; the joint, torque and
+    base fields are this robot's scope (``MujocoPhysics.robot_layout``).
+    """
+    dimension = layout["dimension"]
+    actuator_start = layout["actuator_start"]
+    qpos_start, qvel_start = layout["qpos_start"], layout["qvel_start"]
+    joints, velocities = layout["qpos_offset"], layout["qvel_offset"]
+    qpos = np.asarray(data.qpos, dtype=np.float64)
+    qvel = np.asarray(data.qvel, dtype=np.float64)
+    actuator_force = np.asarray(data.actuator_force, dtype=np.float64)
+    scene_qpos, scene_qvel = qpos.tolist(), qvel.tolist()
+    return {
+        "qpos": scene_qpos,
+        "qvel": scene_qvel,
+        "scene_qpos": scene_qpos,
+        "scene_qvel": scene_qvel,
+        "robot_qpos": scene_qpos[qpos_start : joints + dimension],
+        "robot_qvel": scene_qvel[qvel_start : velocities + dimension],
+        "joint_position": qpos[joints : joints + dimension].tolist(),
+        "joint_velocity": qvel[velocities : velocities + dimension].tolist(),
+        "joint_torque": actuator_force[actuator_start : actuator_start + dimension].tolist(),
+        "base_position": qpos[qpos_start : qpos_start + 3].tolist(),
+        "base_quaternion": qpos[qpos_start + 3 : qpos_start + 7].tolist(),
+        "base_velocity": qvel[qvel_start : qvel_start + 6].tolist(),
+    }
+
+
+def sensor_snapshot(spec, frames, sequence):
+    """Package native or received camera slots as one ``Sensor.observe`` sample."""
+    from ._observations import camera_output_channels, read_camera_config
+
+    config = read_camera_config(spec)
+    width, height = config["width"], config["height"]
+    # The output mode owns the channel order (rgb, depth, semantic, thermal).
+    snapshot = {}
+    for name, values in zip(camera_output_channels(config["outputMode"]), frames):
+        snapshot[name] = {
+            "data": np.asarray(values, dtype=np.float32).tolist(),
+            "shape": [height, width, 3] if name == "rgb" else [height, width],
+            "sequence": sequence,
+            "age_steps": 0,
+        }
+    return snapshot
+
+
+def _actuator_joint_order(robot_id, raw, dimension):
+    """Robot-local actuator ctrl indices (actuatorJointOrder preset)."""
+    if raw is None:
+        return np.arange(dimension, dtype=np.int64)
+    if (
+        not isinstance(raw, list)
+        or len(raw) != dimension
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, np.integer))
+            or value < 0
+            or value >= dimension
+            for value in raw
+        )
+    ):
+        raise ValueError(
+            f"[botlab] {robot_id}.actuatorJointOrder must contain "
+            f"{dimension} robot-local ctrl indices"
+        )
+    if len(set(raw)) != dimension:
+        raise ValueError(
+            f"[botlab] {robot_id}.actuatorJointOrder must not contain duplicates"
+        )
+    return np.asarray(raw, dtype=np.int64)
+
+
+def controller_action(robot_id, layout, action):
+    """Validate one controller action and return its robot-local payload.
+
+    The payload is ``("ctrl", values)`` or ``("pd", view)`` with robot-local
+    indices; :func:`compose_scoped_actions` shifts it into the composed model.
+    """
+    dimension = layout["dimension"]
+    if isinstance(action, dict) and action.get("kind") == "position-pd":
+        values = {}
+        for source, target in (
+            ("target", "target"),
+            ("kp", "kps"),
+            ("kd", "kds"),
+            ("effort_limit", "effort"),
+        ):
+            vector = np.asarray(action.get(source), dtype=np.float64)
+            if vector.ndim != 1 or len(vector) != dimension:
+                raise ValueError(
+                    f"[botlab] position-pd.{source} must contain {dimension} values"
+                )
+            if not np.all(np.isfinite(vector)):
+                bad = int(np.flatnonzero(~np.isfinite(vector))[0])
+                raise ValueError(
+                    f"[botlab] position-pd.{source}[{bad}] must be finite"
+                )
+            values[target] = vector
+        if np.any(values["effort"] <= 0):
+            raise ValueError(
+                "[botlab] position-pd.effort_limit values must be positive"
+            )
+        indices = np.arange(dimension, dtype=np.int64)
+        # Scope offsets are applied once, by compose_scoped_actions.
+        return ("pd", {
+            "target": values["target"],
+            "kps": values["kps"],
+            "kds": values["kds"],
+            "effort_min": -values["effort"],
+            "effort_max": values["effort"],
+            "qpos_indices": indices,
+            "qvel_indices": indices,
+            "ctrl_indices": _actuator_joint_order(robot_id, layout.get("ctrl_order"), dimension),
+        })
+
+    vector = np.asarray(action, dtype=np.float64)
+    if vector.ndim != 1 or len(vector) != dimension:
+        raise ValueError(
+            f"[botlab] ctrl action must contain {dimension} values"
+        )
+    if not np.all(np.isfinite(vector)):
+        bad = int(np.flatnonzero(~np.isfinite(vector))[0])
+        raise ValueError(f"[botlab] ctrl action[{bad}] must be finite")
+    return ("ctrl", vector)
+
+
+_PD_VALUES = ("target", "kps", "kds", "effort_min", "effort_max")
+_PD_OFFSETS = (
+    ("qpos_indices", "qpos_offset"),
+    ("qvel_indices", "qvel_offset"),
+    ("ctrl_indices", "actuator_start"),
+)
+
+
+def _scoped_indices(robot_id, layout, view, cache=None):
+    """The PD view's three index arrays shifted into the composed model."""
+    dimension = layout["dimension"]
+    indices = {}
+    for key, offset in _PD_OFFSETS:
+        base = layout[offset]
+        local = view.get(key)
+        if local is not None:
+            local = np.asarray(local, dtype=np.int64).ravel()
+            if local.size != dimension:
+                raise ValueError(
+                    f"[botlab] {robot_id} substep PD {key} must contain "
+                    f"{dimension} values"
+                )
+        if cache is not None:
+            # A processor may update an index array in place. Compare its
+            # normalized contents and scope, never its object identity.
+            snapshot = None if local is None else local.tobytes()
+            signature = (dimension, base, snapshot)
+            saved = cache.get(key)
+            if saved is not None and saved[0] == signature:
+                indices[key] = saved[1].copy()
+                continue
+            if snapshot is not None:
+                local = np.frombuffer(snapshot, dtype=np.int64)
+        if local is None:
+            absolute = np.arange(base, base + dimension, dtype=np.int64)
+        else:
+            if np.any(local < 0) or np.any(local >= dimension):
+                raise ValueError(
+                    f"[botlab] {robot_id} substep PD {key} index is outside "
+                    f"robot action dimension {dimension}"
+                )
+            absolute = np.asarray(base + local, dtype=np.int64)
+        if cache is not None:
+            cache[key] = (signature, absolute.copy())
+        indices[key] = absolute
+    return indices
+
+
+def single_pd_payload(robot_id, layout, view, index_cache):
+    """One PD owner needs no ctrl buffer, overlap check or concatenation."""
+    indices = _scoped_indices(robot_id, layout, view, index_cache)
+    payload = {}
+    for name in _PD_VALUES:
+        # The processor reuses its live targets and gains. Each returned
+        # frame must keep independent values even when the dtype matches.
+        column = np.array(view[name], dtype=np.float64, order="C", copy=True)
+        payload[name] = column if column.ndim == 1 else column.flatten()
+    payload.update(indices)
+    return payload
 
 
 def compose_scoped_actions(layouts, actions, current_ctrl):
@@ -70,45 +265,15 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
     if not pd_parts:
         return ctrl, None
 
-    merged = {name: [] for name in (
-        "target", "kps", "kds", "effort_min", "effort_max",
-        "qpos_indices", "qvel_indices", "ctrl_indices",
-    )}
+    merged = {name: [] for name in _PD_VALUES}
+    merged.update({key: [] for key, _ in _PD_OFFSETS})
     for robot_id, layout, view in pd_parts:
-        dimension = layout["dimension"]
-        identity = np.arange(dimension, dtype=np.int64)
-        for key, base in (
-            ("qpos_indices", layout["qpos_offset"]),
-            ("qvel_indices", layout["qvel_offset"]),
-            ("ctrl_indices", layout["actuator_start"]),
-        ):
-            local = view.get(key)
-            if local is None:
-                local = identity
-            else:
-                local = np.asarray(local, dtype=np.int64).ravel()
-                if local.shape[0] != dimension:
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} must contain "
-                        f"{dimension} values"
-                    )
-                if np.any(local < 0) or np.any(local >= dimension):
-                    raise ValueError(
-                        f"[botlab] {robot_id} substep PD {key} index is outside "
-                        f"robot action dimension {dimension}"
-                    )
-            merged[key].append(base + local)
-        for name in ("target", "kps", "kds", "effort_min", "effort_max"):
+        for key, absolute in _scoped_indices(robot_id, layout, view).items():
+            merged[key].append(absolute)
+        for name in _PD_VALUES:
             merged[name].append(np.asarray(view[name], dtype=np.float64).ravel())
 
-    payload = {
-        name: np.concatenate(merged[name])
-        for name in ("target", "kps", "kds", "effort_min", "effort_max")
-    }
-    payload["qpos_indices"] = np.concatenate(merged["qpos_indices"]).astype(np.int64)
-    payload["qvel_indices"] = np.concatenate(merged["qvel_indices"]).astype(np.int64)
-    payload["ctrl_indices"] = np.concatenate(merged["ctrl_indices"]).astype(np.int64)
-    return ctrl, payload
+    return ctrl, {name: np.concatenate(parts) for name, parts in merged.items()}
 
 
 class PreparedSubstepPd:

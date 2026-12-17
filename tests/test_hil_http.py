@@ -80,16 +80,19 @@ def test_hil_requires_live_browser_mode(project_dir, option, capsys):
     assert "standard live browser" in capsys.readouterr().err
 
 
-def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("version", [None, 1, 2.0], ids=["missing-capabilities", "v1", "float"])
+def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, capsys, version):
     from botlab import _cli
+    if version is not None:
+        (tmp_path / "botlab-capabilities.json").write_text(json.dumps({"hilProtocol": version}))
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     assert _cli.main(["run", str(project_dir), "--hil", "x5"]) == 2
-    assert "does not support HIL v1" in capsys.readouterr().err
+    assert "does not support HIL v2" in capsys.readouterr().err
 
 
 def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatch):
     from botlab import _cli
-    (tmp_path / "botlab-capabilities.json").write_text('{"hilProtocol": 1}')
+    (tmp_path / "botlab-capabilities.json").write_text('{"hilProtocol": 2}')
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     calls = []

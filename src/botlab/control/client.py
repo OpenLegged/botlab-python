@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import ssl
 import uuid
 from http.client import HTTPException
@@ -59,7 +60,7 @@ def request(descriptor: dict, path: str, body: dict | None = None, timeout: floa
         if len(raw) > 8 * 1024 * 1024:
             raise ControlError("invalid_protocol", "Control response is too large.")
         payload = parse_json(raw.decode("utf-8"))
-    except TimeoutError as error:
+    except (TimeoutError, socket.timeout) as error:
         raise ControlError("network_timeout", "Middleware did not respond; command outcome may be unknown.") from error
     except (URLError, OSError, HTTPException) as error:
         raise ControlError("connection_error", "Cannot reach the selected middleware; command outcome may be unknown.") from error

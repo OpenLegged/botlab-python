@@ -10,6 +10,7 @@ worked out by hand from the scene coordinates, never copied from a run.
 import math
 import struct
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2077,10 +2078,9 @@ class InstalledCastTest(unittest.TestCase):
     def test_a_cast_never_looks_the_module_attributes_up_again(self):
         self.assertEqual(scan(self.model, self.data, self.scanner, [1, 0, 0]), [1.5])
         # Swapping the module attributes after the import changes nothing the scan calls.
-        with (
-            mock.patch.object(mujoco, "mj_multiRay", mock.Mock(side_effect=AssertionError("called"))),
-            mock.patch.object(mujoco, "mj_ray", mock.Mock(side_effect=AssertionError("called"))),
-        ):
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(mujoco, "mj_multiRay", mock.Mock(side_effect=AssertionError("called"))))
+            stack.enter_context(mock.patch.object(mujoco, "mj_ray", mock.Mock(side_effect=AssertionError("called"))))
             self.assertEqual(scan(self.model, self.data, self.scanner, [1, 0, 0]), [1.5])
 
 

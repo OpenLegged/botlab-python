@@ -103,3 +103,49 @@ class DisplayProtocolGoldenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InputSnapshotTest(unittest.TestCase):
+    """A whole group of page controls for one externally driven control step."""
+
+    KEYS = {"type": "keys", "pressed": ["KeyW", "KeyW", "KeyA"]}
+    PADS = {"type": "gamepad", "pads": [
+        {"id": "Pad A", "index": 0, "connected": True, "axes": [0, -1],
+         "buttons": [{"pressed": True, "value": 1.0}, {"pressed": False, "value": 0.0}]},
+    ]}
+    TOUCH = {"type": "touch", "active": True, "pressed": ["accelerator", "accelerator"]}
+
+    def test_snapshot_keeps_source_order_without_request_ids(self):
+        snapshot = _display.parse_input_snapshot([self.KEYS, self.PADS, self.TOUCH])
+        self.assertEqual([sample["type"] for sample in snapshot], ["keys", "gamepad", "touch"])
+        self.assertEqual(snapshot[0], {"type": "keys", "pressed": ["KeyA", "KeyW"]})
+        self.assertEqual(snapshot[2], {"type": "touch", "active": True, "pressed": ["accelerator"]})
+        self.assertEqual(snapshot[1]["pads"][0]["axes"], [0.0, -1.0])
+        for sample in snapshot:
+            self.assertNotIn("id", sample)
+
+    def test_a_missing_source_is_simply_abscent(self):
+        snapshot = _display.parse_input_snapshot((self.TOUCH,))
+        self.assertEqual([sample["type"] for sample in snapshot], ["touch"])
+        self.assertEqual(_display.parse_input_snapshot([]), ())
+
+    def test_the_same_validation_as_the_display_socket(self):
+        for bad in ({"type": "keys", "pressed": "KeyW"}, {"type": "touch", "active": "yes", "pressed": []},
+                    {"type": "gamepad", "pads": [{"id": "", "index": 0, "connected": True, "axes": [],
+                                                  "buttons": []}]}):
+            with self.subTest(bad=bad), self.assertRaises(_display.DisplayCommandError):
+                _display.parse_input_snapshot([bad])
+            with self.subTest(bad=bad), self.assertRaises(_display.DisplayCommandError):
+                _display._parse_command(json.dumps({**bad, "id": 7}))
+
+    def test_refuses_duplicates_extra_sources_and_non_input_commands(self):
+        with self.assertRaisesRegex(_display.DisplayCommandError, "duplicate input sample"):
+            _display.parse_input_snapshot([self.KEYS, self.KEYS])
+        with self.assertRaisesRegex(_display.DisplayCommandError, "at most three input samples"):
+            _display.parse_input_snapshot([self.KEYS, self.PADS, self.TOUCH, self.KEYS])
+        for messages in ("keys", [{"type": "keys", "pressed": []}, 3]):
+            with self.assertRaisesRegex(_display.DisplayCommandError, "each input sample must be an object|array"):
+                _display.parse_input_snapshot(messages)
+        # Display requests are not physical input: they travel one frame each.
+        with self.assertRaisesRegex(_display.DisplayCommandError, "unknown command type: 'play'"):
+            _display.parse_input_snapshot([{"type": "play", "playing": True}])

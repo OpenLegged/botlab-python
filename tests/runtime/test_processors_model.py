@@ -691,6 +691,53 @@ class TestModelProcessorFakes(unittest.TestCase):
         np.testing.assert_allclose(step(0.25), [2.0, 4.0])
         self.assertEqual(len(walk.runs), 2)
 
+    def test_inference_observers_run_once_per_onnx_run_with_timing(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"] * 2.0],
+        )
+        walk_path = self.attach(walk)
+        processor = self.init_policy_processor(
+            [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}],
+            [1, 2, 1], enabledSlot=2, controlDecimation=2,
+        )
+        seen = []
+        processor.add_inference_observer(lambda *call: seen.append(call))
+        mode = np.array([0.0], np.float32)
+        obs = np.array([1.0, 2.0], np.float32)
+        gate = lambda value: np.array([value], np.float32)  # noqa: E731
+
+        processor.compute([mode, obs, gate(0.0)])  # gated off: no run, no call
+        self.assertEqual(seen, [])
+        processor.compute([mode, obs, gate(1.0)])  # the first enabled step infers
+        self.assertEqual(len(seen), 1)
+        node_id, resource_id, feeds, outputs, elapsed = seen[0]
+        self.assertEqual((node_id, resource_id), ("policy-bank", walk_path))
+        (feed,) = feeds.values()
+        np.testing.assert_array_equal(feed, [[1.0, 2.0]])
+        np.testing.assert_array_equal(next(iter(outputs.values())), [[2.0, 4.0]])
+        self.assertIsInstance(elapsed, int)
+        self.assertGreaterEqual(elapsed, 0)
+        processor.compute([mode, obs, gate(1.0)])  # decimation skips: no run, no call
+        self.assertEqual(len(seen), 1)
+        # Every registered observer sees the same run, in order; one that
+        # raises fails the compute it observed.
+        order = []
+        processor.add_inference_observer(lambda *call: order.append("second"))
+        seen.clear()
+        processor.compute([mode, obs, gate(1.0)])
+        self.assertEqual((len(seen), order), (1, ["second"]))
+        self.assertEqual(processor.inference_observer, seen and processor.inference_observers[0])
+        processor.add_inference_observer(
+            lambda *call: (_ for _ in ()).throw(RuntimeError("telemetry down"))
+        )
+        processor.compute([mode, obs, gate(1.0)])  # the skipped step runs nothing
+        with self.assertRaisesRegex(RuntimeError, "telemetry down"):
+            processor.compute([mode, obs, gate(1.0)])
+        with self.assertRaisesRegex(TypeError, "observer must be callable"):
+            processor.add_inference_observer(3)
+
     def test_policy_bank_reuses_one_session_for_shared_resource(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", [1, 2])],

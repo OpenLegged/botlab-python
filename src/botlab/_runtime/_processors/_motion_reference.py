@@ -619,11 +619,10 @@ def _assert_quaternions(motion):
         )
 
 
-def _slerp_quaternions(output, source, first_offsets, second_offsets, blend):
+def _slerp_quaternions(output, first, second, blend):
     """Vectorized shortest-path SLERP mirroring the TS ``writeSlerp``."""
-    columns = np.arange(4)
-    a = source[first_offsets[:, None] + columns].astype(np.float64)
-    b = source[second_offsets[:, None] + columns].astype(np.float64)
+    a = first.reshape(-1, 4).astype(np.float64)
+    b = second.reshape(-1, 4).astype(np.float64)
     a = a / np.linalg.norm(a, axis=1, keepdims=True)
     b = b / np.linalg.norm(b, axis=1, keepdims=True)
     dot = np.sum(a * b, axis=1)
@@ -652,14 +651,14 @@ class MotionSampleProcessor:
         self._motion = None
         self._channel = "joint_position"
         self._requested_indices = []
-        self._indices = np.zeros(0, dtype=np.int32)
+        self._frames = self._columns = None
         self._interpolation = "linear"
         self._loop = False
 
     def init(self, config, input_dims=None):
         input_dims = list(input_dims or [])
         self._motion = None
-        self._indices = np.zeros(0, dtype=np.int32)
+        self._frames = self._columns = None
         if len(input_dims) != 1 or input_dims[0] != 1:
             raise ValueError(f"[{_SAMPLE_LABEL}] time input must have dimension 1")
         self._motion_source = _resolve_motion_source(config, _SAMPLE_LABEL)
@@ -675,11 +674,18 @@ class MotionSampleProcessor:
             dtype=np.float32,
         )
         self._motion = _motion_data_from_config(config, _SAMPLE_LABEL)
-        self._indices = _resolved_indices(
-            self._motion, self._channel, self._requested_indices
-        )
+        indices = _resolved_indices(self._motion, self._channel, self._requested_indices)
         if self._channel == "body_quaternion":
             _assert_quaternions(self._motion)
+
+        # Keep a view of the source and select columns once. Contiguous
+        # channels need just a slice, arbitrary order and repeats use a gather.
+        data = _channel_source(self._motion, self._channel)
+        self._frames = data.reshape(self._motion.frame_count, -1)
+        width = _channel_width(self._channel)
+        columns = (indices.astype(np.intp)[:, None] * width + np.arange(width)).ravel()
+        start = int(columns[0])
+        self._columns = slice(start, start + columns.size) if np.all(np.diff(columns) == 1) else columns
 
     def compute(self, inputs):
         source = inputs[0] if inputs else None
@@ -693,52 +699,32 @@ class MotionSampleProcessor:
             raise ValueError(f"[{_SAMPLE_LABEL}] motion data is not loaded")
 
         frame_coordinate = self._frame_coordinate(time_value, motion)
-        first_frame = math.floor(frame_coordinate)
-        blend = frame_coordinate - first_frame
-        if self._loop:
-            second_frame = (first_frame + 1) % motion.frame_count
-            nearest_frame = math.floor(frame_coordinate + 0.5) % motion.frame_count
-        else:
-            second_frame = min(first_frame + 1, motion.frame_count - 1)
-            nearest_frame = min(
-                math.floor(frame_coordinate + 0.5), motion.frame_count - 1
-            )
-
-        data = _channel_source(motion, self._channel)
-        width = _channel_width(self._channel)
-        channel_count = (
-            motion.dof_count if self._channel.startswith("joint_") else motion.body_count
-        )
-        stride = channel_count * width
-        base = self._indices.astype(np.int64) * width
         output = self.output_buffers[0]
-
+        count = motion.frame_count
         if self._interpolation == "nearest":
-            offsets = int(nearest_frame) * stride + base
+            nearest = math.floor(frame_coordinate + 0.5)
+            index = nearest % count if self._loop else min(nearest, count - 1)
+            first = self._frames[index, self._columns]
             if self._channel == "body_quaternion":
-                _slerp_quaternions(output, data, offsets, offsets, 0.0)
+                _slerp_quaternions(output, first, first, 0.0)
             else:
-                columns = np.arange(width)
-                output[:] = data[offsets[:, None] + columns].reshape(-1)
-        elif self._channel == "body_quaternion":
-            first_offsets = int(first_frame) * stride + base
-            second_offsets = int(second_frame) * stride + base
-            _slerp_quaternions(
-                output, data, first_offsets, second_offsets, blend
-            )
+                output[:] = first
+            return
+
+        index = math.floor(frame_coordinate)
+        blend = frame_coordinate - index
+        following = (index + 1) % count if self._loop else min(index + 1, count - 1)
+        first = self._frames[index, self._columns]
+        second = self._frames[following, self._columns]
+        if self._channel == "body_quaternion":
+            _slerp_quaternions(output, first, second, blend)
         else:
-            columns = np.arange(width)
-            first_offsets = int(first_frame) * stride + base
-            second_offsets = int(second_frame) * stride + base
-            first_values = data[first_offsets[:, None] + columns].astype(np.float64)
-            second_values = data[second_offsets[:, None] + columns].astype(np.float64)
-            output[:] = (
-                first_values + blend * (second_values - first_values)
-            ).reshape(-1)
+            a = first.astype(np.float64)
+            output[:] = a + blend * (second.astype(np.float64) - a)
 
     def dispose(self):
         self._motion = None
-        self._indices = np.zeros(0, dtype=np.int32)
+        self._frames = self._columns = None
 
     def _frame_coordinate(self, time_value, motion):
         if self._loop:

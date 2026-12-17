@@ -118,10 +118,13 @@ def test_a_node_reading_another_robot_samples_that_robot(tmp_path: Path):
             binding for binding in first["executor"].observation_bindings
             if binding["type"] == "obs-mujoco-query"
         )
-        # The reference rides on the node data and lands as the first probe's scope.
+        # The reference rides on the node data and lands as the first probe's
+        # scope; the node without one observes its plan's own robot (parseNode).
         assert watched["data"]["robot"] == "first"
         assert (watched["qposOffset"], watched["namePrefix"]) == (0, "")
-        assert "robot" not in own["data"]
+        assert own["data"]["robot"] == "first"
+        assert (own["qposOffset"], own["namePrefix"]) == (0, "")
+        assert own["nodeId"].startswith("first:")
         # The first control step reads the reset state: first's probe at z = 1, second's
         # own at z = 2 — the relayed value is the watched robot's.
         np.testing.assert_allclose(watched["processor"].output_buffers[0], [0.0, 0.0, 1.0], atol=1e-7)

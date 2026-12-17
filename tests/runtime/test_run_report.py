@@ -316,7 +316,7 @@ class SessionRecordingTest(unittest.TestCase):
                 session.updateMetrics(metrics)
             self.assertIn(message, str(ctx.exception))
 
-    def test_unreported_session_leaves_every_observer_unset(self):
+    def test_unreported_session_hooks_no_recording_observer(self):
         physics = SinkingFreeBody()
         models = _host_runtime.PooledModelRuntime(pool=object())
         session = _host_runtime.LocalRuntimeSession(physics, models=models, registry=REGISTRY)
@@ -324,8 +324,11 @@ class SessionRecordingTest(unittest.TestCase):
         session.registerPolicyController(PLAN)
         with mock.patch("sys.stderr"):
             session.run(2)
-        self.assertIsNone(models.inference_observer)
+        # Without a report nothing records I/O: the only observer of the pool
+        # is the per-step inference timer, and a duck-typed node gets none.
+        self.assertEqual(models.inference_observers, [session._record_inference_time])
         self.assertIsNone(session._executor.get_processor("actor").inference_observer)
+        self.assertEqual((session._step_inference_calls, session._step_inference_ns), (0, 0))
         self.assertEqual(session.steps_completed, 2)
         self.assertIsNone(session.current_step)
 

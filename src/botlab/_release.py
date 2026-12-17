@@ -39,6 +39,7 @@ import re
 import zipfile
 from pathlib import Path
 
+from ._compat import is_relative_to
 from ._contract import MOTION_REQUIRED_FILES
 from ._errors import BotLabError
 from ._project import (
@@ -124,7 +125,7 @@ def _read_project_file(project_dir: Path, relative: str, label: str) -> bytes:
     path = project_dir / relative
     if not path.is_file():
         raise BotLabError(f'{label} "{relative}" is missing or is not a file in the project.')
-    if not path.resolve().is_relative_to(project_dir.resolve()):
+    if not is_relative_to(path.resolve(), project_dir.resolve()):
         raise BotLabError(f'{label} "{relative}" escapes the project directory.')
     return path.read_bytes()
 
@@ -360,7 +361,7 @@ def create_release_zip(project: LoadedProject) -> bytes:
     if plan is None:
         raise BotLabError(
             "Project archive carries no compiled plan (no compiled.json): this project runs "
-            "live Python (Signal.action(modify=...), a compute() node or a custom "
+            "live Python (scene effects, Signal.action(modify=...), a compute() node or a custom "
             "Controller.step()), which the embed runtime cannot execute. `botlab build` writes "
             "its project archive for the BotLab editor; a site needs a plan."
         )

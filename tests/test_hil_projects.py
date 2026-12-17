@@ -11,12 +11,19 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from botlab._project import PROJECT_IDENTITY_FILE, STANDARD_PYTHON_MAIN
 from botlab.hil.agent import AgentState
 from botlab.hil.artifacts import ProjectStore, build_digest, build_project, validate_artifact
-from botlab.hil.protocol import MAX_CHUNK_BYTES, HilError
+from botlab.hil.protocol import (
+    MAX_CHUNK_BYTES,
+    HilError,
+    Message,
+    decode_tensors,
+    encode_tensors,
+)
 from botlab.hil.worker import WorkerBackend
 
 MODEL = (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
@@ -66,6 +73,14 @@ def state(tmp_path):
     return AgentState(tmp_path / "cache", Backend(), root=tmp_path / "botlab")
 
 
+def wire_infer(model, session, seq, digest, values):
+    descriptors, sections = encode_tensors(
+        {"input": np.array(values, dtype=np.float32)}, model["inputs"])
+    header = {"op": "infer", "session": session, "seq": seq, "model": digest,
+              "inputs": descriptors}
+    return Message(header, memoryview(b"".join(sections)))
+
+
 def deploy(state, owner, value):
     return state.dispatch(owner, {"op": "projects.deploy", "artifact": value})
 
@@ -110,10 +125,10 @@ def test_stop_unload_remove_and_run_log_are_separate(state):
     session = state.dispatch(owner, {"op": "start"})["session"]
     # A deployed model loads from the selected release, without browser bytes.
     digest = value["manifest"]["models"][0]["sha256"]
-    state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
-    result = state.dispatch(owner, {"op": "infer", "session": session, "seq": 0,
-        "model": digest, "inputs": {"input": {"dtype": "float32", "shape": [1], "data": [3]}}})
-    assert result["outputs"]["output"]["data"] == [3]
+    model = state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
+    result = state.dispatch(owner, wire_infer(model, session, 0, digest, [3]))
+    outputs = decode_tensors(result["outputs"], memoryview(b"".join(result.sections)), model["outputs"])
+    assert outputs["output"].tolist() == [3]
     state.dispatch(owner, {"op": "stop", "session": session})
     assert state.loaded == selection
     assert state.models == {}
@@ -386,7 +401,7 @@ def test_worker_hang_times_out_and_next_session_recovers(tmp_path):
     try:
         handle, _, _ = worker.load(model)
         with pytest.raises(HilError, match="timed out"):
-            worker.infer(handle, {"input": {"dtype": "float32", "shape": [1], "data": [2]}})
+            worker.infer(handle, {"input": np.array([2], dtype=np.float32)})
         assert worker.process is None
         assert worker.load(model)[0] != handle
     finally:
@@ -403,9 +418,9 @@ def test_isolated_worker_runs_real_onnx(tmp_path):
         handle, inputs, outputs = worker.load(model)
         shape = inputs[0]["shape"]
         data = [float(index) for index in range(math.prod(shape))]
-        result = worker.infer(handle, {inputs[0]["name"]: {
-            "dtype": "float32", "shape": shape, "data": data}})
-        assert result[outputs[0]["name"]]["data"] == data
+        result = worker.infer(handle, {
+            inputs[0]["name"]: np.array(data, dtype=np.float32).reshape(shape)})
+        assert result[outputs[0]["name"]].ravel().tolist() == data
     finally:
         worker.reset()
 
@@ -418,12 +433,12 @@ def test_stop_terminates_hung_worker_without_blocking_management(tmp_path):
     load(state, owner, value)
     session = state.dispatch(owner, {"op": "start"})["session"]
     digest = value["manifest"]["models"][0]["sha256"]
-    state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
+    model = state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
+    request = wire_infer(model, session, 0, digest, [2])
     errors = []
     def infer():
         try:
-            state.dispatch(owner, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                "inputs": {"input": {"dtype": "float32", "shape": [1], "data": [2]}}})
+            state.dispatch(owner, request)
         except HilError as exc:
             errors.append(exc)
     thread = threading.Thread(target=infer)

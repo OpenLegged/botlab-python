@@ -510,4 +510,6 @@ def test_cli_dispatch_and_base_install_without_optional_packages(tmp_path):
     # ...while actually serving reports the missing extra instead of crashing.
     serve_process = blocked_cli(["control", "serve", "--origin", "http://127.0.0.1:5199"])
     assert serve_process.returncode == 2, serve_process.stderr
-    assert json.loads(serve_process.stdout)["error"]["code"] == "missing_dependency"
+    error = json.loads(serve_process.stdout)["error"]
+    assert error["code"] == "missing_dependency"
+    assert 'python -m pip install ".[serve]"' in error["message"]

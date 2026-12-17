@@ -190,7 +190,8 @@ class SessionComputationTest(unittest.TestCase):
         np.testing.assert_allclose(state, [3.0, 6.0])
         # Both consumers read the same sample: their input is the one buffer.
         for sink_id in ("sink", "sink-2"):
-            self.assertIs(executor._step_input_buffers[executor._id_to_index[sink_id]][0], state)
+            inputs = next(step[4] for step in executor._steps if step[0] == sink_id)
+            self.assertIs(inputs[0], state)
         # Closing the session releases the graph's computations.
         session.close()
         self.assertEqual(py._computations, {})
@@ -220,6 +221,9 @@ class _StoppingPhysics:
 
     def __init__(self):
         self.steps = 0
+
+    def robot_scope(self, robot_id):
+        return {"qpos_start": 0, "qvel_start": 0, "name_prefix": ""}
 
     def fill_observations(self, executor, last_action=None, parameters=None):
         import numpy as np

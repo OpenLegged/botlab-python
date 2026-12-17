@@ -10,6 +10,7 @@ import hashlib
 import stat
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -113,8 +114,29 @@ def test_agent_install_writes_files_and_enables(fake, monkeypatch):
     assert ["systemctl", "--user", "enable", "--now", unit.name] in fake.calls
 
 
+def test_agent_install_preserves_ort_options(fake, monkeypatch):
+    monkeypatch.setenv("BOTLAB_HIL_TOKEN", "token-1")
+    assert _agent_install(fake, "--ort-threads", "4", "--ort-spinning") == 0
+    body = _agent_unit(fake).read_text()
+    assert '"--ort-threads" "4"' in body and '"--ort-spinning"' in body
+
+
+@pytest.mark.parametrize("args", [
+    ["serve", "--host", "127.0.0.1"],
+    ["connect", "--gateway", GATEWAY, "--device", "desk-x5"],
+])
+def test_agent_forwards_ort_options_to_worker(tmp_path, monkeypatch, args):
+    worker = Mock(side_effect=RuntimeError("worker stub"))
+    monkeypatch.setattr("botlab.hil.worker.WorkerBackend", worker)
+    with pytest.raises(RuntimeError, match="worker stub"):
+        agent_main([*args, "--root", str(tmp_path), "--ort-threads", "3", "--ort-spinning"])
+    assert worker.call_args.kwargs["options"] == {"threads": 3, "allow_spinning": True}
+
+
 def test_agent_install_rejects_invalid_options(fake, monkeypatch):
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", "token-1")
+    for threads in ("0", "65"):
+        assert _agent_install(fake, "--ort-threads", threads) == 1
     assert agent_main(["install", "--gateway", "ws://192.168.1.5:50060",
                        "--device", "desk-x5", "--root", str(fake.home / "botlab")]) == 1
     assert agent_main(["install", "--gateway", GATEWAY, "--device", "bad id!",
