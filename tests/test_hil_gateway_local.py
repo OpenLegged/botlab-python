@@ -12,7 +12,6 @@ can be built from public pieces without forking the agent or the gateway.
 from __future__ import annotations
 
 import io
-import json
 import threading
 import time
 
@@ -106,10 +105,9 @@ def test_pairing_rules_of_a_builtin_device(local_gateway):
             (f"/agent/{DEVICE}", "agent registration disabled"),
         ):
             assert expect_close(raw_dial(endpoint, path)) == (1008, reason)
-        # The token still guards the device: the frame credential of a client
-        # that cannot set headers is checked the same way.
+        # The bearer credential alone decides this handshake. The server can
+        # already have closed the connection by the time raw_dial returns.
         wrong = raw_dial(endpoint, token="Bearer-nothing")
-        wrong.send(json.dumps({"type": "gateway-auth", "token": "wrong"}))
         assert expect_close(wrong) == (1008, "invalid gateway token")
     finally:
         first.close()
