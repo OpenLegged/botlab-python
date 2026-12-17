@@ -151,8 +151,15 @@ def test_opt_in_timing_does_not_change_default_frame_semantics():
         assert timing["encode_ms"] >= 0 and timing["tx"] > 0
         receive_timing = {}
         b.sendall(raw_frame(FIXTURE["helloBody"].encode()))
-        receive(a, receive_timing)
+        message = receive(a, receive_timing)
+        assert message.local_timing is receive_timing
+        assert dict(message) == json.loads(FIXTURE["helloBody"])
         assert receive_timing["decode_ms"] >= 0 and receive_timing["rx"] > 0
+        send(b, {"op": "hello", "timing": {"rx": -1}, "local_timing": {"rx": -2}})
+        untimed = receive(a)
+        assert untimed.local_timing is None
+        assert untimed["timing"] == {"rx": -1}
+        assert untimed["local_timing"] == {"rx": -2}
     finally:
         a.close()
         b.close()

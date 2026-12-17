@@ -56,9 +56,12 @@ class HilError(ValueError):
 class Message(dict):
     """Decoded JSON header plus the trailing binary tensor section (zero-copy)."""
 
-    def __init__(self, header: dict, binary: memoryview | None = None):
+    def __init__(self, header: dict, binary: memoryview | None = None, *,
+                 local_timing: dict | None = None):
         super().__init__(header)
         self.binary = binary if binary is not None else memoryview(b"")
+        # Receiver-owned measurements stay separate from peer-supplied JSON.
+        self.local_timing = local_timing
 
     def __deepcopy__(self, memo):
         # The binary view is a borrowed buffer; operation snapshots only need
@@ -175,7 +178,7 @@ def _decode(body: bytes, timing: dict | None = None) -> Message:
     if timing is not None:
         timing["decode_ms"] = (time.perf_counter() - started) * 1000
     raw = memoryview(body)[start:] if start < len(body) else memoryview(b"")
-    return Message(header, raw)
+    return Message(header, raw, local_timing=timing)
 
 
 def receive(sock: socket.socket, timing: dict | None = None) -> Message:

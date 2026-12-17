@@ -90,13 +90,24 @@ class EchoBackend:
         pass
 
 
+class BoardAgent(AgentState):
+    """Like OMO, intercept requests before delegating with the original signature."""
+
+    def dispatch(self, owner, request):
+        reply = super().dispatch(owner, request)
+        if request.get("op") == "infer":
+            reply["board_handled"] = True
+        return reply
+
+
 class AgentThread:
     """Resident board agent mirroring `botlab-agent connect`: one AgentState,
     redialing the gateway whenever a lease terminates or the link drops."""
 
-    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN):
+    def __init__(self, endpoint: str, device: str, models_dir: Path, token: str = TOKEN,
+                 *, state_type=AgentState):
         self.endpoint, self.device, self.token = endpoint, device, token
-        self.state = AgentState(models_dir, EchoBackend())
+        self.state = state_type(models_dir, EchoBackend())
         self.stop = threading.Event()
         self.stream = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -170,12 +181,13 @@ def gateway(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def board(tmp_path, monkeypatch, gateway):
+def board(request, tmp_path, monkeypatch, gateway):
     """Registered device plus a gateway target the HilHost can connect to."""
     endpoint, server_gateway = gateway
     monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
-    agent = AgentThread(endpoint, DEVICE, tmp_path / "models")
+    agent = AgentThread(endpoint, DEVICE, tmp_path / "models",
+                        state_type=getattr(request, "param", AgentState))
     wait_registered(server_gateway)
     save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
                  "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
@@ -402,6 +414,7 @@ def expect_close(raw) -> tuple[int, str]:
     return close.code, close.reason
 
 
+@pytest.mark.parametrize("board", [AgentState, BoardAgent], indirect=True)
 @pytest.mark.parametrize("gateway", [False, True], indirect=True, ids=["default", "timing"])
 def test_gateway_text_frame_auth(board, gateway, tmp_path):
     """The browser coordinator authenticates with one gateway-auth text frame,
@@ -426,6 +439,9 @@ def test_gateway_text_frame_auth(board, gateway, tmp_path):
         send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
                       "inputs": descriptors}, sections=sections)
         reply = receive(stream)
+        assert reply["ok"], reply.get("error")
+        if isinstance(board.state, BoardAgent):
+            assert reply["board_handled"] is True
         outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
         assert outputs["x"].tolist() == [2.0, 5.0]
         log = tmp_path / "relay.jsonl"

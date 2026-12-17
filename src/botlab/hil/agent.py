@@ -128,6 +128,8 @@ class AgentState:
     def dispatch(self, owner, request, timing=None):
         op = request.get("op")
         if op == "infer":
+            if timing is None and isinstance(request, Message):
+                timing = request.local_timing
             return self._infer(owner, request, timing)
         if isinstance(request, Message) and len(request.binary):
             raise HilError("Unexpected binary payload for non-infer operation")
@@ -367,12 +369,9 @@ def serve_stream(state: AgentState, stream) -> str | None:
         if check := getattr(stream, "check_lease", None):
             check()
         try:
-            # Only AgentState inference needs the optional timing argument.
-            # Device extensions keep their existing two-argument dispatch API.
-            if timing is not None and isinstance(state, AgentState) and message.get("op") == "infer":
-                result = state.dispatch(stream, message, timing)
-            else:
-                result = state.dispatch(stream, message)
+            # Board agents override dispatch(owner, request). The decoded message
+            # carries local timings through overrides that delegate to AgentState.
+            result = state.dispatch(stream, message)
             reply = {"ok": True, **result}
             if timing is not None:
                 reply["timing"] = timing
