@@ -5,11 +5,12 @@ MuJoCo, the signal graph, project Python and keyboard controls. Project `Model`
 declarations are reused; neither a robot-specific network service nor a desktop
 is required on the target.
 
-The current execution type is **model-service**. It provides target preparation,
-versioned model deployment and synchronous inference, not deployment of the
-complete controller or a hard real-time scheduler. The feature is currently an
-unreleased local development change. Install matching SDK and browser-runtime
-builds; a published older wheel or cached editor may not contain these features.
+This guide covers the standalone model service and the SDK's HIL interfaces.
+Use matching SDK and browser builds. For full controller deployment with BotLab's
+**Add device** panel, use the [OMO board guide](https://github.com/OpenLegged/onboard-magic-os/blob/1c9f7b2c093f0c467c70e060c6923e242de986a1/docs/hil-assistant.en.md).
+With OMO installed, use `omo start` to start the shared service and `omo status`
+to inspect it. For direct connections, read `omo token` in a private board
+terminal. Keep that token separate from the standalone gateway credentials below.
 
 ## Prepare a target from a clean system
 
@@ -358,10 +359,13 @@ ONNX Runtime CPU
 - Browser toolbar/runtime: source lives in the BotLab engine repository and is
   exported as the SDK's separately installed runtime archive.
 
-HIL protocol version 2 uses length-prefixed frames with a JSON header.
-Inference appends little-endian FP32 tensors in descriptor order, using the
-OIP v2 binary tensor extension. Peers must both support v2. Project management
-capabilities are negotiated separately. The Host and
+HIL v2 uses length-prefixed frames with a 4-byte-aligned JSON header.
+Each inference descriptor carries `name`, `shape`, `datatype: "FP32"` and
+`parameters.binary_data_size`. The raw little-endian FP32 tensors follow in
+descriptor order (Open Inference Protocol v2 binary tensor extension).
+The browser, host and Agent must all support v2. On a version mismatch,
+upgrade the board Agent and refresh the browser. There is no v1 fallback.
+Project management capabilities are negotiated separately. The Host and
 updated Agent advertise `deploymentVersions: 1`; manager version switching and
 individual version deletion require this Agent capability and otherwise ask you
 to update the Agent first.
@@ -372,6 +376,19 @@ and other operation errors retain the existing disconnect behavior. Models and
 builds use SHA-256 identities. Named tensors carry dtype, shape and data; session and
 sequence IDs reject stale inference results. Errors never silently switch to
 local inference. Metrics measure real successful backend calls and latency.
+
+The standalone ONNX Runtime backend uses sequential CPU execution, full graph
+optimization and preallocated I/O binding for static positive FP32 shapes.
+Use `--ort-threads N` (1–64, default 2) to set intra-op threads. Thread spinning
+is off by default. Use `--ort-spinning` to enable it. Both options work with
+`botlab-agent`, `botlab-agent connect` and `botlab-agent install`. The hello
+response reports the backend settings.
+
+For benchmark runs, set `BOTLAB_HIL_TIMING=1` before starting the standalone
+Agent to collect stage timings. On the standalone gateway set that variable
+and `BOTLAB_HIL_GATEWAY_TIMING_FILE` to a writable file to log direction,
+frame size and timestamps as JSON Lines. Both are disabled by default. See
+`scripts/hil_sim/README.md` in the source checkout for the local benchmark.
 
 The generic Linux adapter can be reused across compatible boards. A new
 accelerator requires a compatible build/conversion path and execution backend,
@@ -538,6 +555,6 @@ botlab ui export --botlab /path/to/BotLab --out /tmp/botlab-browser-runtime.zip
 botlab ui fetch --archive /tmp/botlab-browser-runtime.zip
 ```
 
-The archive contains `botlab-capabilities.json` with `hilProtocol: 1`. The CLI
+The archive contains `botlab-capabilities.json` with `hilProtocol: 2`. The CLI
 rejects `--hil` with incompatible cached runtimes. Installing a Python wheel alone
 does not update the browser code. No online BotLab deployment is needed.

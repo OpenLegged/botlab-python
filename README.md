@@ -67,6 +67,13 @@ policy-specific behavior.
 
 ## Hardware-in-the-loop
 
+For BotLab's **Add device** workflow and full controller deployment, follow the
+[OMO board guide](https://github.com/OpenLegged/onboard-magic-os/blob/1c9f7b2c093f0c467c70e060c6923e242de986a1/docs/hil-assistant.en.md).
+One OMO service handles both SSH forwarding and a direct LAN or USB network
+connection. Use the installation command from your version of BotLab.
+
+### Standalone model inference
+
 Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
 BotLab can inspect a clean system, help configure a supported network interface,
 and install its Agent plus matching Linux inference dependencies. The board needs
@@ -86,10 +93,10 @@ target manager keeps multiple projects and versions under `~/botlab/projects/`; 
 at a time. The CLI also supports `botlab target discover/add/inspect/provision`,
 `botlab deploy --target <name>`, and `botlab run --hil <name>`.
 
-This unreleased implementation uses ONNX Runtime CPU on compatible Linux
-ARM64/x86_64 targets over verified SSH forwarding. It is model-service HIL, not
-full-controller deployment or hard real-time scheduling. RDK X5 is an example;
-BPU/MCU support and per-project dependency environments are not implemented.
+The standalone Agent runs ONNX Runtime CPU on compatible Linux ARM64/x86_64
+targets over verified SSH forwarding. It serves model inference while the host
+runs the controller. Existing scripts can keep using `botlab-agent` and
+`botlab-hil-gateway`. OMO embeds the SDK and manages its own board service.
 Install the matching SDK and browser runtime. See the [HIL guide](docs/hil.md)
 for first connection, CLI commands, deployment layout and current limits.
 
