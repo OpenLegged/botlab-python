@@ -125,10 +125,10 @@ class AgentState:
                 self.loaded = self.project_owner = None
             self.store.cancel_stagings(owner)
 
-    def dispatch(self, owner, request):
+    def dispatch(self, owner, request, timing=None):
         op = request.get("op")
         if op == "infer":
-            return self._infer(owner, request)
+            return self._infer(owner, request, timing)
         if isinstance(request, Message) and len(request.binary):
             raise HilError("Unexpected binary payload for non-infer operation")
         operation = self.operations.get(op) if isinstance(op, str) else None
@@ -220,7 +220,7 @@ class AgentState:
                 return self.store.remove(project_id, build_id)
         raise HilError("Unknown project operation")
 
-    def _infer(self, owner, request):
+    def _infer(self, owner, request, timing=None):
         with self.lock:
             if self.owner is not owner or not self.session or request.get("session") != self.session:
                 raise HilError("Stale or inactive HIL session")
@@ -231,20 +231,32 @@ class AgentState:
             if model not in self.models:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
+            validate_started = time.perf_counter() if timing is not None else 0.0
             raw = request.binary if isinstance(request, Message) else memoryview(b"")
             feed = decode_tensors(request.get("inputs"), raw, inputs)
+            if timing is not None:
+                timing["validate_in_ms"] = (time.perf_counter() - validate_started) * 1000
             self.sequence = seq
             session = self.session
         # Native backend execution must never hold the management lock. The CLI
         # backend is a killable process with a bounded inference deadline.
         started = time.perf_counter()
-        result = self.backend.infer(handle, feed)
+        if timing is not None and callable(getattr(self.backend, "infer_timed", None)):
+            timing["worker"] = {}
+            result = self.backend.infer_timed(handle, feed, timing["worker"])
+        else:
+            result = self.backend.infer(handle, feed)
         elapsed = (time.perf_counter() - started) * 1000
+        if timing is not None:
+            timing["ipc_ms"] = elapsed
         with self.lock:
             if self.session != session or self.owner is not owner:
                 raise HilError("Inference finished after its session was stopped")
+            validate_started = time.perf_counter() if timing is not None else 0.0
             result = tensors(result, outputs)
             descriptors, sections = pack_tensors(result, outputs)
+            if timing is not None:
+                timing["validate_out_ms"] = (time.perf_counter() - validate_started) * 1000
             self.calls += 1
             return InferReply({"session": session, "seq": seq, "outputs": descriptors,
                                "inference_ms": elapsed, "calls": self.calls}, sections)
@@ -332,10 +344,13 @@ def serve_stream(state: AgentState, stream) -> str | None:
     connection whose lease was revoked elsewhere rejects the frames it
     already had queued instead of serving them.
     """
+    from .protocol import TIMING
+
     stream.settimeout(120)
     while True:
+        timing = {} if TIMING else None
         try:
-            message = receive(stream)
+            message = receive(stream, timing)
         except (TimeoutError, socket.timeout):
             # Idle keep-alive: a coordinator may compile for minutes before its
             # first frame. Transport pings own connection liveness, so a read
@@ -352,8 +367,16 @@ def serve_stream(state: AgentState, stream) -> str | None:
         if check := getattr(stream, "check_lease", None):
             check()
         try:
-            result = state.dispatch(stream, message)
-            send(stream, {"ok": True, **result}, sections=getattr(result, "sections", ()))
+            # Only AgentState inference needs the optional timing argument.
+            # Device extensions keep their existing two-argument dispatch API.
+            if timing is not None and isinstance(state, AgentState) and message.get("op") == "infer":
+                result = state.dispatch(stream, message, timing)
+            else:
+                result = state.dispatch(stream, message)
+            reply = {"ok": True, **result}
+            if timing is not None:
+                reply["timing"] = timing
+            send(stream, reply, timing, sections=getattr(result, "sections", ()))
         except StreamEnded as ended:
             return ended.reason
         except Exception as exc:
@@ -385,6 +408,24 @@ class AgentHandler(socketserver.BaseRequestHandler):
             self.server.state.disconnect(self.request)
 
 
+def _backend_arguments(parser):
+    parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+    parser.add_argument("--ort-threads", type=int, default=2, help="ONNX Runtime intra-op threads (1-64, default 2)")
+    parser.add_argument("--ort-spinning", action="store_true", help="Allow ORT threads to spin between runs")
+
+
+def _validate_backend_options(options) -> None:
+    if type(options.ort_threads) is not int or not 1 <= options.ort_threads <= 64:
+        raise HilError("--ort-threads must be an integer between 1 and 64")
+
+
+def _backend_options(options) -> dict:
+    return {
+        "threads": options.ort_threads,
+        "allow_spinning": getattr(options, "ort_spinning", False),
+    }
+
+
 def _connect(options) -> int:
     """Resident outbound mode: dial the gateway and serve frames over WebSocket."""
     from .worker import WorkerBackend
@@ -392,7 +433,8 @@ def _connect(options) -> int:
 
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
@@ -458,7 +500,9 @@ def _install(options) -> int:
         _agent_unit(root), f"BotLab HIL gateway agent ({options.device})",
         [sys.executable, "-m", "botlab.hil.agent", "connect",
          "--gateway", options.gateway, "--device", options.device,
-         "--root", str(root), "--backend", options.backend],
+         "--root", str(root), "--backend", options.backend,
+         "--ort-threads", str(options.ort_threads),
+         *(["--ort-spinning"] if options.ort_spinning else [])],
         root / "agent" / "gateway-token.env", {"BOTLAB_HIL_TOKEN": token},
         network_online=True, enable_linger=options.enable_linger)
     _report_install(summary)
@@ -497,7 +541,7 @@ def main(argv=None):
         parser.add_argument("--device", required=True, help="device ID to register as")
         parser.add_argument("--root", type=Path, default=Path("~/botlab"), help="Agent and project storage root")
         parser.add_argument("--models-dir", type=Path, help="Legacy model cache (default: ROOT/cache/models)")
-        parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+        _backend_arguments(parser)
         parser.add_argument("--inference-timeout", type=float, default=3.0,
                             help="Backend inference deadline in seconds")
         parser.add_argument("--retry-interval", type=float, default=5.0,
@@ -506,6 +550,7 @@ def main(argv=None):
         options = parser.parse_args(argv[1:])
         try:
             options.gateway = gateway_endpoint(options.gateway)
+            _validate_backend_options(options)
         except HilError as exc:
             print(f"botlab-agent connect: {exc}", file=sys.stderr)
             return 1
@@ -518,7 +563,7 @@ def main(argv=None):
         if install:
             parser.add_argument("--gateway", required=True, help="ws:// gateway origin (loopback only)")
             parser.add_argument("--device", required=True, help="device ID to register as")
-            parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+            _backend_arguments(parser)
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
@@ -526,6 +571,8 @@ def main(argv=None):
                             help="Agent and project storage root (keys the unit name)")
         options = parser.parse_args(argv[1:])
         try:
+            if install:
+                _validate_backend_options(options)
             return (_install if install else _uninstall)(options)
         except HilError as exc:
             print(f"botlab-agent {argv[0]}: {exc}", file=sys.stderr)
@@ -537,14 +584,19 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=50051)
     parser.add_argument("--root", type=Path, default=Path("~/botlab"), help="Agent and project storage root")
     parser.add_argument("--models-dir", type=Path, help="Legacy model cache (default: ROOT/cache/models)")
-    parser.add_argument("--backend", default="onnxruntime", help="onnxruntime or module:factory")
+    _backend_arguments(parser)
     parser.add_argument("--inference-timeout", type=float, default=3.0,
                         help="Backend inference deadline in seconds")
     options = parser.parse_args(argv)
+    try:
+        _validate_backend_options(options)
+    except HilError as exc:
+        parser.error(str(exc))
     from .worker import WorkerBackend
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
-                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout), root=root)
+                       WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
+                                     options=_backend_options(options)), root=root)
     with AgentServer((options.host, options.port), state) as server:
         print(f"BotLab HIL agent: {options.host}:{server.server_address[1]} ({options.backend})", flush=True)
         try:

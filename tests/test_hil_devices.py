@@ -480,6 +480,31 @@ def test_connection_helper_requires_installation(tmp_path):
     assert b'Install and connect first' in error
 
 
+@pytest.mark.parametrize("version", [1, 2.0])
+def test_connection_helper_rejects_incompatible_agent(tmp_path, version):
+    import socket
+    import struct
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        agent = _make_fake_agent(tmp_path, port)
+        with _start_local_connection_helper(tmp_path, port) as child:
+            with listener.accept()[0] as stream:
+                stream.settimeout(3)
+                with stream.makefile("rb") as request:
+                    size = struct.unpack("!I", request.read(4))[0]
+                    assert json.loads(request.read(size)) == {"version": 2, "op": "hello"}
+                payload = json.dumps({"version": version, "ok": True, "device": {}}).encode()
+                stream.sendall(struct.pack("!I", len(payload)) + payload)
+            _, error = child.communicate(timeout=5)
+            assert child.returncode != 0
+            assert b"Agent version mismatch" in error
+        assert not (agent / "starts").exists()
+
+
 def test_connection_helper_starts_once_and_keeps_login_until_eof(tmp_path):
     import os
     import signal

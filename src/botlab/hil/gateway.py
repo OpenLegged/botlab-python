@@ -30,6 +30,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
@@ -130,7 +131,7 @@ class _LocalStream(WebSocketStream):
 class Gateway:
     """Pair with resident agents or one built-in (device_id, serve_stream) handler."""
 
-    def __init__(self, token: str, *, local=None, direct=False):
+    def __init__(self, token: str, timing_path: str | None = None, *, local=None, direct=False):
         if direct:
             if local is None:
                 raise HilError("Direct access requires a built-in device")
@@ -140,6 +141,8 @@ class Gateway:
             device_id, serve = local
             if not isinstance(device_id, str) or not device_id or not callable(serve):
                 raise HilError("a built-in gateway device is (device id, serve_stream callable)")
+        self.timing = open(timing_path, "a", encoding="utf-8") if timing_path else None
+        self.timing_lock = threading.Lock()
         self.direct = direct
         self.token = token
         self.lock = threading.Lock()
@@ -148,6 +151,31 @@ class Gateway:
         self.local = local
         if local is not None:
             self.agents[local[0]] = _Agent(None)  # Permanent registration, same pairing lock.
+
+    def _forward(self, peer, message, direction):
+        if self.timing is None:
+            peer.send(message)
+            return
+        rx = time.time()
+        peer.send(message)
+        # A diagnostic write failure must not sever an active control connection.
+        record = {"dir": direction, "bytes": len(message), "rx": rx, "done": time.time()}
+        with self.timing_lock:
+            if self.timing is None:
+                return
+            try:
+                self.timing.write(json.dumps(record) + "\n")
+                self.timing.flush()
+            except OSError:
+                self._stop_timing()
+
+    def _stop_timing(self):
+        log, self.timing = self.timing, None
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -303,7 +331,7 @@ class Gateway:
                     websocket.close(1008, "agent spoke before pairing")
                     break
                 try:
-                    host.send(message)
+                    self._forward(host, message, "down")
                 except Exception:
                     break
         finally:
@@ -365,7 +393,7 @@ class Gateway:
                     websocket.close(1008, "binary frames required")
                     break
                 try:
-                    agent.websocket.send(message)
+                    self._forward(agent.websocket, message, "up")
                 except Exception:
                     break
         finally:
@@ -526,10 +554,18 @@ def main(argv=None) -> int:
                         help="print the shared token at startup (operator channel only)")
     options = parser.parse_args(argv)
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
-    gateway = Gateway(token)
+    from .protocol import TIMING
+
+    timing_path = os.environ.get("BOTLAB_HIL_GATEWAY_TIMING_FILE") if TIMING else None
+    try:
+        gateway = Gateway(token, timing_path)
+    except OSError as error:
+        print(f"Cannot open gateway timing log: {error}", file=sys.stderr)
+        return 2
     try:
         server = make_server(gateway, options.host, options.port)
     except OSError as error:
+        gateway._stop_timing()
         print(f"Gateway cannot listen on {options.host}:{options.port}: {error}", file=sys.stderr)
         return 2
     port = server.socket.getsockname()[1]
@@ -545,6 +581,8 @@ def main(argv=None) -> int:
         pass
     finally:
         server.shutdown()
+        with gateway.timing_lock:
+            gateway._stop_timing()
     return 0
 
 

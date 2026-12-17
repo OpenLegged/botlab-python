@@ -145,8 +145,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             capability = json.loads((runtime / "botlab-capabilities.json").read_text())
         except (OSError, ValueError):
             capability = {}
-        if capability.get("hilProtocol") != 1:
-            raise BotLabError("The cached browser runtime does not support HIL v1. Install a matching runtime with `botlab ui fetch --archive <path>`.")
+        from .hil.protocol import VERSION
+
+        version = capability.get("hilProtocol") if isinstance(capability, dict) else None
+        if type(version) is not int or version != VERSION:
+            raise BotLabError(f"The cached browser runtime does not support HIL v{VERSION}. Install a matching runtime with `botlab ui fetch --archive <path>`.")
     try:
         hil = HilHost(project_dir, selected_target=target) if args.host in ("127.0.0.1", "localhost") else None
     except ValueError as error:

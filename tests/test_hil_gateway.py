@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from botlab.hil import protocol
 from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway
@@ -153,8 +154,10 @@ def wait_replaced(server_gateway: Gateway, previous, device: str = DEVICE) -> No
 
 
 @pytest.fixture
-def gateway():
-    server_gateway = Gateway(TOKEN)
+def gateway(request, tmp_path, monkeypatch):
+    timing = getattr(request, "param", False)
+    monkeypatch.setattr(protocol, "TIMING", timing)
+    server_gateway = Gateway(TOKEN, timing_path=str(tmp_path / "relay.jsonl") if timing else None)
     server = ws_serve(server_gateway.handler, "127.0.0.1", 0,
                       max_size=64 * 1024 * 1024, ping_interval=5, ping_timeout=5)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -162,6 +165,8 @@ def gateway():
     yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", server_gateway
     server.shutdown()
     thread.join(timeout=5)
+    with server_gateway.timing_lock:
+        server_gateway._stop_timing()
 
 
 @pytest.fixture
@@ -397,10 +402,11 @@ def expect_close(raw) -> tuple[int, str]:
     return close.code, close.reason
 
 
-def test_gateway_text_frame_auth(board, gateway):
+@pytest.mark.parametrize("gateway", [False, True], indirect=True, ids=["default", "timing"])
+def test_gateway_text_frame_auth(board, gateway, tmp_path):
     """The browser coordinator authenticates with one gateway-auth text frame,
     then runs the full device-chain flow unchanged."""
-    endpoint, _ = gateway
+    endpoint, relay = gateway
     raw = dial_unauthenticated(endpoint)
     raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
     stream = WebSocketStream(raw)
@@ -422,6 +428,17 @@ def test_gateway_text_frame_auth(board, gateway):
         reply = receive(stream)
         outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
         assert outputs["x"].tolist() == [2.0, 5.0]
+        log = tmp_path / "relay.jsonl"
+        if protocol.TIMING:
+            for key in ("validate_in_ms", "validate_out_ms", "ipc_ms", "encode_ms", "decode_ms"):
+                assert reply["timing"][key] >= 0
+            with relay.timing_lock:
+                records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert {record["dir"] for record in records} == {"up", "down"}
+            assert all(set(record) == {"dir", "bytes", "rx", "done"} for record in records)
+        else:
+            assert "timing" not in reply
+            assert not log.exists()
     finally:
         stream.close()
 
