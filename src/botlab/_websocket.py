@@ -42,20 +42,22 @@ def serve(handler, host, port, **options):
         options.pop("max_queue", None)
         options.setdefault("close_timeout", 1)
     if "ping_interval" in parameters:
-        return _serve(handler, host, port, **options)
-    interval = options.pop("ping_interval", 20)
-    timeout = options.pop("ping_timeout", 20)
+        handle = handler
+    else:
+        interval = options.pop("ping_interval", 20)
+        timeout = options.pop("ping_timeout", 20)
 
-    def handle(websocket):
-        stopped = start_keepalive(websocket, interval, timeout)
-        try:
-            handler(websocket)
-        finally:
-            stopped.set()
+        def handle(websocket):
+            stopped = start_keepalive(websocket, interval, timeout)
+            try:
+                handler(websocket)
+            finally:
+                stopped.set()
 
     server = _serve(handle, host, port, **options)
-    # websockets 13.1 writes to a POSIX pipe on shutdown but leaves both
-    # descriptors open. Wait for serve_forever to release its server reference.
+    # Both 13.1 and 16.x leave a POSIX wakeup pipe open after shutdown.
+    # Wait for serve_forever to release the server before closing the pipe.
+    # Newer versions manage a socket pair themselves.
     for name in ("shutdown_watcher", "shutdown_notifier"):
         descriptor = getattr(server, name, None)
         if isinstance(descriptor, int):

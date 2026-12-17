@@ -9,9 +9,12 @@ project's control_hz) is measured on real hardware via `botlab target bench`.
 from __future__ import annotations
 
 import base64
+import errno
+import gc
 import hashlib
 import inspect
 import json
+import os
 import struct
 import threading
 import time
@@ -47,6 +50,27 @@ DEVICE = "bench-board"
 # websockets 17.1+ gates the historical connect (a plain connection object)
 # behind legacy=True; 16.x, the Python 3.10 line, has only that behavior.
 LEGACY = {"legacy": True} if "legacy" in inspect.signature(ws_connect).parameters else {}
+
+
+def test_server_shutdown_releases_wakeup_pipe():
+    from botlab._websocket import serve
+
+    direct = {"proxy": None} if "proxy" in inspect.signature(ws_connect).parameters else {}
+    with serve(lambda ws: None, "127.0.0.1", 0) as server:
+        handles = [getattr(server, name, None) for name in ("shutdown_watcher", "shutdown_notifier")]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        with ws_connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}", **direct):
+            pass
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    del server
+    gc.collect()
+    for handle in handles:
+        if isinstance(handle, int):  # POSIX pipe in websockets 13.1 and 16.x
+            with pytest.raises(OSError) as error:
+                os.fstat(handle)
+            assert error.value.errno == errno.EBADF
 
 
 class EchoBackend:
