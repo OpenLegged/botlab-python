@@ -98,7 +98,8 @@ IGNORED_DIRECTORIES = frozenset({
 # botlab.project.json of its unpacked release.zip (editor isLocalBuildArtifact),
 # and the log MuJoCo writes into the working directory of a native run, which
 # is the project directory.
-_LOCAL_BUILD_ARTIFACTS = frozenset({"release.zip", "compiled.json", "botlab.project.json", "MUJOCO_LOG.TXT"})
+PLAN_FILE = "control-plan.json"
+_LOCAL_BUILD_ARTIFACTS = frozenset({"release.zip", "compiled.json", PLAN_FILE, "botlab.project.json", "MUJOCO_LOG.TXT"})
 # public/templates register their gallery metadata in a root manifest.json. It is
 # platform metadata, not a project file: the editor never loads it from a template
 # and skips it when a template folder is opened directly.
@@ -527,12 +528,11 @@ def _load_project(project_dir: Path) -> LoadedProject:
             "Simulation.run(...) with a PolicyController or a Controller."
         )
 
-    # A modify() hook, a custom Controller or a compute() node needs a live
-    # Python runtime: the editor debug loop runs it in Pyodide and
-    # `botlab run --native` / `--headless` run it locally. The project archive
-    # is still written (import-only), but without a compiled plan: the embed
-    # and `--site` have no Python and refuse it by name.
-    live_python = has_modifier or has_custom_controller or _plan_has_computation(plan)
+    # A static plan never carries live Python. Sites and deployed plans must
+    # preserve source execution whenever a host callback is still needed.
+    live_python = (
+        has_modifier or has_custom_controller or _plan_has_computation(plan) or _requires_scene_callbacks(manifest)
+    )
     compiled_plan = None if live_python else plan
 
     digest = python_release_project_digest(manifest, source_files)
@@ -562,6 +562,10 @@ def _required_node_types(plan: dict) -> list[str]:
 def _plan_has_computation(plan: dict | None) -> bool:
     """A ``compute()`` node (``proc-python``) is per-frame project Python."""
     return plan is not None and "proc-python" in _required_node_types(plan)
+
+
+def _requires_scene_callbacks(manifest: dict) -> bool:
+    return any(item["kind"] == "scene" and item["config"].get("effects") for item in manifest["resources"])
 
 
 def _plan_entries(plan: dict) -> list[dict]:

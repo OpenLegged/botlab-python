@@ -47,9 +47,14 @@ def robot_observation(layout, data):
     qpos = np.asarray(data.qpos, dtype=np.float64)
     qvel = np.asarray(data.qvel, dtype=np.float64)
     actuator_force = np.asarray(data.actuator_force, dtype=np.float64)
+    scene_qpos, scene_qvel = qpos.tolist(), qvel.tolist()
     return {
-        "qpos": qpos.tolist(),
-        "qvel": qvel.tolist(),
+        "qpos": scene_qpos,
+        "qvel": scene_qvel,
+        "scene_qpos": scene_qpos,
+        "scene_qvel": scene_qvel,
+        "robot_qpos": scene_qpos[qpos_start : joints + dimension],
+        "robot_qvel": scene_qvel[qvel_start : velocities + dimension],
         "joint_position": qpos[joints : joints + dimension].tolist(),
         "joint_velocity": qvel[velocities : velocities + dimension].tolist(),
         "joint_torque": actuator_force[actuator_start : actuator_start + dimension].tolist(),
