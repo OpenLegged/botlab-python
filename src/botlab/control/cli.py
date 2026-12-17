@@ -87,9 +87,8 @@ def run(args: argparse.Namespace) -> dict:
         except ImportError as error:
             raise ControlError(
                 "missing_dependency",
-                "botlab control serve needs the serve extra: "
-                "pip install "
-                "'botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main'",
+                "botlab control serve requires aiohttp. From the matching botlab-python checkout, "
+                'run python -m pip install ".[serve]"',
             ) from error
         try:
             return serve_middleware(args)

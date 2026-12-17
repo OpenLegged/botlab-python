@@ -634,4 +634,3 @@ def create_controller(sim):
             "ctrl_indices", "qpos_indices", "qvel_indices",
         }
         assert list(substep_pd["kps"]) == [5.0]
-

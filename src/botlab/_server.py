@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import http.server
+import ipaddress
 import json
 import secrets
 import socketserver
@@ -58,7 +59,6 @@ class NativeSession:
 
     runner: NativeRunner
     token: str
-    hosts: set[str]
     origins: set[str]
 
     @property
@@ -136,16 +136,25 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # The editor serves project files and may include HIL or native session
+        # credentials. Validate the loopback Host before dispatching any method.
+        hosts = self.server.botlab_hosts
+        if hosts is not None and (
+            len(self.headers.get_all("Host", [])) != 1 or self.headers["Host"] not in hosts
+        ):
+            self.send_error(403, "Invalid Host")
+            return False
+        return True
+
     def do_GET(self):
         server = self.server  # type: ignore[attr-defined]
         request_path = _request_path(self.path)
-        if getattr(server, "botlab_hil", None) is not None:
-            if not self._hil_host_allowed():
-                self.send_error(403, "Invalid Host")
-                return
-            if request_path.startswith("hil/"):
-                self._serve_hil("GET", request_path)
-                return
+        if getattr(server, "botlab_hil", None) is not None and request_path.startswith("hil/"):
+            self._serve_hil("GET", request_path)
+            return
         if request_path == "embed.html":
             self.send_error(
                 404,
@@ -167,20 +176,19 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
-    def _hil_host_allowed(self) -> bool:
-        return self.headers.get("Host") in self.server.botlab_hil_hosts
-
     def _local_session_allowed(
-        self, token_header: str, token: str, hosts: set[str], origins: set[str]
+        self, token_header: str, token: str, origins: set[str]
     ) -> bool:
-        """Loopback Host, the session token in a custom header (a cross-origin
+        """Check the session token in a custom header (a cross-origin
         page cannot add one without a preflight this server never answers),
         and an Origin that is this server's own when present."""
-        origin = self.headers.get("Origin")
+        tokens = self.headers.get_all(token_header, [])
+        sources = self.headers.get_all("Origin", [])
         return (
-            self.headers.get("Host") in hosts
-            and secrets.compare_digest(self.headers.get(token_header, ""), token)
-            and (origin is None or origin in origins)
+            len(tokens) == 1
+            and tokens[0].isascii()
+            and secrets.compare_digest(tokens[0], token)
+            and (not sources or (len(sources) == 1 and sources[0] in origins))
         )
 
     def _send_json(self, status: int, payload: dict) -> None:
@@ -226,7 +234,7 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         a fresh child on the text files the page sends."""
         session = self.server.botlab_native  # type: ignore[attr-defined]
         if not self._local_session_allowed(
-            "X-Botlab-Native-Token", session.token, session.hosts, session.origins
+            "X-Botlab-Native-Token", session.token, session.origins
         ):
             self.close_connection = True
             self._send_json(403, {"error": "Native runner requests require the local session token and origin."})
@@ -272,7 +280,7 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
     def _serve_hil(self, method: str, path: str) -> None:
         server = self.server
         if not self._local_session_allowed(
-            "X-Botlab-Hil-Token", server.botlab_hil_token, server.botlab_hil_hosts, server.botlab_hil_origins
+            "X-Botlab-Hil-Token", server.botlab_hil_token, server.botlab_hil_origins
         ):
             self.close_connection = True
             self._send_json(403, {"error": "HIL requests require the local session token and origin."})
@@ -436,25 +444,26 @@ def start_project_server(
             "or `botlab ui fetch --archive <botlab-browser-runtime.zip>`."
         )
 
-    if hil is not None and host not in ("127.0.0.1", "localhost"):
+    loopback = host in ("127.0.0.1", "localhost")
+    if native_runner is not None and not loopback:
+        raise BotLabError("Native runs require --host 127.0.0.1 or localhost.")
+    if hil is not None and not loopback:
         raise BotLabError("HIL requires --host 127.0.0.1 or localhost.")
-    handler = BotlabUIRequestHandler
-    handler.directory = str(ui_dir)
-    httpd = _run_server(host, port, handler)
+    httpd = _run_server(host, port, BotlabUIRequestHandler)
     httpd.botlab_ui_dir = ui_dir  # type: ignore[attr-defined]
     httpd.botlab_project_dir = project_dir.resolve()  # type: ignore[attr-defined]
     bound_host, bound_port = httpd.socket.getsockname()
-    hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
+    hosts = {f"{bound_host}:{bound_port}", f"localhost:{bound_port}"}
+    httpd.botlab_hosts = hosts if loopback or ipaddress.ip_address(bound_host).is_loopback else None
     origins = {f"http://{value}" for value in hosts}
     if hil is not None:
         httpd.botlab_hil = hil
         httpd.botlab_hil_token = secrets.token_urlsafe(32)
-        httpd.botlab_hil_hosts = hosts
         httpd.botlab_hil_origins = origins
     # ``botlab run --native``: set from the start, so a page that loads before
     # the runner is up sees the token and polls ``native/display``.
     httpd.botlab_native = (  # type: ignore[attr-defined]
-        None if native_runner is None else NativeSession(native_runner, secrets.token_urlsafe(32), hosts, origins)
+        None if native_runner is None else NativeSession(native_runner, secrets.token_urlsafe(32), origins)
     )
     displayed_host = "localhost" if bound_host == "0.0.0.0" else bound_host
     return httpd, f"http://{displayed_host}:{bound_port}"

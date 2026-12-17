@@ -84,11 +84,9 @@ import numpy as np
 try:
     import mujoco
 except ImportError as _error:  # pragma: no cover - environment guard
-    raise ImportError(
-        "[_observations] the native observation layer requires the mujoco "
-        'runtime extra (pip install '
-        '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
-    ) from _error
+    from .._deps import RUNTIME_INSTALL_HINT
+
+    raise ImportError(f"The native observation layer requires mujoco. {RUNTIME_INSTALL_HINT}") from _error
 
 # Names this package dispatches through, pulled from the submodules. The
 # redundant ``as`` aliases are deliberate re-exports of names that other modules

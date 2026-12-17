@@ -11,21 +11,30 @@ import pytest
 VERIFY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/verify_wheel.py"))
 
 
-def _wheel(tmp_path: Path, *, missing_doc: bool = False) -> Path:
+def _wheel(tmp_path: Path, *, missing: str | None = None) -> Path:
     wheel = tmp_path / "candidate.whl"
-    names = ["botlab/_cli.py", "botlab/_runtime/run.py"]
+    names = [
+        "botlab/_cli.py", "botlab/sdk/__init__.py", "botlab/_control_plan.py",
+        "botlab/_runtime/run.py", "botlab/control/serve_service.py",
+        "botlab/hil/agent.py", "botlab/hil/gateway.py", "botlab/hil/protocol.py",
+    ]
     names.extend(f"botlab/docs/{name}" for name in VERIFY["DOCS"])
-    if missing_doc:
-        names.remove("botlab/docs/error-guide.md")
+    if missing:
+        names.remove(missing)
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in names:
             archive.writestr(name, "fixture")
     return wheel
 
 
-def test_gate_requires_bundled_docs(tmp_path):
-    with pytest.raises(ValueError, match="error-guide.md"):
-        VERIFY["verify_archive"](_wheel(tmp_path, missing_doc=True))
+@pytest.mark.parametrize("name", [
+    "botlab/docs/error-guide.md", "botlab/_control_plan.py", "botlab/hil/agent.py",
+    "botlab/hil/gateway.py", "botlab/hil/protocol.py",
+])
+def test_gate_requires_docs_and_runtime_modules(tmp_path, name):
+    with pytest.raises(ValueError, match="missing required files") as exc:
+        VERIFY["verify_archive"](_wheel(tmp_path, missing=name))
+    assert name in str(exc.value)
 
 
 def test_gate_refuses_a_ui_snapshot_in_the_wheel(tmp_path):

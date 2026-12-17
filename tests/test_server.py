@@ -9,9 +9,9 @@ regression (per-file access logs) without starting a full server thread.
 from __future__ import annotations
 
 import json
-import socketserver
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -19,18 +19,15 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from botlab._errors import BotLabError
 from botlab._server import (
-    BotlabUIRequestHandler,
     NativeRunnerBusyError,
     NativeRunnerStartError,
     NativeSession,
     local_project_payload,
     print_startup_banner,
+    start_project_server,
 )
-
-
-class _QuietServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
 
 
 @contextmanager
@@ -42,20 +39,56 @@ def _running_server(project_dir: Path, tmp_path: Path):
     )
     (ui_dir / "embed.html").write_text("<html>embed</html>", encoding="utf-8")
 
-    handler = BotlabUIRequestHandler
-    handler.directory = str(ui_dir)
-    server = _QuietServer(("127.0.0.1", 0), handler)
-    server.botlab_ui_dir = ui_dir
-    server.botlab_native = None
-    server.botlab_project_dir = project_dir
+    server, base = start_project_server(project_dir, "127.0.0.1", 0, ui_dir=ui_dir)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield server, f"http://127.0.0.1:{server.server_address[1]}"
+        yield server, base
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+def test_loopback_host_check_protects_the_editor_and_native_session(project_dir, tmp_path):
+    with _running_server(project_dir, tmp_path) as (server, base):
+        for path in ("/", "/local-project.json", "/project/main.py"):
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(base + path, headers={"Host": "other.example"}))
+            assert error.value.code == 403
+        port = server.server_address[1]
+        server.botlab_native = _native_session(port)
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(base, headers={"Host": "other.example"}))
+        assert error.value.code == 403
+        with urlopen(Request(base, headers={"Host": f"localhost:{port}"})) as response:
+            source = response.read()
+            assert b"BOTLAB_NATIVE_DISPLAY" in source
+            assert b"BOTLAB_HIL" not in source
+
+
+def test_loopback_rejects_missing_or_duplicate_headers(project_dir, tmp_path):
+    with _running_server(project_dir, tmp_path) as (server, base):
+        port = server.server_address[1]
+        session = server.botlab_native = _native_session(port)
+        host = ("Host", f"localhost:{port}")
+        origin = ("Origin", base)
+        token = ("X-Botlab-Native-Token", session.token)
+        for headers in ([], [host, host], [host, origin, origin], [host, token]):
+            with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                client.putrequest("GET", "/native/display", skip_host=True)
+                for name, value in [*headers, token]:
+                    client.putheader(name, value)
+                client.endheaders()
+                with client.getresponse() as response:
+                    assert response.status == 403
+                    response.read()
+
+
+def test_native_server_requires_loopback(project_dir, tmp_path):
+    (tmp_path / "index.html").touch()
+    with pytest.raises(BotLabError, match="Native runs require"):
+        start_project_server(project_dir, "0.0.0.0", 0, ui_dir=tmp_path, native_runner=_stand_in_runner())
 
 
 def test_local_project_payload_splits_sources_and_assets(project_dir: Path):
@@ -176,7 +209,6 @@ def _native_session(port, runner=None, ws="ws://127.0.0.1:41000/display/t0ken_<x
     return NativeSession(
         runner=runner if runner is not None else _stand_in_runner(ws),
         token="nativesessiontoken0123456789",
-        hosts={f"127.0.0.1:{port}", f"localhost:{port}"},
         origins={f"http://127.0.0.1:{port}", f"http://localhost:{port}"},
     )
 
@@ -281,6 +313,7 @@ def test_native_session_endpoints_refuse_foreign_requests(project_dir, tmp_path,
         for token, origin in [
             (None, None),
             ("wrong-token", None),
+            ("non-ascii-å", None),
             ("nativesessiontoken0123456789", "http://evil.example"),
         ]:
             status, payload = _native_request(base, path, method=method, token=token, origin=origin)

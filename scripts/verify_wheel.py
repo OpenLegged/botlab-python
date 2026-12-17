@@ -4,9 +4,9 @@ Requires uv on PATH. The wheel ships no UI: `botlab run --native` serves the
 editor from the separately distributed browser runtime, which candidate
 acceptance installs from --browser-runtime before driving the native flow and
 assembling a real site for separate browser acceptance. --source-wheel is the
-CI contract check for a source checkout: docs, CLI, compilation and native
-MuJoCo only, no runtime import, native run or site. The gate neither builds
-the input wheel nor uploads anything.
+CI contract check for a source checkout. It covers docs, CLI entry points,
+HIL modules, Control Plan export and headless MuJoCo. The gate never builds
+or uploads the wheel.
 """
 
 from __future__ import annotations
@@ -92,6 +92,8 @@ assert scripts == {
     "botlab-agent": "botlab.hil.agent:main",
     "botlab-hil-gateway": "botlab.hil.gateway:main",
 }, scripts
+extras = set(dist.metadata.get_all("Provides-Extra", []))
+assert {"runtime", "serve", "target", "gateway"} <= extras, extras
 for name in ("component-reference.md", "decision-table.md", "error-guide.md"):
     assert (root / "docs" / name).is_file(), name
 assert not any(root.rglob("*.wasm*")), "core wheel contains a WASM runtime"
@@ -105,7 +107,11 @@ def verify_archive(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         required = {f"botlab/docs/{name}" for name in DOCS}
-        required.update({"botlab/_cli.py", "botlab/_runtime/run.py"})
+        required.update({
+            "botlab/_cli.py", "botlab/sdk/__init__.py", "botlab/_control_plan.py",
+            "botlab/_runtime/run.py", "botlab/control/serve_service.py",
+            "botlab/hil/agent.py", "botlab/hil/gateway.py", "botlab/hil/protocol.py",
+        })
         if any(".wasm" in name for name in names):
             raise ValueError("core wheel must not contain WASM runtimes (including compressed copies)")
         if any(name.startswith("botlab/ui/") for name in names):
@@ -193,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--out", required=True, type=Path, help="new directory for evidence and venv")
-    parser.add_argument("--source-wheel", action="store_true", help="CI contract only: no runtime import, native run or site")
+    parser.add_argument("--source-wheel", action="store_true", help="skip the editor and site checks that require a separate browser runtime")
     parser.add_argument("--browser-runtime", type=Path,
                         help="separate version-matched runtime archive; required without --source-wheel")
     args = parser.parse_args(argv)
@@ -268,7 +274,12 @@ def main(argv: list[str] | None = None) -> int:
                             extra_env=steps_env)
         if "completed 30 control steps" not in native_output:
             raise RuntimeError("native MuJoCo run did not report all requested steps")
-        run("build", [str(cli), "build", str(project), "--out", str(out / "project.botlab.zip")])
+        plan = out / "control-plan.json"
+        run("build", [str(cli), "build", str(project), "--out", str(out / "project.botlab.zip"),
+                      "--control-plan", str(plan)])
+        controller = json.loads(plan.read_bytes()).get("compiledController", {})
+        if controller.get("kind") != "policy-controller-plan" or controller.get("version") != 1:
+            raise RuntimeError("installed CLI failed to export Control Plan v1")
         if (out / "browser-cache").exists():
             raise RuntimeError("compilation or native execution acquired a browser runtime")
         if not args.source_wheel:
@@ -287,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         if runtime is not None and hashlib.sha256(runtime.read_bytes()).hexdigest() != runtime_digest:
             raise RuntimeError("input browser runtime changed during acceptance")
         report["exit_code"] = 0
-        print("PASS: " + ("source wheel contract (no runtime import, native run or site; not a release gate)"
+        print("PASS: " + ("source wheel contract (entry points, Control Plan v1 and headless simulation)"
                           if args.source_wheel else "candidate wheel; browser acceptance still required"))
         return 0
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
