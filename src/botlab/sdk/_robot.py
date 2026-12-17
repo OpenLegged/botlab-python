@@ -90,6 +90,18 @@ _RESERVED_OBSERVATIONS = frozenset({
 })
 
 
+class _Joint:
+    def __init__(self, robot, index):
+        self._robot = robot
+        self._index = index
+
+    def position(self):
+        return self._robot.joint_position(order="native").at(self._index)
+
+    def velocity(self):
+        return self._robot.joint_velocity(order="native").at(self._index)
+
+
 class Robot:
     def __init__(self, source, *, preset=None, config=None, name=None):
         self.id = _declare_resource(
@@ -363,6 +375,19 @@ class Robot:
         if kind not in ("body", "geom"):
             raise ValueError('contact kind must be "body" or "geom"')
         return _ContactSignals(self, _entity_targets(targets), kind)
+
+    def joint(self, name):
+        """Select a joint by its native name for position() and velocity() signals."""
+        _non_empty_string(name, "joint name")
+        names = _host_value(botlab_host.resourceConfig(self.id, "jointNames"))
+        if not isinstance(names, list) or len(names) != self.action_dimension():
+            raise ValueError("jointNames must list one name per joint in native order")
+        if (any(not isinstance(item, str) or not item or item.strip() != item for item in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("jointNames must contain unique non-empty names without outer whitespace")
+        if name not in names:
+            raise ValueError(f"unknown joint {name!r} in {self.id}.jointNames")
+        return _Joint(self, names.index(name))
 
     def joint_position(self, *, order="policy", default=None, scale=None, _label="joint-position"):
         """Joint positions as `(position - default) * scale`, read in `order`.
