@@ -123,10 +123,8 @@ from .sdk import (  # noqa: E402
 )
 from .sdk._config import _parse_restricted_yaml as parse_restricted_yaml  # noqa: E402
 
-# Publish the native parser without changing the browser SDK source tree.
+# Keep the native parser available by name without extending the browser SDK export list.
 sdk.parse_restricted_yaml = parse_restricted_yaml
-if "parse_restricted_yaml" not in sdk.__all__:
-    sdk.__all__.append("parse_restricted_yaml")
 
 __all__ = [
     "Controller",

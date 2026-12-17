@@ -113,6 +113,7 @@ def test_display_and_command_input_public_surface():
 
 
 def test_restricted_yaml_parser_is_public():
+    assert "parse_restricted_yaml" not in botlab.sdk.__all__
     assert "parse_restricted_yaml" in botlab.__all__
     assert botlab.parse_restricted_yaml is botlab.sdk.parse_restricted_yaml
     assert botlab.parse_restricted_yaml(
