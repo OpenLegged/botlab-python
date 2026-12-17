@@ -34,9 +34,7 @@ try:
     import mujoco  # noqa: E402
 except ImportError as import_error:  # pragma: no cover - tier-B guard
     raise ImportError(
-        "test_observations requires the mujoco runtime extra "
-        '(pip install '
-        '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main")'
+        'test_observations requires mujoco. From the repo root, run python -m pip install ".[runtime]"'
     ) from import_error
 
 

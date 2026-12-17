@@ -220,9 +220,6 @@ dev = [
     { name = "ruff" },
     { name = "websockets" },
 ]
-gateway = [
-    { name = "websockets" },
-]
 runtime = [
     { name = "mujoco" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -233,12 +230,6 @@ runtime = [
 serve = [
     { name = "aiohttp" },
 ]
-target = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "onnxruntime" },
-    { name = "websockets" },
-]
 
 [package.metadata]
 requires-dist = [
@@ -247,19 +238,15 @@ requires-dist = [
     { name = "botlab-python", extras = ["serve"], marker = "extra == 'dev'" },
     { name = "mujoco", marker = "extra == 'runtime'" },
     { name = "numpy", marker = "extra == 'runtime'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'target'", specifier = ">=1.24" },
     { name = "onnx", marker = "extra == 'dev'", specifier = ">=1.16" },
     { name = "onnxruntime", marker = "extra == 'runtime'", specifier = ">=1.18" },
-    { name = "onnxruntime", marker = "extra == 'target'", specifier = ">=1.18" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rfc8785", specifier = ">=0.1.4,<0.2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
-    { name = "websockets", marker = "extra == 'gateway'", specifier = ">=17.1" },
     { name = "websockets", marker = "extra == 'runtime'", specifier = ">=17.1" },
-    { name = "websockets", marker = "extra == 'target'", specifier = ">=17.1" },
 ]
-provides-extras = ["target", "gateway", "serve", "runtime", "dev"]
+provides-extras = ["serve", "runtime", "dev"]
 
 [[package]]
 name = "colorama"

@@ -81,19 +81,12 @@ def _set_verbose(args: argparse.Namespace) -> None:
 def _cmd_run(args: argparse.Namespace) -> int:
     _set_verbose(args)
     project_dir = Path(args.project_dir or ".").resolve()
-    target = getattr(args, "hil", None)
-    if target is not None and (args.native or args.headless):
-        raise BotLabError("--hil requires the standard live browser run.")
     args.host = args.host or "127.0.0.1"
-    if target is not None and args.host not in ("127.0.0.1", "localhost"):
-        raise BotLabError("HIL requires --host 127.0.0.1 or localhost.")
     if args.native and args.host not in ("127.0.0.1", "localhost"):
         raise BotLabError(
             "--native requires --host 127.0.0.1 or localhost: the browser drives the "
             "runner over a loopback-only socket."
         )
-    # The mode-specific checks above win for --hil runs; this one covers the
-    # standard paths, before the project is loaded.
     if not (args.headless or args.native) and args.report:
         raise BotLabError("--report only applies to native runs, not the editor debug loop.")
     if args.headless:
@@ -108,9 +101,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print("[botlab.run] interrupted", file=sys.stderr)
             return 130
 
-    # The editor mints the project identity when it installs a workspace; the
-    # CLI does the same before the project is loaded, so the sources it serves
-    # (and the HIL host compares against the browser's) carry the same file.
+    # Use the same project identity for editor reloads and subsequent builds.
     ensure_project_identity(project_dir)
     project = load_project(project_dir)
     if os.environ.get("BOTLAB_VERBOSE"):
@@ -134,29 +125,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # itself executes the project (MuJoCo WASM + ONNX Runtime Web); this
     # server only feeds it sources and assets so edits land on reload.
     # `--browser` spells the default out explicitly.
-    from .hil import HilHost
-
-    runtime = ensure_browser_runtime()
-    if target is not None:
-        import json
-
-        try:
-            capability = json.loads((runtime / "botlab-capabilities.json").read_text())
-        except (OSError, ValueError):
-            capability = {}
-        if capability.get("hilProtocol") != 1:
-            raise BotLabError("The cached browser runtime does not support HIL v1. Install a matching runtime with `botlab ui fetch --archive <path>`.")
-    try:
-        hil = HilHost(project_dir, selected_target=target) if args.host in ("127.0.0.1", "localhost") else None
-    except ValueError as error:
-        raise BotLabError(str(error)) from error
     serve_project(
         project_dir,
         args.host,
         args.port,
         open_browser=not args.no_browser,
-        ui_dir=runtime,
-        hil=hil,
+        ui_dir=ensure_browser_runtime(),
     )
     return 0
 
@@ -284,165 +258,6 @@ def _cmd_docs(args: argparse.Namespace) -> int:
     return 0
 
 
-def _hil_result(host, result):
-    """Wait for a CLI management job; the browser uses the same operations API."""
-    import time
-    while isinstance(result, dict) and result.get("operation"):
-        operation = result["operation"]
-        if operation["status"] == "failed":
-            raise BotLabError(operation["error"])
-        if operation["status"] == "succeeded":
-            return result.get("result", result)
-        time.sleep(0.2)
-        result = host.handle("GET", "/hil/operations/" + operation["id"])
-    return result
-
-
-def _bench_target(with_host, args) -> dict:
-    """Serial-inference latency report: the real-time acceptance tier.
-
-    Functional acceptance (the model executes correctly) is covered by the
-    automated suites; this measures whether the whole loop fits the wall-clock
-    budget (e.g. 20 ms at control_hz=50). No receipts, no retry — inference
-    frames are never re-sent.
-    """
-    import base64
-    import hashlib
-    import random
-    import statistics
-    if not args.model:
-        raise BotLabError("target bench requires --model FILE")
-    _hil_result(with_host, with_host.handle("POST", "/hil/connect", {"target": args.name}))
-    session = with_host.handle("POST", "/hil/start", {})["session"]
-    content = Path(args.model).read_bytes()
-    digest = hashlib.sha256(content).hexdigest()
-    try:
-        model = with_host.handle("POST", "/hil/models", {
-            "session": session, "sha256": digest, "data": base64.b64encode(content).decode()})
-
-        def feed():
-            inputs = {}
-            for spec in model["inputs"]:
-                shape = [n if type(n) is int and n > 0 else 1 for n in spec["shape"]]
-                size = 1
-                for n in shape:
-                    size *= n
-                inputs[spec["name"]] = {"dtype": "float32", "shape": shape,
-                                        "data": [random.uniform(-1, 1) for _ in range(size)]}
-            return inputs
-
-        rtts, inference = [], []
-        for seq in range(args.iterations):
-            result = with_host.handle("POST", "/hil/infer", {
-                "session": session, "seq": seq, "model": digest, "inputs": feed()})
-            rtts.append(result["rtt_ms"])
-            inference.append(result["inference_ms"])
-    finally:
-        with_host.handle("POST", "/hil/stop", {"session": session})
-    rtts.sort()
-
-    def percentile(fraction):
-        return round(rtts[min(len(rtts) - 1, int(fraction * len(rtts)))], 3)
-
-    mean = statistics.fmean(rtts)
-    return {"target": args.name, "model": digest, "iterations": args.iterations,
-            "rtt_ms": {"p50": percentile(0.50), "p95": percentile(0.95),
-                       "p99": percentile(0.99), "max": round(rtts[-1], 3)},
-            "inference_ms_mean": round(statistics.fmean(inference), 3),
-            "effective_hz": round(1000 / mean, 1),
-            "budget_ms": args.budget_ms,
-            "real_time_budget_met": mean <= args.budget_ms}
-
-
-def _cmd_target(args: argparse.Namespace) -> int:
-    import json
-
-    from .hil import HilHost
-
-    with_host = HilHost(Path.cwd())
-    try:
-        action = args.action
-        body = {"target": args.name}
-        if getattr(args, "ask_password", False):
-            import getpass
-            body["password"] = getpass.getpass("SSH password: ")
-        if getattr(args, "host_key", None):
-            body["host_key"] = args.host_key
-        if action == "list":
-            result = with_host.handle("GET", "/hil/state")["targets"]
-        elif action == "discover":
-            result = with_host.handle("POST", "/hil/devices/discover", {
-                "interface": args.interface, "profile": args.profile})
-        elif action == "add":
-            if not args.name or not (args.endpoint or args.ssh_host or args.gateway):
-                raise BotLabError("target add requires NAME and (--ssh-host HOST --user USER "
-                                  "| --endpoint tcp://host:port | --gateway ws://127.0.0.1:PORT --device ID)")
-            settings = {"id": args.name, "name": args.name, "backend": args.backend}
-            if args.gateway:
-                settings.update(transport="gateway", endpoint=args.gateway, device=args.device)
-            elif args.ssh_host:
-                settings.update(transport="ssh", ssh={"host": args.ssh_host, "user": args.user,
-                    "port": args.ssh_port}, root=args.root, profile=args.profile or "generic-linux")
-                if args.identity_file:
-                    settings["ssh"]["identity_file"] = args.identity_file
-                if args.host_key:
-                    settings["ssh"]["host_key"] = args.host_key
-            else:
-                settings["endpoint"] = args.endpoint
-            result = with_host.handle("POST", "/hil/targets", settings)
-        else:
-            if not args.name:
-                raise BotLabError("target " + action + " requires NAME")
-            target = next((t for t in with_host.targets if t["id"] == args.name), None)
-            if action == "remove":
-                result = with_host.handle("POST", "/hil/targets/remove", body)
-            elif action == "provision":
-                result = with_host.handle("POST", "/hil/devices/provision", body)
-            elif action == "identity":
-                result = with_host.handle("POST", "/hil/devices/host-key", body)
-            elif action == "inspect" and target and target.get("transport") == "ssh":
-                result = with_host.handle("POST", "/hil/devices/inspect", body)
-            elif action == "bench":
-                result = _bench_target(with_host, args)
-            else:
-                result = _hil_result(with_host, with_host.handle("POST", "/hil/connect", body))
-                if action == "projects":
-                    result = with_host.handle("GET", "/hil/projects")
-        print(json.dumps(_hil_result(with_host, result), ensure_ascii=False, indent=2))
-    except (ValueError, OSError) as error:
-        raise BotLabError(str(error)) from error
-    finally:
-        with_host.close()
-    return 0
-
-
-def _cmd_deploy(args: argparse.Namespace) -> int:
-    import json
-
-    from .hil import HilHost
-    host = HilHost(Path(args.project_dir or "."))
-    body = {"target": args.target}
-    if args.ask_password:
-        import getpass
-        body["password"] = getpass.getpass("SSH password: ")
-    try:
-        _hil_result(host, host.handle("POST", "/hil/connect", body))
-        _hil_result(host, host.handle("POST", "/hil/build", {}))
-        result = _hil_result(host, host.handle("POST", "/hil/deploy", {}))
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-    except (ValueError, OSError) as error:
-        raise BotLabError(str(error)) from error
-    finally:
-        host.close()
-
-
-def _cmd_agent(args: argparse.Namespace) -> int:
-    from .hil.agent import main as agent_main
-
-    return agent_main(args.agent_args)
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botlab",
@@ -476,11 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="run natively without a browser or HTTP server (supports custom Python controllers)",
     )
     run.add_argument(
-        "--host", help="bind address (default: 127.0.0.1; --native and --hil refuse others)",
-    )
-    run.add_argument(
-        "--hil", metavar="TARGET",
-        help="select a registered HIL target or tcp://host:port in the browser toolbar",
+        "--host", help="bind address (default: 127.0.0.1). Native runs require loopback.",
     )
     run.add_argument("--port", type=int, default=0, help="bind port (default: random free port)")
     run.add_argument("--no-browser", action="store_true", help="do not auto-open the browser")
@@ -536,38 +347,6 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--archive", help="offline runtime archive to install for ui fetch")
     ui.add_argument("--url", help="download the runtime archive from this mirror URL")
     ui.set_defaults(func=_cmd_ui)
-
-    target = subparsers.add_parser("target", help="manage HIL target devices")
-    target.add_argument("action", choices=["list", "add", "inspect", "remove", "discover", "identity", "provision", "projects", "bench"])
-    target.add_argument("name", nargs="?")
-    target.add_argument("--endpoint")
-    target.add_argument("--gateway", help="loopback gateway origin, ws://loopback:port (SSH forwarding for remote devices)")
-    target.add_argument("--device", help="device ID the board agent registered at the gateway")
-    target.add_argument("--model", type=Path, help="model file for target bench")
-    target.add_argument("--iterations", type=int, default=200, help="bench inference iterations")
-    target.add_argument("--budget-ms", type=float, default=20.0,
-                        help="wall-clock budget per inference (control_hz=50 → 20)")
-    target.add_argument("--backend", default="onnxruntime")
-    target.add_argument("--ssh-host")
-    target.add_argument("--user")
-    target.add_argument("--ssh-port", type=int, default=22)
-    target.add_argument("--identity-file")
-    target.add_argument("--host-key", help="explicitly trusted SSH SHA256 fingerprint")
-    target.add_argument("--ask-password", action="store_true")
-    target.add_argument("--root", default="~/botlab")
-    target.add_argument("--interface")
-    target.add_argument("--profile", choices=["generic-linux", "rdk-x5"])
-    target.set_defaults(func=_cmd_target)
-
-    deploy = subparsers.add_parser("deploy", help="build and install a HIL application without running it")
-    deploy.add_argument("project_dir", nargs="?")
-    deploy.add_argument("--target", required=True)
-    deploy.add_argument("--ask-password", action="store_true")
-    deploy.set_defaults(func=_cmd_deploy)
-
-    agent = subparsers.add_parser("agent", help="run the target-side HIL agent")
-    agent.add_argument("agent_args", nargs=argparse.REMAINDER)
-    agent.set_defaults(func=_cmd_agent)
 
     control = subparsers.add_parser("control", help="control project middleware through the generic Control API")
     control.add_argument("control_args", nargs=argparse.REMAINDER)

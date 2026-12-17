@@ -7,10 +7,10 @@ in the browser with one command — MuJoCo WASM physics and ONNX Runtime Web
 inference. Native CPython execution is available with `--native`.
 
 ```bash
-# Install from GitHub main
-pip install "git+https://github.com/OpenLegged/botlab-python.git@main"
-cd my-robot-project
-botlab run
+# From the botlab-python checkout, in a dedicated Python environment
+python -m pip install .
+botlab ui fetch --archive /path/to/browser-runtime.zip
+botlab run /path/to/my-robot-project
 ```
 
 `botlab run` (the default) is the live editor debug loop: it serves the
@@ -23,7 +23,7 @@ Watch, and Metrics panels, and the browser itself executes the project
    resources, parameters, and runtime frequencies.
 2. Start a local static server and open the browser. The Vite-style startup
    banner prints a clickable `Local` link; browser runs bind to `127.0.0.1`
-   by default. Use `--host 0.0.0.0` for ordinary LAN access (HIL is disabled).
+   by default. Use `--host 0.0.0.0` for ordinary LAN access.
 
 The editor opens at `/`. Its localized `index.html` includes the
 `window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current directory from
@@ -56,42 +56,26 @@ only Play / Pause, and refreshing the page rereads the declarations without
 restarting the runner.
 
 Use `--verbose` to show resources, plan size, and archive size. Use
-`botlab build` when you need a `project.botlab.zip` to publish: the project
-archive — the same `botlab-project` version 1 container the BotLab editor
-saves and uploads, sources and assets with no compiled plan (the plan travels
-only inside the `release.zip` a standalone site is built around).
+`botlab build` to publish the source project as `project.botlab.zip`. The
+archive contains sources and assets. For static projects you can also
+[export the compiled plan](#control-plan-v1-and-robot-observations) or
+include it in a standalone site's `release.zip`.
 
 The CLI is project-agnostic: it works with any BotLab project that follows the
 two-file `main.py` + `controller.py` contract and contains no robot- or
 policy-specific behavior.
 
-## Hardware-in-the-loop
+## Running a controller on a board
 
-Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
-BotLab can inspect a clean system, help configure a supported network interface,
-and install its Agent plus matching Linux inference dependencies. The board needs
-a booted Linux system, Python 3.10+ and reachable SSH; it does not need BotLab,
-robot-specific programs, pip or Internet access preinstalled. New SSH host keys
-require explicit verification; passwords are transient.
+Use [Onboard Magic OS (OMO)](https://github.com/OpenLegged/onboard-magic-os)
+for hardware-in-the-loop simulation. The board runs the full controller,
+including model inference. The browser steps MuJoCo and renders the scene.
+Keep the development SDK and OMO in separate Python environments because
+both install the `botlab` package and command.
 
-Once prepared, choose the target and **Run on Target**. BotLab builds, deploys and
-loads the current project's ONNX models before running them on the board, while
-browser MuJoCo and the controller graph remain on the host. The separate run menu
-provides Build → Deploy → Load project → Run: deployment uses the last successful
-build, Load project directly connects that exact version after it is deployed to
-the connected target, and Run starts only that connected version with matching
-local source and models. Choose other projects or versions explicitly in Target
-manager's Deployed projects tab. Stop and Unload remain separate actions. The
-target manager keeps multiple projects and versions under `~/botlab/projects/`; one session executes
-at a time. The CLI also supports `botlab target discover/add/inspect/provision`,
-`botlab deploy --target <name>`, and `botlab run --hil <name>`.
-
-This unreleased implementation uses ONNX Runtime CPU on compatible Linux
-ARM64/x86_64 targets over verified SSH forwarding. It is model-service HIL, not
-full-controller deployment or hard real-time scheduling. RDK X5 is an example;
-BPU/MCU support and per-project dependency environments are not implemented.
-Install the matching SDK and browser runtime. See the [HIL guide](docs/hil.md)
-for first connection, CLI commands, deployment layout and current limits.
+If you used a standalone inference agent, follow the
+[migration guide](docs/hil.md). Local browser and native simulation work
+without a board.
 
 ## Project structure
 
@@ -218,6 +202,8 @@ with unused legacy files. Use a browser runtime that supports `project(panels=..
 | --- | --- |
 | `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
 | `botlab build [DIR]` | Write `project.botlab.zip` to the project directory or a path selected with `--out`: the project archive (`botlab-project` version 1, the same container the BotLab editor saves and uploads — sources and assets, no compiled plan) for the editor's workspace import. `--site <dir>` additionally assembles a self-contained static site around the site's own `release.zip` (see below). |
+| `botlab build [DIR] --control-plan FILE` | Export a [Control Plan](#control-plan-v1-and-robot-observations) for a compatible runtime. |
+| `botlab control serve` | Start the [Control API middleware](docs/control-assistant.en.md) for browser pairing. Requires the `serve` extra and an allowed page origin. |
 | `botlab validate [DIR]` | Collect declarations, compile the plan, and build the archive in memory without starting a server. |
 | `botlab run [DIR] --headless` | Native headless run without the viewer server. Supports custom Python controllers and requires the `runtime` extra. |
 | `botlab ui sync --botlab <path>` | Cache the browser runtime built from a BotLab checkout's `dist/` for local development (the same archive `ui export` writes and `ui fetch --archive` installs). |
@@ -309,8 +295,9 @@ presentation mode; `--headless` runs without a browser or HTTP server (CI,
 smoke tests, no runtime archive needed).
 
 ```bash
-pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
-BOTLAB_STEPS=500 botlab run my-robot-project --headless
+# From the botlab-python checkout
+python -m pip install ".[runtime]"
+BOTLAB_STEPS=500 botlab run /path/to/my-robot-project --headless
 ```
 
 - `BOTLAB_STEPS=<n>` caps the run at `n` control steps and prints the
@@ -425,7 +412,7 @@ report has no `robots` key and is exactly the documented layout.
 - The BotLab repository's `docs/api/` and `docs/examples/` directories contain
   the complete API semantics and tutorials.
 
-`botlab run` binds to `0.0.0.0` on a random available port by default. The
+`botlab run` binds to `127.0.0.1` on a random available port by default. The
 server sends `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`
 headers because MuJoCo and ONNX Runtime Web require `SharedArrayBuffer`. A
 proxy or reverse proxy must preserve these headers. Successful static asset
@@ -439,7 +426,7 @@ its own. The editor is a separate, version-matched browser runtime archive
 (the BotLab frontend build with its MuJoCo / ONNX Runtime Web WASM), built and
 distributed by the BotLab frontend: the CLI never ships it and does not
 download it unless a mirror is configured. Every command that opens the editor
-needs it — `run` (the browser debug loop, with or without a HIL target),
+needs it — `run` (the browser debug loop),
 `run --native` (the same editor in presentation mode, driving the native
 process) and `build --site`; `validate`, `--headless` and plain `build` never
 fetch it. Install it from a BotLab checkout or from an archive the frontend

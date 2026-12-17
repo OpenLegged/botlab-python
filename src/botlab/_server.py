@@ -36,7 +36,6 @@ from typing import TYPE_CHECKING
 
 from ._errors import BotLabError
 from ._project import is_project_text_file, read_project_text, walk_project_files
-from .hil.protocol import error_details
 
 if TYPE_CHECKING:
     from ._native import NativeRunner
@@ -53,12 +52,10 @@ MAX_NATIVE_SOURCES_BYTES = 16 * 1024 * 1024
 
 @dataclasses.dataclass(frozen=True)
 class NativeSession:
-    """``botlab run --native``: the runner this process owns, plus what the
-    editor's requests have to carry (see ``BotlabUIRequestHandler._local_session_allowed``)."""
+    """Local runner and the credentials for its display and restart endpoints."""
 
     runner: NativeRunner
     token: str
-    hosts: set[str]
     origins: set[str]
 
     @property
@@ -136,16 +133,21 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # A loopback editor serves project files and can expose the native
+        # session token. Check the Host before dispatching any request.
+        hosts = self.server.botlab_hosts
+        if hosts is not None and (
+            len(self.headers.get_all("Host", [])) != 1 or self.headers["Host"] not in hosts
+        ):
+            self.send_error(403, "Invalid Host")
+            return False
+        return True
+
     def do_GET(self):
-        server = self.server  # type: ignore[attr-defined]
         request_path = _request_path(self.path)
-        if getattr(server, "botlab_hil", None) is not None:
-            if not self._hil_host_allowed():
-                self.send_error(403, "Invalid Host")
-                return
-            if request_path.startswith("hil/"):
-                self._serve_hil("GET", request_path)
-                return
         if request_path == "embed.html":
             self.send_error(
                 404,
@@ -153,35 +155,17 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "published package with `botlab build --site` instead.",
             )
             return
-        native = getattr(server, "botlab_native", None)
+        native = self.server.botlab_native
         if native is not None and request_path == "native/display":
             self._serve_native("GET")
             return
-        if request_path in ("", "index.html") and (
-            getattr(server, "botlab_hil", None) is not None or native is not None
-        ):
-            self._serve_index()
+        if native is not None and request_path in ("", "index.html"):
+            self._serve_native_index(native)
             return
         if request_path == "local-project.json":
             self._serve_local_project()
             return
         super().do_GET()
-
-    def _hil_host_allowed(self) -> bool:
-        return self.headers.get("Host") in self.server.botlab_hil_hosts
-
-    def _local_session_allowed(
-        self, token_header: str, token: str, hosts: set[str], origins: set[str]
-    ) -> bool:
-        """Loopback Host, the session token in a custom header (a cross-origin
-        page cannot add one without a preflight this server never answers),
-        and an Origin that is this server's own when present."""
-        origin = self.headers.get("Origin")
-        return (
-            self.headers.get("Host") in hosts
-            and secrets.compare_digest(self.headers.get(token_header, ""), token)
-            and (origin is None or origin in origins)
-        )
 
     def _send_json(self, status: int, payload: dict) -> None:
         data = json.dumps(payload, allow_nan=False).encode("utf-8")
@@ -191,28 +175,12 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _serve_index(self) -> None:
-        """``index.html`` with the session's window-level bootstrap injected.
-
-        HIL and the native display are mutually exclusive run modes, but both
-        follow the same shape: a small JSON literal the editor reads before
-        its bundle runs. ``<`` is escaped so a crafted value cannot close the
-        script element early.
-        """
-        server = self.server
-        injections = []
-        if getattr(server, "botlab_hil", None) is not None:
-            bootstrap = json.dumps({
-                "token": server.botlab_hil_token,
-                "selectedTarget": server.botlab_hil.handle("GET", "/hil/state")["selectedTarget"],
-            }).replace("<", "\\u003c")
-            injections.append(f"<script>window.BOTLAB_HIL={bootstrap};</script>")
-        native = getattr(server, "botlab_native", None)
-        if native is not None:
-            bootstrap = json.dumps({"ws": native.ws, "token": native.token}).replace("<", "\\u003c")
-            injections.append(f"<script>window.BOTLAB_NATIVE_DISPLAY={bootstrap};</script>")
-        source = (server.botlab_ui_dir / "index.html").read_text(encoding="utf-8")
-        injection = "".join(injections)
+    def _serve_native_index(self, native: NativeSession) -> None:
+        """Give the editor the local display socket and session token."""
+        # Escape '<' so a value cannot close the script element early.
+        bootstrap = json.dumps({"ws": native.ws, "token": native.token}).replace("<", "\\u003c")
+        injection = f"<script>window.BOTLAB_NATIVE_DISPLAY={bootstrap};</script>"
+        source = (self.server.botlab_ui_dir / "index.html").read_text(encoding="utf-8")
         source = source.replace("</head>", injection + "</head>") if "</head>" in source else injection + source
         data = source.encode("utf-8")
         self.send_response(200)
@@ -225,8 +193,12 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         """The editor's handle on the runner: which socket to draw, and Run =
         a fresh child on the text files the page sends."""
         session = self.server.botlab_native  # type: ignore[attr-defined]
-        if not self._local_session_allowed(
-            "X-Botlab-Native-Token", session.token, session.hosts, session.origins
+        origin = self.headers.get("Origin")
+        token = self.headers.get("X-Botlab-Native-Token", "")
+        if (
+            (origin is not None and origin not in session.origins)
+            or not token.isascii()
+            or not secrets.compare_digest(token, session.token)
         ):
             self.close_connection = True
             self._send_json(403, {"error": "Native runner requests require the local session token and origin."})
@@ -269,43 +241,11 @@ class BotlabUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             raise ValueError('Expected {"files": {path: text}} with text contents')
         return files
 
-    def _serve_hil(self, method: str, path: str) -> None:
-        server = self.server
-        if not self._local_session_allowed(
-            "X-Botlab-Hil-Token", server.botlab_hil_token, server.botlab_hil_hosts, server.botlab_hil_origins
-        ):
-            self.close_connection = True
-            self._send_json(403, {"error": "HIL requests require the local session token and origin."})
-            return
-        try:
-            body = None
-            if method == "POST":
-                if self.headers.get_content_type() != "application/json":
-                    raise ValueError("Expected application/json")
-                if self.headers.get("Transfer-Encoding"):
-                    raise ValueError("Chunked requests are not supported")
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 48 * 1024 * 1024:
-                    raise ValueError("Invalid HIL request size")
-                self.connection.settimeout(15)
-                body = json.loads(self.rfile.read(size))
-                if not isinstance(body, dict):
-                    raise ValueError("Expected a JSON object")
-            result = server.botlab_hil.handle(method, "/" + path, body)
-            self._send_json(200, result)
-        except Exception as error:
-            self.close_connection = True
-            self._send_json(400, {"error": str(error), **error_details(error)})
-
     def do_POST(self):
-        path = _request_path(self.path)
-        if getattr(self.server, "botlab_native", None) is not None and path == "native/run":
+        if self.server.botlab_native is not None and _request_path(self.path) == "native/run":
             self._serve_native("POST")
             return
-        if getattr(self.server, "botlab_hil", None) is None or not path.startswith("hil/"):
-            self.send_error(404, "Not found")
-            return
-        self._serve_hil("POST", path)
+        self.send_error(404, "Not found")
 
     def _serve_local_project(self) -> None:
         server = self.server  # type: ignore[attr-defined]
@@ -422,7 +362,6 @@ def start_project_server(
     port: int,
     *,
     ui_dir: Path,
-    hil=None,
     native_runner: NativeRunner | None = None,
 ):
     """Build (but do not serve) the UI server; returns (httpd, base_url).
@@ -436,26 +375,20 @@ def start_project_server(
             "or `botlab ui fetch --archive <botlab-browser-runtime.zip>`."
         )
 
-    if hil is not None and host not in ("127.0.0.1", "localhost"):
-        raise BotLabError("HIL requires --host 127.0.0.1 or localhost.")
-    handler = BotlabUIRequestHandler
-    handler.directory = str(ui_dir)
-    httpd = _run_server(host, port, handler)
+    loopback = host in ("127.0.0.1", "localhost")
+    if native_runner is not None and not loopback:
+        raise BotLabError("Native runs require --host 127.0.0.1 or localhost.")
+    httpd = _run_server(host, port, BotlabUIRequestHandler)
     httpd.botlab_ui_dir = ui_dir  # type: ignore[attr-defined]
     httpd.botlab_project_dir = project_dir.resolve()  # type: ignore[attr-defined]
     bound_host, bound_port = httpd.socket.getsockname()
     hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
-    origins = {f"http://{value}" for value in hosts}
-    if hil is not None:
-        httpd.botlab_hil = hil
-        httpd.botlab_hil_token = secrets.token_urlsafe(32)
-        httpd.botlab_hil_hosts = hosts
-        httpd.botlab_hil_origins = origins
-    # ``botlab run --native``: set from the start, so a page that loads before
-    # the runner is up sees the token and polls ``native/display``.
-    httpd.botlab_native = (  # type: ignore[attr-defined]
-        None if native_runner is None else NativeSession(native_runner, secrets.token_urlsafe(32), hosts, origins)
-    )
+    httpd.botlab_hosts = hosts if loopback else None
+    httpd.botlab_native = None
+    if native_runner is not None:
+        # The editor can poll native/display before the runner is ready.
+        origins = {f"http://{value}" for value in hosts}
+        httpd.botlab_native = NativeSession(native_runner, secrets.token_urlsafe(32), origins)
     displayed_host = "localhost" if bound_host == "0.0.0.0" else bound_host
     return httpd, f"http://{displayed_host}:{bound_port}"
 
@@ -467,14 +400,12 @@ def serve_project(
     *,
     open_browser: bool = True,
     ui_dir: Path,
-    hil=None,
 ) -> str:
     httpd, base_url = start_project_server(
         project_dir,
         host,
         port,
         ui_dir=ui_dir,
-        hil=hil,
     )
     editor_url = f"{base_url}/"
     print_startup_banner(project_dir.name, base_url, host=host)
@@ -485,7 +416,4 @@ def serve_project(
             httpd.serve_forever()
         except KeyboardInterrupt:
             print("\n[botlab] stopped")
-        finally:
-            if hil is not None:
-                hil.close()
     return editor_url

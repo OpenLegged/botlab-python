@@ -11,9 +11,8 @@ import importlib
 
 RUNTIME_REQUIREMENTS = ("numpy", "mujoco", "onnxruntime", "websockets")
 
-_INSTALL_COMMAND = (
-    'pip install '
-    '"botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"'
+RUNTIME_INSTALL_HINT = (
+    'From the matching botlab-python checkout, run python -m pip install ".[runtime]"'
 )
 
 
@@ -25,10 +24,7 @@ def describe_missing(missing):
     if not missing:
         return None
     names = ", ".join(missing)
-    return (
-        f"local simulation needs {names}, which are not installed; "
-        f"install the runtime extras with: {_INSTALL_COMMAND}"
-    )
+    return f"local simulation needs {names}, which are not installed. {RUNTIME_INSTALL_HINT}"
 
 
 def select_execution_providers(available, requested="auto"):

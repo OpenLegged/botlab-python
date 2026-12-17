@@ -182,9 +182,10 @@ bounded execution. Pause/reset/disconnection never implicitly replay old command
 
 ## Generic middleware: `botlab control serve`
 
-`pip install "botlab-python[serve] @ git+https://github.com/OpenLegged/botlab-python.git@main"` adds the generic middleware. The client CLI stays
-standard-library-only: `serve` imports its server module lazily, and without the extra
-reports `missing_dependency` (exit 2) instead of crashing.
+Use the `botlab-python[serve]` source specified by the BotLab page.
+From a matching checkout, `python -m pip install ".[serve]"` adds the middleware.
+The client uses the standard library. Only `serve` loads the server module.
+It reports `missing_dependency` (exit 2) if the extra is absent.
 
 ```sh
 botlab control serve --port 8776 --origin http://127.0.0.1:5199

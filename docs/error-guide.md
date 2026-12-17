@@ -22,6 +22,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `default is outside its range` | 参数默认值出界 | 修 default 或 range |
 | `does not exist in the project` | 资源 source 指向不存在的文件 | 核对工程内相对路径 |
 | `Motions package either as a single .npz archive …` | motion 按 .bin 文件夹打包但缺文件 | 动作源要么以 `.npz` 结尾（单文件归档），要么是含全部 7 个 `.bin` 的文件夹；报错里列出缺哪些 |
+| `[ModelProcessor]` … `ambiguous dynamic dimensions` | 输入含有多个无法从观测长度推断的动态维度 | 按单帧输入的实际维度重新导出模型，见 [ONNX 导出指南](onnx-export.md) |
 | `not a valid ONNX model` | model 资产字节解析失败（装了 `onnx` 包才检查） | 重新导出模型；见 `docs/onnx-export.md` |
 | `stores weights in external file(s)` | torch 2.x dynamo 导出把权重放进了旁边的 `.data` 文件 | 用 `convert_model_from_external_data` 内联回单文件；见 `docs/onnx-export.md` |
 | `call declares input_name/output_name … but the model … are […]` | 声明的图输入/输出名与 ONNX 图不符 | 导出时 `input_names=["obs"], output_names=["action"]`，或改声明与图一致 |
@@ -113,12 +114,6 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `has no "depth" channel; published channels are […]` | `sensor.observe(channel=…)` 要了该相机不发布的通道 | 单通道相机不传 `channel`，或写它 `outputMode` 对应的通道名 |
 | `[CameraObservation] MuJoCo GL renderer is unavailable on this machine` | 没有可用的离屏 OpenGL 上下文 | 设 `MUJOCO_GL=egl`（无显示器的机器也可试 `osmesa`） |
 | `[CameraObservation] Image width … > framebuffer width …` / `Image height … > framebuffer height …` | 相机尺寸（`fullWidth` / `fullHeight`）或 `projectionFaceSize` 超过 MuJoCo 离屏缓冲（默认 640×480） | 调小，或在模型 XML 的 `<visual><global offwidth= offheight=>` 里调大 |
-
-## HIL 部署期（网关部署/装载/会话）
-
-| 报错关键词 | 原因 | 修复 |
-|-----------|------|------|
-| `HIL requires static, positive tensor dimensions` | 模型输入/输出带符号维（训练侧 `dynamic_axes` 导出的 `batch`）；本地 ORT 与浏览器推理都不报错，部署装载/首帧推理才暴露 | 把维度声明钉成静态正整数（batch=1），只改元数据不动权重；见 `onnx-export.md` 第 4 条 |
 
 ## 仍然报错时
 

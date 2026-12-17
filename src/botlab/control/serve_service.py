@@ -11,7 +11,7 @@ boundary middleware, long-poll waits). The differences are deliberate:
 
 This module imports aiohttp at the top level and therefore must never enter
 the client CLI import chain: ``botlab.control.cli`` imports it lazily in the
-serve branch only (mirrors botlab.hil.gateway).
+serve branch only.
 """
 from __future__ import annotations
 

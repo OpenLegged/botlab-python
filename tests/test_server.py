@@ -1,15 +1,14 @@
 """Server tests: the local-project endpoint, quiet access logs, startup links.
 
-The ``botlab run`` debug loop serves the editor at ``/?local=1``; the editor
+The ``botlab run`` debug loop serves the editor at ``/``. The editor
 loads the project through ``/local-project.json`` and resolves project assets
 under ``/project/``. These tests pin that contract plus the log-noise
-regression (per-file access logs) without starting a full server thread.
+regression (per-file access logs) using a loopback server.
 """
 
 from __future__ import annotations
 
 import json
-import socketserver
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,17 +19,13 @@ from urllib.request import Request, urlopen
 import pytest
 
 from botlab._server import (
-    BotlabUIRequestHandler,
     NativeRunnerBusyError,
     NativeRunnerStartError,
     NativeSession,
     local_project_payload,
     print_startup_banner,
+    start_project_server,
 )
-
-
-class _QuietServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
 
 
 @contextmanager
@@ -42,20 +37,42 @@ def _running_server(project_dir: Path, tmp_path: Path):
     )
     (ui_dir / "embed.html").write_text("<html>embed</html>", encoding="utf-8")
 
-    handler = BotlabUIRequestHandler
-    handler.directory = str(ui_dir)
-    server = _QuietServer(("127.0.0.1", 0), handler)
-    server.botlab_ui_dir = ui_dir
-    server.botlab_native = None
-    server.botlab_project_dir = project_dir
+    server, base = start_project_server(project_dir, "127.0.0.1", 0, ui_dir=ui_dir)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield server, f"http://127.0.0.1:{server.server_address[1]}"
+        yield server, base
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+def test_editor_has_no_board_bootstrap_or_inference_api(project_dir, tmp_path):
+    with _running_server(project_dir, tmp_path) as (_, base):
+        with urlopen(base) as response:
+            assert b"BOTLAB_HIL" not in response.read()
+        for path, data in (("hil/state", None), ("hil/start", b"{}"), ("hil/infer", b"{}")):
+            with pytest.raises(HTTPError) as error:
+                urlopen(f"{base}/{path}", data=data)
+            assert error.value.code == 404
+
+
+def test_loopback_host_check_protects_the_editor_and_native_session(project_dir, tmp_path):
+    with _running_server(project_dir, tmp_path) as (server, base):
+        for path in ("/", "/local-project.json", "/project/main.py"):
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(base + path, headers={"Host": "evil.example"}))
+            assert error.value.code == 403
+        port = server.server_address[1]
+        server.botlab_native = _native_session(port)
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(base, headers={"Host": "evil.example"}))
+        assert error.value.code == 403
+        with urlopen(Request(base, headers={"Host": f"localhost:{port}"})) as response:
+            source = response.read()
+            assert b"BOTLAB_NATIVE_DISPLAY" in source
+            assert b"BOTLAB_HIL" not in source
 
 
 def test_local_project_payload_splits_sources_and_assets(project_dir: Path):
@@ -176,7 +193,6 @@ def _native_session(port, runner=None, ws="ws://127.0.0.1:41000/display/t0ken_<x
     return NativeSession(
         runner=runner if runner is not None else _stand_in_runner(ws),
         token="nativesessiontoken0123456789",
-        hosts={f"127.0.0.1:{port}", f"localhost:{port}"},
         origins={f"http://127.0.0.1:{port}", f"http://localhost:{port}"},
     )
 

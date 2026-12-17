@@ -1,23 +1,15 @@
 # Hosting the Control API (Route A, milestone M0)
 
-This document freezes the contract decisions every later hosting milestone
-(M1 remote control, M2 accounts, H1 web HIL, M3 platform) implements against.
-It records *decisions*, not aspirations: each one is enforced by a named test
-suite listed at the end. The hosting goal itself — browser editor served from
-a URL, server-side middleware per session, outbound CLI — is out of scope here.
+This document records the contract decisions for remote control (M1),
+accounts (M2) and platform hosting (M3). The test suites at the end cover
+the implemented parts of the contract.
 
 ## Architecture target
 
-Two independent chains, deliberately not merged:
-
-- **Control chain** (low-frequency commands, cloud relay acceptable):
-  one-shot CLI / external agent → HTTPS → cloud control service ← outbound
-  WSS ← the BotLab page (physics, signal graph, project Python stay in the
-  user's browser).
-- **HIL chain** (in-loop inference, separate acceptance): page → local
-  loopback WS endpoint → SSH tunnel → board loopback device gateway ←
-  loopback WS ← resident board agent running ONNX. The user's machine keeps
-  the SSH tunnel running alongside the browser and optional CLI.
+A one-shot CLI or external client sends low-frequency commands to a control
+service over HTTPS. The BotLab page opens an outbound WSS connection to that
+service. In a browser simulation, physics, the signal graph and project Python
+run in the browser. For board execution, see the [OMO migration guide](hil.md).
 
 ## Version and extension strategy (frozen)
 
@@ -113,57 +105,8 @@ all over real TLS with a generated dev CA. Genuine cross-machine acceptance
 (two physical machines) remains a manual step: same commands, `--endpoint` on
 the other machine's origin.
 
-Explicitly **not** in M1: accounts and remote discovery (M2), instance pools
-and isolation (M3), web HIL (H1 — separate chain, never rides these
-semantics).
-
-## H1: web HIL device chain (implemented)
-
-HIL inference rides its own chain and inherits **no** Control-command
-semantics: no receipts, no retry, no task table on the inference path. H1
-connects the resident board agent to its local gateway over loopback `ws://`.
-The user's computer forwards that gateway with SSH; only SSH needs to be
-reachable across machines:
-
-- **Gateway** (`botlab-hil-gateway`, `botlab.hil.gateway`): relays opaque HIL
-  v1 frames between a coordinator (`/device/<id>`) and a resident agent that
-  dialed out (`/agent/<id>`). It never parses HIL frames. One shared bearer
-  token (operator channel, generated at startup or via
-  `BOTLAB_HIL_GATEWAY_TOKEN`, revealed with `--print-token`); there is no
-  tokenless mode. Native clients present it in the `Authorization` header;
-  browsers cannot set handshake headers, so they send the same credential as
-  one leading `{"type": "gateway-auth", "token": ...}` text control frame
-  before the binary relay begins. The gateway listens on loopback only;
-  cross-machine access uses SSH local port forwarding.
-  Compression is off and links dial directly (no ambient system proxy).
-- **Agent** (`botlab-agent connect --gateway ws://127.0.0.1:50060 --device <id>`):
-  registers, serves the same dispatch loop as TCP mode, and redials after
-  lease termination or link loss (`--retry-interval`, default 5 s). The token
-  arrives via `BOTLAB_HIL_TOKEN` or a hidden prompt — never argv.
-- **Coordinator** (`transport: "gateway"` targets): endpoints accept only
-  loopback `ws://` with an explicit port (`gateway_endpoint` in
-  `botlab.hil.protocol`). For a board, connect to the local end of the SSH
-  tunnel. The token is never stored in target settings; the run server reads
-  `BOTLAB_HIL_TOKEN`.
-- **Pairing semantics**: one agent per device (re-registration takes over and
-  closes the displaced pairing — device restart), one coordinator per device
-  (a second gets `device busy`), and either side disappearing closes the
-  other, which releases the HIL lease exactly like a TCP disconnect. Stale
-  sessions are refused by the agent and the rejection terminates the lease;
-  nothing is replayed.
-
-**Acceptance is two tiers** (`tests/test_hil_gateway.py` covers the first):
-functional — the model executes correctly through the gateway, exclusive
-pairing, takeover and stale-result rejection over loopback `ws://`, plus
-endpoint restrictions; real-time — wall-clock loop rate at the
-project's `control_hz` (50 Hz → 20 ms budget) measured on real hardware via
-`botlab target bench <name> --model policy.onnx --budget-ms 20`, which
-reports RTT percentiles, effective Hz and a budget verdict. Serial
-multi-model inference (one Promise chain in the browser) is the loop shape
-that must fit the budget.
-
-Explicitly **not** in H1: per-device credentials and accounts (M2), multi-
-tenant routing, and any receipt/retry semantics on the inference path.
+Accounts and remote discovery belong to M2. Instance pools and isolation
+belong to M3.
 
 ## Frozen by these suites
 
@@ -171,8 +114,6 @@ tenant routing, and any receipt/retry semantics on the inference path.
   extension surface, `project_key`.
 - `tests/test_control_cli.py` — client identity, retry and restart refusal
   semantics (dedup, eviction, control generation, unsafe discovery).
-- `tests/test_hil_gateway.py` — H1 functional tier: relay transparency,
-  exclusive pairing, takeover, stale-session rejection and loopback endpoint rules.
 - microduck-project `tests/test_control_api.py`, `tests/test_control_service.py`
   — middleware conformance, including extension-surface and frozen-envelope
   rejection tests.

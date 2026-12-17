@@ -104,6 +104,18 @@ def test_run_headless_rejects_other_execution_flags(execution):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("args", [
+    ["agent", "connect"],
+    ["target", "list"],
+    ["deploy", "--target", "board"],
+    ["run", "--hil", "board"],
+])
+def test_removed_board_commands_are_rejected_before_loading_a_project(args):
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+
+
 def test_docs_prints_bundled_docs_location(capsys):
     assert main(["docs"]) == 0
     out = capsys.readouterr().out
@@ -170,13 +182,12 @@ def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, mon
 @pytest.fixture
 def editor_run(monkeypatch, tmp_path):
     """A standard `run` that stops where the server would start: the runtime
-    cache, the HIL host and the server are stubbed; everything before them
+    cache and the server are stubbed. Everything before them
     (identity, load, compile, verbose summary) is real."""
-    from botlab import _cli, hil
+    from botlab import _cli
 
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     monkeypatch.setattr(_cli, "serve_project", lambda *args, **kwargs: "http://127.0.0.1:0/")
-    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
 
 
 def test_run_writes_no_zip(editor_run, project_dir, capsys):

@@ -48,7 +48,6 @@ POLICY_CONTROLLER_PLAN_VERSION = 1
 MAX_PYTHON_RELEASE_PACKAGE_BYTES = 200 * 1024 * 1024
 
 # Declaration compilation uses process-global host state and imported modules.
-# Browser release requests and asynchronous HIL builds must share this lock.
 PROJECT_LOAD_LOCK = threading.RLock()
 
 
