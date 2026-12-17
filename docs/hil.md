@@ -14,7 +14,7 @@ builds; a published older wheel or cached editor may not contain these features.
 ## Prepare a target from a clean system
 
 The built-in adapter supports Linux `aarch64` and `x86_64`, glibc 2.17 or later,
-Python 3.10 or later, and an available SSH server. Compatible binary NumPy and
+Python 3.8 or later, and an available SSH server. Compatible binary NumPy and
 ONNX Runtime wheels must exist for the detected Python/glibc/architecture
 combination. The Mac downloads these wheels; the board does not need Internet,
 pip, virtualenv, BotLab, or project programs preinstalled.
@@ -358,8 +358,10 @@ ONNX Runtime CPU
 - Browser toolbar/runtime: source lives in the BotLab engine repository and is
   exported as the SDK's separately installed runtime archive.
 
-The underlying wire format remains length-prefixed JSON protocol version 1,
-with capabilities negotiated separately for project management. The Host and
+HIL protocol version 2 uses length-prefixed frames with a JSON header.
+Inference appends little-endian FP32 tensors in descriptor order, using the
+OIP v2 binary tensor extension. Peers must both support v2. Project management
+capabilities are negotiated separately. The Host and
 updated Agent advertise `deploymentVersions: 1`; manager version switching and
 individual version deletion require this Agent capability and otherwise ask you
 to update the Agent first.
@@ -410,7 +412,7 @@ The resident board agent connects to a device gateway on the same board over
 loopback `ws://`. The user's computer reaches that gateway through SSH local
 port forwarding; only SSH needs to be reachable across machines. For a local
 trial, the gateway, agent and browser all run on the same computer. The gateway
-relays opaque HIL v1 frames, and the inference path carries no receipts or
+relays opaque HIL v2 frames, and the inference path carries no receipts or
 retry semantics.
 
 ```bash
@@ -505,7 +507,7 @@ local bridge uses a per-process token plus Host/Origin validation.
 
 ## Current limits
 
-- Supported automatic target setup: Linux aarch64/x86_64 + glibc + Python 3.10+
+- Supported automatic target setup: Linux aarch64/x86_64 + glibc + Python 3.8+
   + SSH + compatible ONNX Runtime CPU wheels. No MCU/RTOS support or OS flashing.
 - Static positive tensor dimensions, float32, named multi-input/output models.
   Dynamic shapes, rank-zero graph tensors and ONNX external weight files are

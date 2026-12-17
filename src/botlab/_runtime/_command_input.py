@@ -485,8 +485,9 @@ def release_all_command_nodes():
     a pad claimed and its last vector in the merged readback."""
     for node_id in list(_readback.keys() | _gamepad_runtimes.keys() | _manual_active_by_node.keys()):
         release_command_node(node_id)
+    suffix = ":keyboard"
     for key in list(_keyboard_states):
-        release_command_node(key.removesuffix(":keyboard"))
+        release_command_node(key[:-len(suffix)] if key.endswith(suffix) else key)
 
 
 def command_node_manual_active(node_id):

@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 from pathlib import Path
 
+from .._compat import is_relative_to
 from .onnx import require_embedded_tensors
 from .protocol import MAX_CHUNK_BYTES, MAX_MODEL_BYTES, SHA256, HilError
 
@@ -217,7 +218,7 @@ def _load_declarations(project_dir: Path, expected_sources=None):
 
 def _resource_content(project_dir, resource):
     candidate = _regular(project_dir / resource["source"])
-    if not candidate.resolve().is_relative_to(project_dir) or not candidate.is_file():
+    if not is_relative_to(candidate.resolve(), project_dir) or not candidate.is_file():
         raise HilError(f"Resource {resource['id']} must be a project-local file")
     return candidate.read_bytes()
 

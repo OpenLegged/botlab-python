@@ -70,7 +70,7 @@ policy-specific behavior.
 Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
 BotLab can inspect a clean system, help configure a supported network interface,
 and install its Agent plus matching Linux inference dependencies. The board needs
-a booted Linux system, Python 3.10+ and reachable SSH; it does not need BotLab,
+a booted Linux system, Python 3.8+ and reachable SSH; it does not need BotLab,
 robot-specific programs, pip or Internet access preinstalled. New SSH host keys
 require explicit verification; passwords are transient.
 
@@ -574,9 +574,9 @@ result therefore does not change the compiled project or add it to the archive.
 
 ## Development
 
-Python 3.10 or newer. The sources are kept importable on the floor version:
+Python 3.8 or newer. The sources are kept importable on the floor version:
 `tests/test_python_310_compatibility.py` parses every packaged module with the
-3.10 grammar and refuses unguarded 3.11+ standard-library names, and CI runs
+3.8 grammar and refuses unguarded 3.11+ standard-library names, and CI runs
 the suite on 3.10 as well.
 
 ```bash

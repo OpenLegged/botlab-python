@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -701,20 +702,19 @@ class RunnerConfigurationTest(unittest.TestCase):
         original_directory = os.getcwd()
         primary_error = RuntimeError("main failed")
 
-        with (
-            mock.patch.object(runtime_run, "_parse_args", return_value=("/project", None)),
-            mock.patch.object(runtime_run, "_require_runtime"),
-            mock.patch.object(runtime_run, "_declare_project", return_value=state),
-            mock.patch.object(runtime_run, "_build_physics", return_value=physics),
-            mock.patch.object(runtime_run.runpy, "run_path", side_effect=primary_error),
-            mock.patch(
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(runtime_run, "_parse_args", return_value=("/project", None)))
+            stack.enter_context(mock.patch.object(runtime_run, "_require_runtime"))
+            stack.enter_context(mock.patch.object(runtime_run, "_declare_project", return_value=state))
+            stack.enter_context(mock.patch.object(runtime_run, "_build_physics", return_value=physics))
+            stack.enter_context(mock.patch.object(runtime_run.runpy, "run_path", side_effect=primary_error))
+            stack.enter_context(mock.patch(
                 "botlab._runtime._host_runtime.LocalRuntimeSession",
                 return_value=session,
-            ),
-            mock.patch("botlab._runtime._host_runtime.PooledModelRuntime"),
-            mock.patch("botlab._runtime._display.DisplayServer", return_value=display),
-            mock.patch.dict(os.environ, {"BOTLAB_DISPLAY": "1"}, clear=False),
-        ):
+            ))
+            stack.enter_context(mock.patch("botlab._runtime._host_runtime.PooledModelRuntime"))
+            stack.enter_context(mock.patch("botlab._runtime._display.DisplayServer", return_value=display))
+            stack.enter_context(mock.patch.dict(os.environ, {"BOTLAB_DISPLAY": "1"}, clear=False))
             with self.assertRaisesRegex(RuntimeError, "main failed") as raised:
                 runtime_run.main(["botlab.run", "/project"])
 

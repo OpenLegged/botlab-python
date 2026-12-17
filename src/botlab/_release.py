@@ -39,6 +39,7 @@ import re
 import zipfile
 from pathlib import Path
 
+from ._compat import is_relative_to
 from ._contract import MOTION_REQUIRED_FILES
 from ._errors import BotLabError
 from ._project import (
@@ -124,7 +125,7 @@ def _read_project_file(project_dir: Path, relative: str, label: str) -> bytes:
     path = project_dir / relative
     if not path.is_file():
         raise BotLabError(f'{label} "{relative}" is missing or is not a file in the project.')
-    if not path.resolve().is_relative_to(project_dir.resolve()):
+    if not is_relative_to(path.resolve(), project_dir.resolve()):
         raise BotLabError(f'{label} "{relative}" escapes the project directory.')
     return path.read_bytes()
 

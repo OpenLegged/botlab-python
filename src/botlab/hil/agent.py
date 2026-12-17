@@ -26,8 +26,12 @@ from .protocol import (
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
     SHA256,
+    VERSION,
     HilError,
+    Message,
+    decode_tensors,
     gateway_endpoint,
+    pack_tensors,
     ports,
     receive,
     send,
@@ -47,6 +51,14 @@ class StreamEnded(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class InferReply(dict):
+    """Inference reply header with its ordered binary tensor sections attached."""
+
+    def __init__(self, header: dict, sections: list[bytes]):
+        super().__init__(header)
+        self.sections = sections
 
 
 class AgentState:
@@ -81,7 +93,7 @@ class AgentState:
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
-                "protocol": 1, "calls": self.calls, **self.backend.describe(),
+                "protocol": VERSION, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
                 "loaded": self.loaded,
                 "state": "running" if self.session else "loaded" if self.loaded else "idle"}
@@ -117,6 +129,8 @@ class AgentState:
         op = request.get("op")
         if op == "infer":
             return self._infer(owner, request)
+        if isinstance(request, Message) and len(request.binary):
+            raise HilError("Unexpected binary payload for non-infer operation")
         operation = self.operations.get(op) if isinstance(op, str) else None
         if operation is not None:
             # A device-side service owns its own locking: it may take the
@@ -217,7 +231,8 @@ class AgentState:
             if model not in self.models:
                 raise HilError("Model is not loaded in this session")
             handle, inputs, outputs = self.models[model]
-            feed = tensors(request.get("inputs"), inputs)
+            raw = request.binary if isinstance(request, Message) else memoryview(b"")
+            feed = decode_tensors(request.get("inputs"), raw, inputs)
             self.sequence = seq
             session = self.session
         # Native backend execution must never hold the management lock. The CLI
@@ -229,9 +244,10 @@ class AgentState:
             if self.session != session or self.owner is not owner:
                 raise HilError("Inference finished after its session was stopped")
             result = tensors(result, outputs)
+            descriptors, sections = pack_tensors(result, outputs)
             self.calls += 1
-            return {"session": session, "seq": seq, "outputs": result,
-                    "inference_ms": elapsed, "calls": self.calls}
+            return InferReply({"session": session, "seq": seq, "outputs": descriptors,
+                               "inference_ms": elapsed, "calls": self.calls}, sections)
 
     def _blob_get(self, request):
         digest, offset, length = request.get("sha256"), request.get("offset", 0), request.get("length")
@@ -320,16 +336,24 @@ def serve_stream(state: AgentState, stream) -> str | None:
     while True:
         try:
             message = receive(stream)
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             # Idle keep-alive: a coordinator may compile for minutes before its
             # first frame. Transport pings own connection liveness, so a read
             # timeout is not a lease failure — keep waiting for traffic.
             continue
+        except HilError as exc:
+            # Protocol/version failures are terminal; answer once so a newer
+            # coordinator can surface the actionable upgrade hint.
+            try:
+                send(stream, {"ok": False, "error": str(exc)})
+            except OSError:
+                pass
+            return
         if check := getattr(stream, "check_lease", None):
             check()
         try:
             result = state.dispatch(stream, message)
-            send(stream, {"ok": True, **result})
+            send(stream, {"ok": True, **result}, sections=getattr(result, "sections", ()))
         except StreamEnded as ended:
             return ended.reason
         except Exception as exc:

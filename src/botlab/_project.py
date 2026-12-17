@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import rfc8785
 
+from ._compat import is_relative_to
 from ._contract import PRESET_FILE_SUFFIX, SUPPORTED_NODE_TYPES
 from ._errors import BotLabError
 from ._json import json_value
@@ -281,6 +282,18 @@ class LoadedProject:
     asset_paths: list[str] = field(default_factory=list)
 
 
+def _ignored_project_path(relative: Path) -> bool:
+    """Use the same source inventory for a deployed archive and an unpacked project."""
+    parts = relative.parts
+    return (
+        not IGNORED_DIRECTORIES.isdisjoint(parts[:-1])
+        or is_project_junk_file(relative.as_posix())
+        or parts[0] in _LOCAL_BUILD_ARTIFACTS
+        or parts[0].endswith(".botlab.zip")
+        or parts[0] == TEMPLATE_MANIFEST_FILE
+    )
+
+
 def walk_project_files(project_dir: Path):
     """Yield ``(relative_posix, path)`` for every real file under the project.
 
@@ -303,20 +316,7 @@ def walk_project_files(project_dir: Path):
         if entry.is_symlink() or not entry.is_file():
             continue
         relative = entry.relative_to(project_dir)
-        parts = relative.parts
-        if not IGNORED_DIRECTORIES.isdisjoint(parts[:-1]):
-            continue
-        if is_project_junk_file(relative.as_posix()):
-            continue
-        # Root-level outputs the CLI / editor write into the folder (botlab build's
-        # project.botlab.zip, a site's release.zip, an unpacked one's manifest and
-        # compiled.json), MuJoCo's own log from a native run, and the template
-        # registry's manifest.json are not project inputs either.
-        if (
-            parts[0] in _LOCAL_BUILD_ARTIFACTS
-            or parts[0].endswith(".botlab.zip")
-            or parts[0] == TEMPLATE_MANIFEST_FILE
-        ):
+        if _ignored_project_path(relative):
             continue
         yield relative.as_posix(), entry
 
@@ -381,7 +381,7 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
         if not _is_safe_archive_path(source):
             raise BotLabError(f'Unsafe project asset path "{source}" in resource {resource["id"]!r}')
         candidate = project_dir / source
-        if not candidate.resolve().is_relative_to(project_dir.resolve()):
+        if not is_relative_to(candidate.resolve(), project_dir.resolve()):
             raise BotLabError(f'Resource path "{source}" escapes the project.')
         if not candidate.exists():
             raise BotLabError(
@@ -397,7 +397,7 @@ def _project_relative_assets(project_dir: Path, source_files: dict[str, str], ma
         elif candidate.is_dir():
             for item in sorted(candidate.rglob("*")):
                 if item.is_file():
-                    if not item.resolve().is_relative_to(project_dir.resolve()):
+                    if not is_relative_to(item.resolve(), project_dir.resolve()):
                         raise BotLabError(f'Resource path "{item}" escapes the project.')
                     posix = item.relative_to(project_dir).as_posix()
                     if not is_project_junk_file(posix):

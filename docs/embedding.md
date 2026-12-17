@@ -17,6 +17,9 @@
 | `botlab.observations` | `fill_observation`、`ObservationProcessor`、`SET_DATA`/`SET_OUTPUT_DATA`、`observation_mapping`、`transform_vector`、`projected_gravity_from_quaternion`、查询表、`derived_body_velocities`、相机配置函数 |
 | `botlab.display` | `parse_input_snapshot`、`DisplayCommandError` |
 | `botlab.command_input` | `set_input_snapshot`、`restore_input_snapshot`、`release_command_node`、`release_all_command_nodes`、`reset_input_state` |
+| `botlab.control_plan` | `load_project`、`export_control_plan`、`validate_control_plan` 和项目清单工具 |
+| `botlab.inference` | `configure_inference`、`controller_inference_info`、`OnnxSessionPool`、`shared_session_pool` |
+| `botlab.compat` | Python 3.8/3.9 所需的 `zip(strict=True)`、`cache`、`ulp`、`is_relative_to` 和 `SLOTS` |
 | `botlab.hil` 子模块 | `protocol`、`service`、`wsstream`、`worker`、`backends`、`agent`、`gateway`、`artifacts`、`onnx`（见 §8） |
 
 目录：

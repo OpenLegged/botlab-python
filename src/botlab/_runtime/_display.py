@@ -23,7 +23,8 @@ from urllib.parse import urlsplit
 
 import numpy as np
 from websockets.exceptions import ConnectionClosed
-from websockets.sync.server import serve
+
+from .._websocket import serve
 
 _LOOPBACK_HOST = "127.0.0.1"
 _MAX_TEXT_FRAME_BYTES = 64 * 1024

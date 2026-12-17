@@ -28,6 +28,7 @@ import math
 import mujoco
 import numpy as np
 
+from ..._compat import zip
 from ._camera_config import (
     CAMERA_GIMBAL_ANGLES_WIDTH,
     DEFAULT_CAMERA_OBSERVATION,

@@ -34,6 +34,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import replace
 
+from .._compat import zip
 from ._plan_description import (
     PLAN_DESCRIPTION_VERSION,
     PlanDescription,

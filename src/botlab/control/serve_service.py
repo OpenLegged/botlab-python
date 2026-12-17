@@ -25,6 +25,7 @@ import time
 import uuid
 from collections import OrderedDict
 from copy import deepcopy
+from functools import cached_property
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -80,7 +81,6 @@ class GenericControlService:
         # until then the service has no capabilities and refuses tasks.
         self.adapter: DescriptorEngine | None = None
         self.max_results, self.max_requests = max_results, max_requests
-        self.submit_lock = asyncio.Lock()
         self.socket = None
         self.snapshot: dict | None = None
         self.received_at = 0.0
@@ -90,9 +90,18 @@ class GenericControlService:
         self.bindings: dict[str, tuple[str, str]] = {}
         self.observations: OrderedDict[tuple, dict] = OrderedDict()
         self.active_id: str | None = None
-        self.revision = asyncio.Condition()
         self.monitor: asyncio.Task | None = None
         self.retired_episodes: set[str] = set()
+
+    # On Python 3.8 these primitives bind to the current loop at construction.
+    # Create them inside the serving loop, after web.run_app starts.
+    @cached_property
+    def submit_lock(self):
+        return asyncio.Lock()
+
+    @cached_property
+    def revision(self):
+        return asyncio.Condition()
 
     @property
     def connected(self) -> bool:

@@ -25,7 +25,7 @@ import re
 
 import botlab_host
 
-__all__ = ["parse_restricted_yaml", "read_config"]
+__all__ = ["read_config"]
 
 _CONFIG_DIRECTORY = "config"
 _DISPLAY_LABEL_KEY = "_label"
@@ -827,19 +827,5 @@ class _FlowScanner:
         return _resolve_plain_scalar(token, self._path, self.line_number)
 
 
-def parse_restricted_yaml(path, text):
-    """Parse one restricted YAML document (BotLab's ``parseRestrictedYaml``).
-
-    ``path`` names the document in error messages; ``text`` is its contents.
-    Accepts the same dependency-free YAML 1.2 core subset as :func:`read_config`
-    (block/flow collections, quoted scalars, block scalars, comments) and
-    rejects anchors, aliases, tags, merge keys, directives, multiple documents,
-    non-string mapping keys and non-finite numbers with ``ValueError`` naming
-    the line. The result is plain JSON-compatible Python data; no ``_label``
-    stripping happens here (that belongs to :func:`read_config`).
-    """
+def _parse_restricted_yaml(path, text):
     return _Parser(path, text).parse_document()
-
-
-# Internal alias kept for existing callers and tests.
-_parse_restricted_yaml = parse_restricted_yaml

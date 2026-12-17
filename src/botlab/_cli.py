@@ -46,6 +46,7 @@ from ._browser_runtime import (
     export_browser_runtime,
     fetch_browser_runtime,
 )
+from ._compat import is_relative_to
 from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
 from ._project import ensure_project_identity, load_project
@@ -178,7 +179,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         from ._project import PLAN_FILE
 
         target = Path(args.control_plan).expanduser().resolve()
-        if target.is_relative_to(project_dir) and target != project_dir / PLAN_FILE:
+        if is_relative_to(target, project_dir) and target != project_dir / PLAN_FILE:
             raise BotLabError(f"Inside a project the control plan must be written to {PLAN_FILE}")
         if args.out and Path(args.out).resolve() == target:
             raise BotLabError("--out and --control-plan require different paths")

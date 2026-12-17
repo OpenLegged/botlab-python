@@ -6,6 +6,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from ._compat import is_relative_to
 from ._errors import BotLabError
 
 _COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
@@ -35,7 +36,7 @@ def _parse_mjcf(text, path):
 
 
 def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
-                      entry_transform=None, _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
+                      entry_transform=None, model_transform=None, _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
     """Collect includes and file assets without walking unrelated directories.
 
     Include lookup follows MuJoCo: main XML directory first, then the including
@@ -53,8 +54,8 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
 
     def checked(path: Path) -> Path:
         path = Path(os.path.abspath(path))
-        if root is not None and (not path.is_relative_to(root.resolve())
-                                 or not path.resolve().is_relative_to(root.resolve())):
+        if root is not None and (not is_relative_to(path, root.resolve())
+                                 or not is_relative_to(path.resolve(), root.resolve())):
             raise BotLabError(f'MJCF dependency escapes the project: "{path}"')
         if not path.is_file():
             raise BotLabError(f'MJCF dependency does not exist: "{path}"')
@@ -93,6 +94,9 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
                 elements.append(element)
 
     visit(source, ())
+    if model_transform is not None:
+        # Includes share a model's namespace. Attached models have their own.
+        model_transform(documents.values())
     for element in elements:
         if element.tag not in {"mesh", "texture", "hfield", "skin", "model", "flexcomp"}:
             continue
@@ -116,7 +120,7 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
             if element.tag == "model":
                 # Attached MJCF models have their own compiler/include scope.
                 nested, nested_assets = mjcf_dependencies(
-                    candidate, root=root, transform=transform,
+                    candidate, root=root, transform=transform, model_transform=model_transform,
                     _model_stack=(*_model_stack, source.resolve()),
                 )
                 documents.update(nested)

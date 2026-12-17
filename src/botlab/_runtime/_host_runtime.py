@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from types import MappingProxyType
 
+from .._compat import zip
 from .._control import ControllerInput, ControllerOutput
 from .._host import (
     SENSOR_SAMPLES_NODE_TYPE,

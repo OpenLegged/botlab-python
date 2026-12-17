@@ -5,7 +5,7 @@ Everything public is re-exported here; import names from ``botlab`` only.
 
 from ._compat import create_proxy
 from ._computation import UserInput, compute, user_input
-from ._config import parse_restricted_yaml, read_config
+from ._config import read_config
 from ._controllers import Controller, PolicyController, PositionController
 from ._declaration import (
     action,
@@ -142,7 +142,6 @@ __all__ = [
     "one_hot_index",
     "phase_clock",
     "policy_bank",
-    "parse_restricted_yaml",
     "policy_inputs",
     "project",
     "projected_gravity",

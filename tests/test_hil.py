@@ -6,11 +6,21 @@ import struct
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from botlab.hil import HilError, HilHost
+from botlab.hil import HilError
 from botlab.hil.agent import AgentServer, AgentState
-from botlab.hil.protocol import MAX_FRAME_BYTES, endpoint_address, receive, tensor
+from botlab.hil.host import HilHost
+from botlab.hil.protocol import (
+    MAX_FRAME_BYTES,
+    VERSION,
+    Message,
+    encode_tensors,
+    endpoint_address,
+    receive,
+    tensor,
+)
 from botlab.hil.targets import read_targets, save_target
 
 
@@ -27,9 +37,8 @@ class ArithmeticBackend:
         return object(), [spec("left"), spec("right")], [spec("sum"), spec("difference")]
 
     def infer(self, handle, inputs):
-        left, right = inputs["left"]["data"], inputs["right"]["data"]
-        return {"sum": values([a + b for a, b in zip(left, right, strict=True)]),
-                "difference": values([a - b for a, b in zip(left, right, strict=True)])}
+        left, right = inputs["left"], inputs["right"]
+        return {"sum": left + right, "difference": left - right}
 
     def close(self, handle):
         self.closed += 1
@@ -37,6 +46,15 @@ class ArithmeticBackend:
 
 def values(data=None):
     return {"dtype": "float32", "shape": [2, 3], "data": data or [1, 2, 3, 4, 5, 6]}
+
+
+def wire_infer(model, session, seq, left=None, right=None):
+    left = np.array([1, 2, 3, 4, 5, 6] if left is None else left, dtype=np.float32).reshape(2, 3)
+    right = np.array([2, 2, 2, 2, 2, 2] if right is None else right, dtype=np.float32).reshape(2, 3)
+    descriptors, sections = encode_tensors({"left": left, "right": right}, model["inputs"])
+    header = {"op": "infer", "session": session, "seq": seq,
+              "model": model["sha256"], "inputs": descriptors}
+    return Message(header, memoryview(b"".join(sections)))
 
 
 @pytest.fixture
@@ -148,11 +166,10 @@ def test_inference_failure_is_not_retried(live):
     assert not host.state()["connected"]
 
 
-@pytest.mark.parametrize("shape,data", [([3], [1, 2]), ([2, 3], [float("nan")] * 6),
-                                      ([2, 3], [1e40] * 6), ([True], [1]), ([-1], [])])
-def test_invalid_tensors(shape, data):
+@pytest.mark.parametrize("data", [[float("nan")] * 6, [1e40] * 6, [True], ["x"], [[1, 2], [3]]])
+def test_invalid_tensors(data):
     with pytest.raises(HilError):
-        tensor({"dtype": "float32", "shape": shape, "data": data})
+        tensor(data)
 
 
 def test_shape_and_names_checked_before_execution(live):
@@ -163,7 +180,7 @@ def test_shape_and_names_checked_before_execution(live):
             "model": model["sha256"], "inputs": {"wrong": values()}})
     assert state.calls == 0
     with pytest.raises(HilError, match="shape"):
-        tensor({"dtype": "float32", "shape": [6], "data": list(range(6))}, model["inputs"][0])
+        tensor([0, 1, 2, 3, 4, 5], model["inputs"][0])
 
 
 def test_frame_limit_rejected_before_payload_read():
@@ -194,15 +211,15 @@ def test_agent_validates_sequence_independently(tmp_path):
     session = state.dispatch(owner, {"op": "start"})["session"]
     data = b"test-model"
     digest = hashlib.sha256(data).hexdigest()
-    state.dispatch(owner, {"op": "load", "session": session, "sha256": digest,
-                           "data": base64.b64encode(data).decode()})
-    request = {"op": "infer", "session": session, "seq": 0, "model": digest,
-               "inputs": {"left": values(), "right": values()}}
+    model = state.dispatch(owner, {"op": "load", "session": session, "sha256": digest,
+                                   "data": base64.b64encode(data).decode()})
+    request = wire_infer(model, session, 0)
     state.dispatch(owner, request)
     with pytest.raises(HilError, match="sequence"):
         state.dispatch(owner, request)
+    stale = wire_infer(model, session, 1)
     with pytest.raises(HilError, match="Stale"):
-        state.dispatch(object(), {**request, "seq": 1})
+        state.dispatch(object(), stale)
     state.disconnect(owner)
     assert state.backend.closed == 1
     assert state.owner is None
@@ -211,14 +228,19 @@ def test_agent_validates_sequence_independently(tmp_path):
 def test_builtin_ort_uses_real_inference_and_rejects_external_weights(tmp_path):
     pytest.importorskip("onnxruntime")
     from botlab.hil.backends import create_backend
+    with pytest.raises(HilError, match="threads"):
+        create_backend("onnxruntime", {"threads": 0})
     backend = create_backend("onnxruntime")
+    assert backend.describe()["intra_op_threads"] == 2
+    assert backend.describe()["inter_op_threads"] == 1
+    assert backend.describe()["provider"] == "CPUExecutionProvider"
     assets = Path(__file__).parent / "assets"
     handle, inputs, outputs = backend.load(assets / "identity.onnx")
     shape = inputs[0]["shape"]
     import math
     data = [float(i) for i in range(math.prod(shape))]
-    result = backend.infer(handle, {inputs[0]["name"]: {"dtype": "float32", "shape": shape, "data": data}})
-    assert result[outputs[0]["name"]]["data"] == data
+    result = backend.infer(handle, {inputs[0]["name"]: np.array(data, dtype=np.float32).reshape(shape)})
+    assert result[outputs[0]["name"]].ravel().tolist() == data
     backend.close(handle)
     # External tensors are intentionally unsupported; only the uploaded artifact is readable.
     with pytest.raises(HilError, match="External ONNX tensor"):
@@ -265,7 +287,7 @@ def test_serve_stream_survives_idle_read_timeouts(tmp_path):
                 self.stage = 1
                 raise TimeoutError("idle read")
             if self.stage == 1:
-                payload = json.dumps({"op": "hello", "version": 1}).encode()
+                payload = json.dumps({"op": "hello", "version": VERSION}).encode()
                 self.frame = struct.pack(">I", len(payload)) + payload
                 self.stage = 2
                 self.offset = 0

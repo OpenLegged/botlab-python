@@ -263,7 +263,7 @@ def test_registered_operations_dispatch_outside_the_state_lock(tmp_path):
     assert state.dispatch(owner, {"op": "svc.echo", "n": 1}) == {"echo": "svc.echo"}
     assert echo.seen == [{"op": "svc.echo", "n": 1}]
     # The built-ins still work side by side, and the device reports as before.
-    assert state.dispatch(owner, {"op": "hello"})["device"]["protocol"] == 1
+    assert state.dispatch(owner, {"op": "hello"})["device"]["protocol"] == 2
     assert sorted(state.operations) == ["svc.echo"]
     for bad in ({"": lambda s, o, r: None}, {"x": "no"}, {7: lambda s, o, r: None}):
         with pytest.raises(TypeError, match="operations map"):
@@ -287,7 +287,7 @@ def test_a_registered_operations_hil_error_preserves_the_lease(tmp_path):
 
     state = AgentState(tmp_path / "models", EchoBackend(), operations={"svc.refuse": refuse})
     _stream, replies = _serve(state, [{"op": "svc.refuse"}, {"op": "hello"}])
-    assert replies[0] == {"ok": False, "error": "no such pipe", "lease_preserved": True, "version": 1}
+    assert replies[0] == {"ok": False, "error": "no such pipe", "lease_preserved": True, "version": 2}
     assert replies[1]["ok"] is True and "device" in replies[1]
 
     def crash(state, owner, request):
@@ -295,7 +295,7 @@ def test_a_registered_operations_hil_error_preserves_the_lease(tmp_path):
 
     state = AgentState(tmp_path / "models", EchoBackend(), operations={"svc.crash": crash})
     _stream, replies = _serve(state, [{"op": "svc.crash"}, {"op": "hello"}])
-    assert replies == [{"ok": False, "error": "service died", "version": 1}]  # the lease ended
+    assert replies == [{"ok": False, "error": "service died", "version": 2}]  # the lease ended
 
 
 def test_the_stream_lease_is_checked_before_every_frame(tmp_path):
@@ -348,9 +348,9 @@ def test_a_described_worker_starts_with_the_first_request(tmp_path):
         assert described.process is not None
         shape = inputs[0]["shape"]
         data = [float(index) for index in range(math.prod(shape))]
-        result = described.infer(handle, {inputs[0]["name"]: {
-            "dtype": "float32", "shape": shape, "data": data}})
-        assert result[outputs[0]["name"]]["data"] == data
+        import numpy as np
+        result = described.infer(handle, {inputs[0]["name"]: np.asarray(data, dtype=np.float32).reshape(shape)})
+        assert result[outputs[0]["name"]].ravel().tolist() == data
     finally:
         described.reset()
 

@@ -22,7 +22,7 @@ from __future__ import annotations
 import sys
 import types
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Union
 
 import numpy as np
 
@@ -188,10 +188,10 @@ class PassthroughOp:
     input_dims: tuple[int, ...]
 
 
-PlanOperation = (
-    ObservationOp | ModelOp | ClockOp | ScalarOp | AffineOp | VectorMathOp | ClampOp
-    | ReorderOp | MuxOp | MotionSampleOp | HistoryOp | PositionPdOp | PassthroughOp
-)
+PlanOperation = Union[
+    ObservationOp, ModelOp, ClockOp, ScalarOp, AffineOp, VectorMathOp, ClampOp,
+    ReorderOp, MuxOp, MotionSampleOp, HistoryOp, PositionPdOp, PassthroughOp,
+]
 
 #: Operation type -> the name kernels know it by (stable across refactors).
 OPERATION_NAMES = {

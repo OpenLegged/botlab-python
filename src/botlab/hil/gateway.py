@@ -1,14 +1,15 @@
-"""Device gateway for hosted HIL: relays opaque HIL v1 frames between the
+"""Device gateway for hosted HIL: relays opaque HIL frames between the
 local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
 inference path inherits no Control-command semantics: no receipts, no retry,
-no task table. There is exactly one shared bearer token (operator channel,
-same restricted-credential stance as Control M1) and no tokenless mode; it
-arrives in the ``Authorization`` header or, for browsers that cannot set
-handshake headers, as one leading ``{"type": "gateway-auth", "token": ...}``
-text control frame. The gateway binds only to loopback; cross-machine clients
-connect through an SSH tunnel to its ``ws://`` endpoint.
+no task table. Native clients use a bearer token in the ``Authorization``
+header. An SSH helper uses that header on ``/session/<device>`` to authorize
+a single browser origin for that device while the helper stays connected.
+Tunnel clients send binary HIL frames from the start. Local native clients
+can set arbitrary headers, so both ends of the SSH forward must be trusted.
+An explicit LAN/USB listener only serves its built-in device, with a token
+in the first browser message instead of a tunnel grant.
 
 Pairing rules:
 - one agent per device ID: a re-registration takes over and closes the old
@@ -18,21 +19,14 @@ Pairing rules:
   close handshake releases the agent for an immediate redial (close code
   ``LEASE_RELEASE_CLOSE_CODE``), while an abnormal drop leaves the agent on
   its retry-interval backoff.
-
-A gateway may also serve one built-in device itself (``Gateway(token,
-local=(device_id, serve_stream))``): no agent dials out for it, every
-coordinator connection of that device is handed to ``serve_stream(stream)``
-in this process — the loop ``botlab-agent serve`` runs over a TCP connection
-— and the device is registered for the gateway's whole life. ``make_server``
-binds either gateway to a loopback port with the same framing and liveness
-limits and, for a built-in device, tracks connections so ``shutdown()`` also
-closes the idle ones.
 """
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -43,13 +37,51 @@ from .wsstream import WebSocketStream
 
 RECV_TIMEOUT = 600
 AUTH_TIMEOUT = 5
+_DIRECT_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+))
+
+
+def valid_direct_host(host: str) -> bool:
+    """Same private LAN and USB link-local IPv4 ranges as the BotLab page."""
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return str(address) == host and any(
+        address in network and address not in (network.network_address, network.broadcast_address)
+        for network in _DIRECT_NETWORKS
+    )
+
+
+def valid_browser_origin(origin: str) -> bool:
+    """Accept one serialized HTTPS origin or a loopback HTTP origin."""
+    if not isinstance(origin, str):
+        return False
+    match = re.fullmatch(
+        r"(https?)://([a-z0-9.-]{1,253}|\[[a-f0-9:]{2,39}\])(?::([1-9][0-9]{0,4}))?", origin)
+    if not match or (match[3] and int(match[3]) > 65535):
+        return False
+    scheme, host, _ = match.groups()
+    if host.startswith("[") or re.fullmatch("[0-9.]+", host):
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        if str(address) != host.strip("[]"):
+            return False
+        return scheme == "https" or address.is_loopback
+    if not all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in host.split(".")):
+        return False
+    return scheme == "https" or host == "localhost"
 
 
 def _parse_path(path: str) -> tuple[str, str] | None:
     if not path.startswith("/"):
         return None
     parts = path.split("/")
-    if len(parts) != 3 or parts[1] not in ("agent", "device") or not parts[2]:
+    if len(parts) != 3 or parts[1] not in ("agent", "device", "session") or not parts[2]:
         return None
     return parts[1], parts[2]
 
@@ -61,23 +93,61 @@ class _Agent:
         self.closed = threading.Event()
 
 
+class _Grant:
+    """One device and origin, shared only by identical authorizations."""
+
+    def __init__(self):
+        self.owners = 0
+        self.hosts = set()
+
+
+class _LocalStream(WebSocketStream):
+    """A revoked grant invalidates both WebSocket and partially read stream data."""
+
+    def __init__(self, websocket, grant, stopped):
+        super().__init__(websocket)
+        self.grant = grant
+        self.stopped = stopped
+
+    def check_lease(self):
+        """Reject messages already queued by a protocol reader when the grant ended."""
+        if self.stopped.is_set() or (self.grant is not None and not self.grant.owners):
+            raise OSError("gateway session ended")
+
+    def recv(self, bufsize):
+        self.check_lease()
+        data = super().recv(bufsize)
+        self.check_lease()  # The grant may have ended while recv was blocked.
+        return data
+
+    def sendall(self, data):
+        self.check_lease()
+        if len(data) > MAX_FRAME_BYTES:
+            raise OSError("gateway frame exceeds the frame limit")
+        super().sendall(data)
+
+
 class Gateway:
-    def __init__(self, token: str, *, local=None):
-        """``local``: ``(device_id, serve_stream)`` — the device this gateway
-        serves itself (see the module docstring); ``serve_stream`` is called
-        with the coordinator's stream and owns its state and cleanup."""
+    """Pair with resident agents or one built-in (device_id, serve_stream) handler."""
+
+    def __init__(self, token: str, *, local=None, direct=False):
+        if direct:
+            if local is None:
+                raise HilError("Direct access requires a built-in device")
+            if not isinstance(token, str) or not re.fullmatch(r"[!-~]{16,512}", token):
+                raise HilError("Direct gateway token must be 16–512 printable ASCII characters without spaces")
         if local is not None:
             device_id, serve = local
-            if (not isinstance(device_id, str) or not device_id or not callable(serve)):
+            if not isinstance(device_id, str) or not device_id or not callable(serve):
                 raise HilError("a built-in gateway device is (device id, serve_stream callable)")
-            local = (device_id, serve)
+        self.direct = direct
         self.token = token
         self.lock = threading.Lock()
         self.agents: dict[str, _Agent] = {}
+        self.grants: dict[tuple[str, str], _Grant] = {}
         self.local = local
         if local is not None:
-            # Registered for good, under the same pairing lock.
-            self.agents[local[0]] = _Agent(None)
+            self.agents[local[0]] = _Agent(None)  # Permanent registration, same pairing lock.
 
     # -- websockets.sync.server plumbing -----------------------------------
 
@@ -87,21 +157,37 @@ class Gateway:
             websocket.close(1008, "unknown gateway path")
             return
         channel, device = route
-        header = websocket.request.headers.get("Authorization", "")
-        if not secrets.compare_digest(header, f"Bearer {self.token}"):
-            # Browsers cannot set Authorization headers on a WebSocket
-            # handshake; the same credential may arrive as one leading text
-            # control frame instead.
-            if not self._frame_auth(websocket):
-                return
-        if self.local is not None and (device != self.local[0] or channel == "agent"):
-            # A built-in device has nothing for an agent to take over, and
-            # is the only device this gateway knows.
-            websocket.close(
-                1008, "unknown device" if device != self.local[0] else "agent registration disabled"
-            )
+        if self.direct and (channel != "device" or device != self.local[0]):
+            websocket.close(1008, "unknown gateway path")
             return
-        if channel == "agent":
+        headers = websocket.request.headers.get_all("Authorization")
+        origins = websocket.request.headers.get_all("Origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            websocket.close(1008, "invalid browser origin")
+            return
+        if channel == "device" and not headers and self.local is None:
+            # Standalone relays accept browser and native coordinator authentication.
+            if self._frame_auth(websocket):
+                self._device(websocket, device)
+            return
+        if channel == "device" and not headers:
+            if not origins:
+                websocket.close(1008, "invalid browser origin")
+            elif not self.direct:
+                self._device(websocket, device, origin=origins[0])
+            elif self._authenticate_browser(websocket):
+                self._device(websocket, device)
+            return
+        if len(headers) != 1 or not secrets.compare_digest(
+                headers[0].encode("utf-8", "surrogatepass"), f"Bearer {self.token}".encode()):
+            websocket.close(1008, "invalid gateway token")
+            return
+        if self.local is not None and (device != self.local[0] or channel == "agent"):
+            websocket.close(1008, "unknown device" if device != self.local[0] else "agent registration disabled")
+            return
+        if channel == "session":
+            self._session(websocket, device)
+        elif channel == "agent":
             self._agent(websocket, device)
         else:
             self._device(websocket, device)
@@ -134,6 +220,57 @@ class Gateway:
             websocket.close(1008, "invalid gateway token")
             return False
         return True
+
+    def _authenticate_browser(self, websocket) -> bool:
+        """Consume only BotLab's gateway-auth text message, before claiming the device."""
+        try:
+            raw = websocket.recv(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            websocket.close(1008, "gateway token timeout")
+            return False
+        except Exception:
+            return False
+        if isinstance(raw, str) and len(raw) <= 2048:
+            try:
+                auth = json.loads(raw)
+            except (ValueError, RecursionError):
+                auth = None
+            if (isinstance(auth, dict) and auth.keys() == {"type", "token"}
+                    and auth["type"] == "gateway-auth" and isinstance(auth["token"], str)
+                    and auth["token"].isascii() and secrets.compare_digest(auth["token"], self.token)):
+                return True
+        websocket.close(1008, "invalid gateway token")
+        return False
+
+    def _session(self, websocket, device: str) -> None:
+        try:
+            origin = websocket.recv(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            websocket.close(1008, "gateway authentication timeout")
+            return
+        except Exception:
+            return
+        if not valid_browser_origin(origin):
+            websocket.close(1008, "invalid browser origin")
+            return
+        key = device, origin
+        with self.lock:
+            grant = self.grants.setdefault(key, _Grant())
+            grant.owners += 1
+        try:
+            websocket.send("ready")
+            websocket.recv()  # only ping/pong and close are allowed after registration
+        except Exception:
+            return
+        finally:
+            with self.lock:
+                grant.owners -= 1
+                if not grant.owners:
+                    del self.grants[key]
+                hosts = tuple(grant.hosts) if not grant.owners else ()
+            for host in hosts:
+                host.close(1008, "gateway session ended")
+        websocket.close(1008, "unexpected session data")
 
     # -- registration -------------------------------------------------------
 
@@ -178,31 +315,37 @@ class Gateway:
             if host is not None:
                 host.close(1011, "device agent disconnected")
 
-    def _device(self, websocket, device):
-        # Imported as late as `make_server()`: the module stays importable
+    def _device(self, websocket, device, *, origin: str | None = None):
+        # Imported as late as `serve` in make_server(): the module stays importable
         # without the websockets extra.
         from websockets.exceptions import ConnectionClosedOK
 
+        # Resolve an origin grant and claim the device atomically with
+        # respect to revocation. Never close a client while holding this lock.
+        error = None
         with self.lock:
+            grant = self.grants.get((device, origin)) if origin is not None else None
             agent = self.agents.get(device)
-            if agent is None or agent.closed.is_set():
-                websocket.close(1008, "unknown device")
-                return
-            if agent.host is not None:
-                websocket.close(1008, "device busy")
-                return
-            agent.host = websocket
+            if origin is not None and grant is None:
+                error = "browser session unavailable"
+            elif agent is None or agent.closed.is_set():
+                error = "unknown device"
+            elif agent.host is not None:
+                error = "device busy"
+            else:
+                agent.host = websocket
+                if grant is not None:
+                    grant.hosts.add(websocket)
+        if error:
+            websocket.close(1008, error)
+            return
         released = False
         try:
             if self.local is not None:
-                # The built-in device's own loop owns the connection until it
-                # returns; a transport or protocol error is how it ended. It
-                # gets the socket-shaped stream the agent's loop reads, not
-                # the websocket object.
                 try:
-                    self.local[1](WebSocketStream(websocket))
-                except (OSError, EOFError, ValueError, HilError):
-                    pass
+                    self.local[1](_LocalStream(websocket, grant, agent.closed))
+                except (OSError, EOFError, HilError):
+                    pass  # The local session ended. Its callback owns AgentState cleanup.
                 return
             while not agent.closed.is_set():
                 try:
@@ -216,6 +359,8 @@ class Gateway:
                     break
                 except Exception:
                     break
+                if grant is not None and not grant.owners:
+                    break  # discard a queued frame after revocation
                 if isinstance(message, str):
                     websocket.close(1008, "binary frames required")
                     break
@@ -229,6 +374,8 @@ class Gateway:
             # goodbye asks the agent to redial at once; anything abnormal
             # leaves the agent its retry-interval backoff.
             with self.lock:
+                if grant is not None:
+                    grant.hosts.discard(websocket)
                 agent.host = None
                 if self.local is None:
                     agent.closed.set()
@@ -240,13 +387,7 @@ class Gateway:
 
 
 class _LocalServer:
-    """The server of a gateway with a built-in device.
-
-    Every connection is tracked so ``shutdown()`` closes the idle ones too —
-    handlers that never reached their loop (websockets 16 would leave them
-    waiting) — and ``shutdown()`` before ``serve_forever()`` only closes the
-    socket: websockets 17's ``shutdown()`` waits for ``serve_forever`` to
-    exit, even when the device failed before the server could start."""
+    """Also close idle /session and pre-pipe /device handlers on websockets 16."""
 
     def __init__(self, gateway, bind):
         self.gateway = gateway
@@ -282,6 +423,8 @@ class _LocalServer:
             self.stopped.set()
             connections = tuple(self.connections)
         if not self.started:
+            # websockets 17 shutdown waits for serve_forever to exit, even
+            # if the simulation failed before the server could start.
             self.socket.close()
             return
         for websocket in connections:
@@ -290,17 +433,16 @@ class _LocalServer:
 
 
 def make_server(gateway: Gateway, host: str, port: int):
-    """Bind a gateway to a loopback address: the same framing and liveness
-    limits in both modes (relay-only and built-in device). Returns the
-    websockets server for a relay-only gateway, or the tracked server of one
-    with a built-in device (``serve_forever`` / ``shutdown`` / ``socket`` on
-    both)."""
-    if host not in GATEWAY_LOOPBACK_HOSTS:
+    """Only an explicitly token-authenticated built-in device may bind off loopback."""
+    if gateway.direct:
+        if not valid_direct_host(host):
+            raise HilError("Direct gateway requires a private LAN or USB IPv4 address")
+    elif host not in GATEWAY_LOOPBACK_HOSTS:
         raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
     try:
-        from websockets.sync.server import serve
+        from .._websocket import serve
     except ImportError as exc:
-        raise HilError("The gateway needs the websockets package; install botlab-python[gateway]") from exc
+        raise HilError('The gateway needs websockets. Install botlab-python[gateway]') from exc
 
     def bind(handler):
         return serve(handler, host, port, max_size=MAX_FRAME_BYTES, compression=None,
@@ -411,6 +553,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "valid_browser_origin", "valid_direct_host",
     "RECV_TIMEOUT",
     "AUTH_TIMEOUT",
     "Gateway",

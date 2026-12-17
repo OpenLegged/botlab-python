@@ -237,8 +237,8 @@ def test_discovery_does_not_probe_neighbors_without_interface(monkeypatch):
 def test_device_inspection_rejects_unsupported_python(monkeypatch):
     device = devices.LinuxDevice(target())
     monkeypatch.setattr(device, "_python", lambda *_args, **_kwargs:
-                        json.dumps({"system": "Linux", "python": [3, 9], "machine": "aarch64"}))
-    with pytest.raises(HilError, match="Python 3.10"):
+                        json.dumps({"system": "Linux", "python": [3, 7], "machine": "aarch64"}))
+    with pytest.raises(HilError, match="Python 3.8"):
         device.inspect()
 
 
@@ -439,7 +439,7 @@ class Handler(socketserver.BaseRequestHandler):
             return data
         try:
             message = json.loads(read(struct.unpack('!I', read(4))[0]))
-            payload = json.dumps({'version':1,'ok':True,'device':{'backend':'onnxruntime'}}).encode()
+            payload = json.dumps({'version':2,'ok':True,'device':{'backend':'onnxruntime'}}).encode()
             self.request.sendall(struct.pack('!I',len(payload))+payload)
         except (EOFError, OSError):
             pass

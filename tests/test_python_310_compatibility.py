@@ -1,8 +1,8 @@
-"""Python 3.10 is the supported floor: keep the sources importable there.
+"""Python 3.8 is the supported floor: keep the sources importable there.
 
 The CI matrix runs the whole suite on 3.10, which catches the code paths the
 tests reach. This guard is the second net: it parses every packaged module and
-script with the 3.10 grammar (newer syntax fails on any interpreter) and flags
+script with the 3.8 grammar (newer syntax fails on any interpreter) and flags
 stdlib names that only exist on 3.11+ where they are used unguarded.
 """
 
@@ -39,15 +39,15 @@ def _sources():
         yield from sorted((REPO_ROOT / root).rglob("*.py"))
 
 
-def test_sources_parse_with_the_3_10_grammar():
+def test_sources_parse_with_the_3_8_grammar():
     failures = []
     for path in _sources():
         text = path.read_text(encoding="utf-8")
         try:
-            ast.parse(text, filename=str(path), feature_version=(3, 10))
+            ast.parse(text, filename=str(path), feature_version=(3, 8))
         except SyntaxError as error:
             failures.append(f"{path.relative_to(REPO_ROOT)}:{error.lineno}: {error.msg}")
-    assert not failures, "syntax newer than Python 3.10:\n" + "\n".join(failures)
+    assert not failures, "syntax newer than Python 3.8:\n" + "\n".join(failures)
 
 
 def _module_name(node):
@@ -126,6 +126,8 @@ def test_gateway_dial_passes_legacy_only_where_websockets_knows_it(monkeypatch, 
     # The dial reads the flag off the signature, exactly like websockets publishes it.
     connect.__signature__ = inspect.Signature([
         inspect.Parameter("url", inspect.Parameter.VAR_POSITIONAL),
+        inspect.Parameter("proxy", inspect.Parameter.KEYWORD_ONLY),
+        inspect.Parameter("ping_interval", inspect.Parameter.KEYWORD_ONLY),
         *([inspect.Parameter("legacy", inspect.Parameter.KEYWORD_ONLY)] if knows_legacy else []),
     ])
     fake = types.ModuleType("websockets.sync.client")

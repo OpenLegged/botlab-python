@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from ._compat import SLOTS
+
 if TYPE_CHECKING:
     import numpy as np
 
@@ -70,7 +72,7 @@ class ObservationFrame(Protocol):
     time: float
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class ControllerInput:
     """Input to a single synchronous controller evaluation.
 
@@ -101,7 +103,7 @@ class ControllerInput:
     reset: Callable[[str, dict | None], float | None] | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **SLOTS)
 class ControllerOutput:
     """What one control step produced, before physics advances.
 

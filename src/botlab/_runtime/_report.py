@@ -26,6 +26,8 @@ import os
 import time
 import traceback
 
+from .._compat import zip
+
 FORMAT = "botlab-run-report"
 VERSION = 1
 
