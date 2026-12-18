@@ -318,7 +318,8 @@ def test_worker_backend_described_before_it_is_started():
     lazy = WorkerBackend("onnxruntime", metadata=dict(metadata))
     try:
         assert lazy.process is None  # no idle inference process was spawned
-        assert lazy.describe() == metadata
+        # The known description is answered as is, marked as the process worker.
+        assert lazy.describe() == {**metadata, "worker_mode": "process"}
     finally:
         lazy.reset()
     # Without metadata the worker is asked at construction, as before.

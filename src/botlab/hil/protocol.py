@@ -11,6 +11,7 @@ binary sections without copying. No inline JSON tensor `data` is accepted.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import os
@@ -100,23 +101,45 @@ def endpoint_address(endpoint: str) -> tuple[str, int]:
         raise HilError("Target endpoint must be tcp://host:port") from exc
 
 
+def is_allowed_gateway_host(host: str) -> bool:
+    """Allow loopback or private LAN / USB link-local IPv4 addresses only.
+
+    Rejects wildcards (0.0.0.0 / ::), public IPs, and public DNS hostnames so
+    plaintext ``ws://`` never crosses the public internet while direct USB/LAN
+    board links avoid SSH tunnel encryption overhead.
+    """
+    if not isinstance(host, str) or not host:
+        return False
+    lowered = host.lower()
+    if lowered in GATEWAY_LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    if addr.version != 4 or addr.is_unspecified or addr.is_multicast:
+        return False
+    return addr.is_private or addr.is_link_local
+
+
 def gateway_endpoint(endpoint: str) -> str:
-    """Validate a loopback WS origin; cross-machine links use SSH forwarding."""
+    """Validate a loopback or private LAN/USB ``ws://host:port`` gateway origin."""
     if not isinstance(endpoint, str):
-        raise HilError("Gateway endpoint must be a bare ws://loopback:port origin")
+        raise HilError("Gateway endpoint must be a ws://host:port origin on loopback or private LAN")
     try:
         url = urlsplit(endpoint)
         scheme = url.scheme.lower()
         if url.username or url.password or url.path not in ("", "/") or url.query or url.fragment:
             raise ValueError
-        if scheme != "ws" or url.hostname not in GATEWAY_LOOPBACK_HOSTS:
+        if scheme != "ws" or not is_allowed_gateway_host(url.hostname or ""):
             raise ValueError
         if url.port is None or not 1 <= url.port <= 65535:
             raise ValueError
         return f"{scheme}://{url.netloc.lower()}"
     except ValueError as exc:
-        raise HilError("Gateway endpoint must be a bare ws://loopback:port origin; "
-                       "use SSH forwarding for remote devices") from exc
+        raise HilError(
+            "Gateway endpoint must be a bare ws://host:port origin on loopback or private LAN/USB"
+        ) from exc
 
 
 def _read(sock: socket.socket, size: int) -> bytes:
@@ -185,10 +208,12 @@ def _decode(body: bytes, timing: dict | None = None) -> Message:
 
 
 def receive(sock: socket.socket, timing: dict | None = None) -> Message:
+    _set_quickack(sock)
     size = struct.unpack("!I", _read(sock, 4))[0]
     if not 0 < size <= MAX_FRAME_BYTES:
         raise HilError("HIL message exceeds the frame limit")
     body = _read(sock, size)
+    _set_quickack(sock)
     if timing is not None:
         timing["rx"] = time.time()
     return _decode(body, timing)
@@ -316,16 +341,20 @@ def set_nodelay(connection) -> bool:
     return True
 
 
-def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], int, int]:
+def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], int, int, str]:
     if not isinstance(tensor_obj, dict) or "data" in tensor_obj:
-        raise HilError("HIL v2 tensors use the KServe binary_data_size extension only")
+        raise HilError("HIL tensors use the KServe binary_data_size extension only")
     if set(tensor_obj) != {"name", "shape", "datatype", "parameters"}:
         raise HilError("HIL tensor descriptor must carry name, shape, datatype and parameters")
     name, shape, datatype = tensor_obj["name"], tensor_obj["shape"], tensor_obj["datatype"]
     if not isinstance(name, str) or not name:
         raise HilError("Tensor descriptor requires a non-empty name")
-    if datatype != DATATYPE:
-        raise HilError("HIL v2 accepts FP32 tensors only")
+    if datatype == "FP32":
+        itemsize = 4
+    elif datatype == "FP16":
+        itemsize = 2
+    else:
+        raise HilError("HIL accepts FP32 or FP16 tensors only")
     count = shape_elements(shape)
     _check_spec(shape, spec)
     parameters = tensor_obj["parameters"]
@@ -333,9 +362,9 @@ def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], 
             or type(parameters["binary_data_size"]) is not int):
         raise HilError("HIL tensor descriptor requires parameters.binary_data_size")
     size = parameters["binary_data_size"]
-    if size != 4 * count:
+    if size != itemsize * count:
         raise HilError("Tensor binary_data_size does not match its shape")
-    return name, shape, count, size
+    return name, shape, count, size, datatype
 
 
 def decode_tensors(descriptors: object, raw: memoryview | bytes, specs: list[dict]) -> dict:
@@ -349,7 +378,9 @@ def decode_tensors(descriptors: object, raw: memoryview | bytes, specs: list[dic
     raw_view = memoryview(raw)
     result = {}
     for item in descriptors:
-        name, shape, count, size = _descriptor(item, expected.get(item.get("name") if isinstance(item, dict) else None))
+        name, shape, count, size, datatype = _descriptor(
+            item, expected.get(item.get("name") if isinstance(item, dict) else None)
+        )
         spec = expected.get(name)
         if spec is None:
             raise HilError("Tensor names do not match the model ports")
@@ -358,8 +389,9 @@ def decode_tensors(descriptors: object, raw: memoryview | bytes, specs: list[dic
         seen.add(name)
         if offset + size > len(raw_view):
             raise HilError("Tensor binary data length does not match shape or payload")
+        np_dtype = "<f4" if datatype == "FP32" else "<f2"
         try:
-            values = np.frombuffer(raw_view, dtype="<f4", count=count, offset=offset).reshape(shape)
+            values = np.frombuffer(raw_view, dtype=np_dtype, count=count, offset=offset).reshape(shape)
         except (ValueError, TypeError) as exc:
             raise HilError("Tensor binary data does not match its shape") from exc
         if not np.isfinite(values).all():
@@ -371,24 +403,40 @@ def decode_tensors(descriptors: object, raw: memoryview | bytes, specs: list[dic
     return result
 
 
-def pack_tensors(values: dict, specs: list[dict]) -> tuple[list[dict], list[bytes]]:
+def pack_tensors(
+    values: dict,
+    specs: list[dict],
+    *,
+    datatype: str = DATATYPE,
+) -> tuple[list[dict], list[bytes]]:
     """Build KServe descriptors + ordered raw sections from already validated ndarrays."""
     np = _np()
+    if datatype == "FP32":
+        np_dtype = "<f4"
+    elif datatype == "FP16":
+        np_dtype = "<f2"
+    else:
+        raise HilError("HIL accepts FP32 or FP16 tensors only")
     descriptors, sections = [], []
     for spec in specs:
         array = values[spec["name"]]
-        section = np.ascontiguousarray(array, dtype="<f4").tobytes(order="C")
+        section = np.ascontiguousarray(array, dtype=np_dtype).tobytes(order="C")
         descriptors.append({
-            "name": spec["name"], "shape": list(array.shape), "datatype": DATATYPE,
+            "name": spec["name"], "shape": list(array.shape), "datatype": datatype,
             "parameters": {"binary_data_size": len(section)},
         })
         sections.append(section)
     return descriptors, sections
 
 
-def encode_tensors(values: object, specs: list[dict]) -> tuple[list[dict], list[bytes]]:
+def encode_tensors(
+    values: object,
+    specs: list[dict],
+    *,
+    datatype: str = DATATYPE,
+) -> tuple[list[dict], list[bytes]]:
     """Validate named ndarrays and build KServe descriptors + ordered raw sections."""
-    return pack_tensors(tensors(values, specs), specs)
+    return pack_tensors(tensors(values, specs), specs, datatype=datatype)
 
 
 def ports(value: object) -> list[dict]:
@@ -424,6 +472,7 @@ __all__ = [
     "error_details",
     "endpoint_address",
     "gateway_endpoint",
+    "is_allowed_gateway_host",
     "receive",
     "send",
     "tensor",

@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -25,13 +26,22 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .protocol import HilError, error_details, receive, send
+from .protocol import HilError, error_details, is_allowed_gateway_host, receive, send
 
 Progress = Callable[[dict], None]
 _AGENT_PORT = 50052
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:%_-]{0,252}$")
 _USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}\$?$")
-_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7", "rfc8785>=0.1.4,<0.2")
+_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7", "rfc8785>=0.1.4,<0.2",
+                 "websockets>=13.1,!=14.*,!=15.*")
+
+# Extensible board discovery profiles: documented factory-address hints only.
+BOARD_PROFILES: dict[str, dict[str, object]] = {
+    "generic-linux": {"label": "Generic Linux (aarch64/x86_64)", "factory_hosts": ()},
+    "rdk-x5": {"label": "D-Robotics RDK X5", "factory_hosts": ("192.168.127.10", "192.168.128.10")},
+    "rk3588": {"label": "Rockchip RK3588 (Orange Pi 5 / Radxa)", "factory_hosts": ("10.42.0.102",)},
+    "jetson": {"label": "NVIDIA Jetson (Orin / Xavier)", "factory_hosts": ("192.168.55.1",)},
+}
 
 
 def _run(argv, *, data=None, env=None, timeout=30, check=True):
@@ -247,8 +257,8 @@ class LinuxDevice:
     def provision(self) -> dict:
         info = self.inspect()
         backend = self.target.get("backend", "onnxruntime")
-        if backend != "onnxruntime":
-            raise HilError("Automatic provisioning currently supports onnxruntime; install custom backend dependencies separately")
+        if backend not in ("onnxruntime", "auto"):
+            raise HilError("Automatic provisioning supports onnxruntime or auto; install custom backend dependencies separately")
         agent_port = self.target.get("agent_port", _AGENT_PORT)
         if type(agent_port) is not int or not 1 <= agent_port <= 65535:
             raise HilError("Invalid target Agent port")
@@ -267,6 +277,57 @@ class LinuxDevice:
         started = json.loads(self._python(source, timeout=35))
         self._notify("ready", "Target Agent is ready; project deployment can begin")
         return {**result, **started, "device": info, "endpoint": f"tcp://127.0.0.1:{agent_port}"}
+
+    def start_gateway(
+        self,
+        *,
+        gateway_port: int = 50060,
+        device_id: str | None = None,
+        backend: str = "auto",
+        ort_threads: int = 2,
+        cpu_affinity: str | None = None,
+    ) -> dict:
+        """Provision if needed and start on-demand direct Gateway + Agent (no boot autostart)."""
+        if type(gateway_port) is not int or not 1 <= gateway_port <= 65535:
+            raise HilError("Gateway port must be between 1 and 65535")
+        info = self.inspect()
+        if not info.get("agent_installed"):
+            self.target["backend"] = backend if backend in ("onnxruntime", "auto") else "onnxruntime"
+            self.provision()
+            info = self.inspect()
+        bind_host = self.host if is_allowed_gateway_host(self.host) else "127.0.0.1"
+        raw_device = device_id or re.sub(r"[^a-zA-Z0-9_-]+", "-", info.get("hostname") or "board").strip("-") or "board"
+        dev_name = raw_device[:64]
+        token = secrets.token_urlsafe(24)
+        self._notify("gateway", f"Starting on-demand HIL gateway on {bind_host}:{gateway_port}")
+        params = {
+            "root": self.root,
+            "host": bind_host,
+            "port": gateway_port,
+            "device": dev_name,
+            "token": token,
+            "backend": backend,
+            "ort_threads": ort_threads,
+            "cpu_affinity": cpu_affinity,
+        }
+        source = _START_GATEWAY.replace("__PARAMS_JSON__", repr(json.dumps(params)))
+        started = json.loads(self._python(source, timeout=35))
+        endpoint = f"ws://{bind_host}:{gateway_port}"
+        self._notify("ready", f"HIL gateway ready at {endpoint} (device: {dev_name})")
+        return {
+            **started,
+            "endpoint": endpoint,
+            "device": dev_name,
+            "token": token,
+            "backend": backend,
+            "autostart": False,
+        }
+
+    def stop_gateway(self) -> dict:
+        """Stop any on-demand HIL gateway and agent processes started under this root."""
+        params = {"root": self.root}
+        source = _STOP_GATEWAY.replace("__PARAMS_JSON__", repr(json.dumps(params)))
+        return json.loads(self._python(source, timeout=20))
 
     def configure_network(self, interface: str, method: str, address: str | None = None,
                           gateway: str | None = None, netmask: str | None = None) -> dict:
@@ -549,6 +610,108 @@ for name in ('projects', 'staging', 'environments'):
 print(json.dumps({'root': str(root), 'release': params['release'], 'installed': True}))
 '''
 
+_START_GATEWAY = r'''
+import json, os, signal, socket, subprocess, sys, time
+from pathlib import Path
+params = json.loads(__PARAMS_JSON__)
+root = Path(params['root']).expanduser().resolve()
+agent_dir = root / 'agent'
+current = agent_dir / 'current'
+if not (current / 'package').is_dir():
+    raise RuntimeError('BotLab Agent is not installed under ' + str(root))
+
+def stop_pid(pid_file, needle):
+    if not pid_file.exists():
+        return
+    try:
+        old = int(pid_file.read_text().strip())
+        cmdline = (Path('/proc') / str(old) / 'cmdline').read_bytes()
+        if needle.encode() in cmdline:
+            os.kill(old, signal.SIGTERM)
+            for _ in range(30):
+                if not (Path('/proc') / str(old)).exists():
+                    break
+                time.sleep(0.1)
+    except Exception:
+        pass
+    pid_file.unlink(missing_ok=True)
+
+stop_pid(agent_dir / 'gw-agent.pid', 'botlab.hil.agent')
+stop_pid(agent_dir / 'gateway.pid', 'botlab.hil.gateway')
+
+py_paths = [str(current / 'package'), str(current / 'deps')]
+rknn_deps = root / 'rknn-deps'
+if rknn_deps.is_dir():
+    py_paths.insert(0, str(rknn_deps))
+base_env = dict(os.environ, PYTHONPATH=os.pathsep.join(py_paths), PYTHONNOUSERSITE='1')
+
+gw_log = open(agent_dir / 'gateway.log', 'ab', buffering=0)
+gw_env = dict(base_env, BOTLAB_HIL_GATEWAY_TOKEN=params['token'])
+gw_proc = subprocess.Popen(
+    [sys.executable, '-S', '-m', 'botlab.hil.gateway',
+     '--host', params['host'], '--port', str(params['port'])],
+    cwd=root, env=gw_env, stdin=subprocess.DEVNULL,
+    stdout=gw_log, stderr=subprocess.STDOUT, start_new_session=True,
+)
+(agent_dir / 'gateway.pid').write_text(str(gw_proc.pid))
+
+for _ in range(60):
+    if gw_proc.poll() is not None:
+        raise RuntimeError('Gateway exited early; inspect ' + str(agent_dir / 'gateway.log'))
+    try:
+        with socket.create_connection((params['host'], params['port']), timeout=0.2):
+            break
+    except OSError:
+        time.sleep(0.1)
+else:
+    gw_proc.terminate()
+    raise RuntimeError('Gateway did not open port ' + str(params['port']))
+
+ag_args = [
+    sys.executable, '-S', '-m', 'botlab.hil.agent', 'connect',
+    '--gateway', f"ws://{params['host']}:{params['port']}",
+    '--device', params['device'],
+    '--root', str(root),
+    '--backend', params['backend'],
+    '--worker-mode', 'inproc',
+    '--ort-threads', str(params['ort_threads']),
+]
+if params.get('cpu_affinity'):
+    ag_args.extend(['--cpu-affinity', str(params['cpu_affinity'])])
+ag_log = open(agent_dir / 'gw-agent.log', 'ab', buffering=0)
+ag_env = dict(base_env, BOTLAB_HIL_TOKEN=params['token'])
+ag_proc = subprocess.Popen(
+    ag_args, cwd=root, env=ag_env, stdin=subprocess.DEVNULL,
+    stdout=ag_log, stderr=subprocess.STDOUT, start_new_session=True,
+)
+(agent_dir / 'gw-agent.pid').write_text(str(ag_proc.pid))
+time.sleep(1.2)
+if ag_proc.poll() is not None:
+    raise RuntimeError('Agent exited early; inspect ' + str(agent_dir / 'gw-agent.log'))
+print(json.dumps({'gateway_pid': gw_proc.pid, 'agent_pid': ag_proc.pid}))
+'''
+
+_STOP_GATEWAY = r'''
+import json, os, signal, time
+from pathlib import Path
+params = json.loads(__PARAMS_JSON__)
+agent_dir = Path(params['root']).expanduser().resolve() / 'agent'
+stopped = []
+for name, needle in (('gw-agent.pid', 'botlab.hil.agent'), ('gateway.pid', 'botlab.hil.gateway')):
+    pf = agent_dir / name
+    if pf.exists():
+        try:
+            old = int(pf.read_text().strip())
+            cmdline = (Path('/proc') / str(old) / 'cmdline').read_bytes()
+            if needle.encode() in cmdline:
+                os.kill(old, signal.SIGTERM)
+                stopped.append(name)
+        except Exception:
+            pass
+        pf.unlink(missing_ok=True)
+print(json.dumps({'stopped': stopped}))
+'''
+
 _START = r'''
 import hashlib, json, os, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
@@ -819,8 +982,9 @@ def discover_devices(interface: str | None = None, profile: str | None = None,
             match = re.search(r"\(([\d.]+)\).*\bon\s+(\S+)", line)
             if match and match[2] == interface and "incomplete" not in line:
                 candidates.add(match[1])
-        if profile == "rdk-x5":
-            for hint in ("192.168.127.10", "192.168.128.10"):
+        profile_info = BOARD_PROFILES.get(profile or "")
+        if profile_info:
+            for hint in profile_info["factory_hosts"]:
                 if any(ipaddress.ip_address(hint) in network for network in networks):
                     candidates.add(hint)
     local = {a["address"] for item in interfaces for a in item["addresses"]}

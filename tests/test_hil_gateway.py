@@ -31,6 +31,7 @@ from botlab.hil.gateway import main as gateway_main
 from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     LEASE_RELEASE_CLOSE_CODE,
+    VERSION,
     HilError,
     decode_tensors,
     encode_tensors,
@@ -300,7 +301,7 @@ class AgentReplies:
                 if not isinstance(message, bytes):
                     self.done.set()
                     return
-                payload = json.dumps({"ok": True, "version": 2}).encode()
+                payload = json.dumps({"ok": True, "version": VERSION}).encode()
                 raw.send(struct.pack("!I", len(payload)) + payload)
 
         threading.Thread(target=run, daemon=True).start()
@@ -586,7 +587,9 @@ def test_gateway_endpoint_rules():
     assert gateway_endpoint("ws://127.0.0.1:50060") == "ws://127.0.0.1:50060"
     assert gateway_endpoint("ws://LOCALHOST:50060/") == "ws://localhost:50060"
     assert gateway_endpoint("ws://[::1]:50060") == "ws://[::1]:50060"
-    for rejected in ("ws://10.0.0.5:50060", "wss://boards.example.com",
+    assert gateway_endpoint("ws://10.42.0.102:50060") == "ws://10.42.0.102:50060"
+    assert gateway_endpoint("ws://192.168.127.10:50060/") == "ws://192.168.127.10:50060"
+    for rejected in ("ws://8.8.8.8:50060", "ws://0.0.0.0:50060", "wss://boards.example.com",
                      "wss://localhost:50060", "wss://gw.example.com/device/x",
                      "http://127.0.0.1:50060", "ws://127.0.0.1",
                      "wss://user:pw@gw.example.com", "ftp://gw.example.com",
@@ -603,16 +606,19 @@ def test_gateway_target_roundtrip(tmp_path, monkeypatch):
     assert target["device"] == "rdk-x5-desk"
     # Credentials never persist in target settings.
     assert "password" not in target and "token" not in target
+    lan = save_target({"id": "rk", "name": "RK3588 USB", "transport": "gateway",
+                       "endpoint": "ws://10.42.0.102:50060", "device": "rk3588"})
+    assert lan["endpoint"] == "ws://10.42.0.102:50060"
     with pytest.raises(HilError):
         save_target({"id": "bad", "name": "Bad", "transport": "gateway",
-                     "endpoint": "ws://192.168.1.10:50060", "device": "x"})
+                     "endpoint": "ws://8.8.8.8:50060", "device": "x"})
     with pytest.raises(HilError):
         save_target({"id": "bad2", "name": "Bad", "transport": "gateway",
                      "endpoint": "ws://127.0.0.1:50060", "device": "no spaces!"})
 
 
 @pytest.mark.parametrize("endpoint", ["wss://localhost:50060", "wss://boards.example.com",
-                                      "ws://192.168.1.10:50060"])
+                                      "ws://8.8.8.8:50060"])
 def test_gateway_connect_rejects_remote_endpoints_before_dial(endpoint, monkeypatch):
     def unexpected_dial(*args, **kwargs):
         pytest.fail("unsupported gateway endpoint reached the network")
@@ -623,16 +629,16 @@ def test_gateway_connect_rejects_remote_endpoints_before_dial(endpoint, monkeypa
 
 
 @pytest.mark.parametrize("endpoint", ["wss://localhost:50060", "wss://boards.example.com",
-                                      "ws://192.168.1.10:50060"])
+                                      "ws://8.8.8.8:50060"])
 def test_agent_connect_rejects_remote_configuration_before_starting(endpoint, monkeypatch, capsys):
     monkeypatch.setattr("botlab.hil.agent._connect",
                         lambda *a: pytest.fail("invalid configuration entered agent retry loop"))
     assert agent_main(["connect", "--gateway", endpoint, "--device", DEVICE]) == 1
-    assert "SSH forwarding" in capsys.readouterr().err
+    assert "loopback" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [[], ["install"]], ids=["foreground", "service"])
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10"])
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "8.8.8.8"])
 def test_gateway_cli_rejects_non_loopback_bind(command, host, monkeypatch):
     monkeypatch.setattr("websockets.sync.server.serve",
                         lambda *a, **kw: pytest.fail("unexpected network listener"))

@@ -1,4 +1,4 @@
-"""Device gateway for hosted HIL: relays opaque HIL frames between the
+"""Device gateway for hosted HIL: relays opaque HIL v2 frames between the
 local coordinator and resident board agents that dial out.
 
 The gateway never parses HIL frames — pairing and byte relay only — so the
@@ -8,7 +8,9 @@ header. An SSH helper uses that header on ``/session/<device>`` to authorize
 a single browser origin for that device while the helper stays connected.
 Tunnel clients send binary HIL frames from the start. Local native clients
 can set arbitrary headers, so both ends of the SSH forward must be trusted.
-An explicit LAN/USB listener only serves its built-in device, with a token
+A relay may also bind a private LAN/USB IPv4 directly: every agent and
+coordinator then authenticates with the shared token. An explicit LAN/USB
+listener built around a device only serves its built-in device, with a token
 in the first browser message instead of a tunnel grant.
 
 What the paired link carries after an agent has answered is the agent's own:
@@ -43,6 +45,7 @@ from .protocol import (
     LEASE_RELEASE_CLOSE_CODE,
     MAX_FRAME_BYTES,
     HilError,
+    is_allowed_gateway_host,
     set_nodelay,
 )
 from .wsstream import WebSocketStream
@@ -475,12 +478,19 @@ class _LocalServer:
 
 
 def make_server(gateway: Gateway, host: str, port: int):
-    """Only an explicitly token-authenticated built-in device may bind off loopback."""
+    """Bind loopback, or a private LAN/USB IPv4 for a listener that checks its token.
+
+    A built-in device exposed directly (``direct=True``) only accepts the
+    page's LAN/USB ranges. A standalone relay — every agent and coordinator
+    authenticates with the shared token — also takes any private LAN/USB IPv4
+    that ``botlab-hil-gateway --host`` admits, so a board link needs no tunnel.
+    """
     if gateway.direct:
         if not valid_direct_host(host):
             raise HilError("Direct gateway requires a private LAN or USB IPv4 address")
-    elif host not in GATEWAY_LOOPBACK_HOSTS:
-        raise HilError("Gateway requires a loopback address; use SSH forwarding for remote clients")
+    elif host not in GATEWAY_LOOPBACK_HOSTS and not is_allowed_gateway_host(host):
+        raise HilError("Gateway requires a loopback or private LAN/USB IPv4 address; "
+                       "use SSH forwarding for other remote clients")
     try:
         from .._websocket import serve
     except ImportError as exc:
@@ -561,6 +571,15 @@ def _uninstall(options) -> int:
     return 0
 
 
+def _validate_gateway_host(host: str) -> str:
+    if not is_allowed_gateway_host(host):
+        raise HilError(
+            f"Gateway host {host!r} must be loopback (127.0.0.1/localhost/::1) "
+            "or a private LAN/USB IPv4 address (e.g. 10.42.0.102, 192.168.x.x)"
+        )
+    return host
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] in (["install"], ["uninstall"]):
@@ -568,23 +587,32 @@ def main(argv=None) -> int:
         parser = argparse.ArgumentParser(
             description=("Install" if install else "Remove")
                       + " the gateway as a systemd user service with a pinned token")
-        parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                            help="loopback bind address; use SSH forwarding for remote clients")
+        parser.add_argument("--host", default="127.0.0.1",
+                            help="loopback or private LAN/USB IPv4 bind address")
         parser.add_argument("--port", type=int, default=50060)
         if install:
             parser.add_argument("--enable-linger", action="store_true",
                                 help="also enable user lingering so the service starts at "
                                      "boot without a login (may need sudo)")
         options = parser.parse_args(argv[1:])
+        if install:
+            try:
+                _validate_gateway_host(options.host)
+            except HilError as exc:
+                parser.error(str(exc))
         return (_install if install else _uninstall)(options)
     parser = argparse.ArgumentParser(
         description="Relay HIL device traffic for board agents dialing out")
-    parser.add_argument("--host", default="127.0.0.1", choices=GATEWAY_LOOPBACK_HOSTS,
-                        help="loopback bind address; use SSH forwarding for remote clients")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="loopback or private LAN/USB IPv4 bind address")
     parser.add_argument("--port", type=int, default=50060)
     parser.add_argument("--print-token", action="store_true",
                         help="print the shared token at startup (operator channel only)")
     options = parser.parse_args(argv)
+    try:
+        _validate_gateway_host(options.host)
+    except HilError as exc:
+        parser.error(str(exc))
     token = os.environ.get("BOTLAB_HIL_GATEWAY_TOKEN") or secrets.token_urlsafe(32)
     from .protocol import TIMING
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "botlab-python"
-version = "0.4.1"
+version = "0.5.0"
 description = "Python-first robot simulation and control in the browser."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -28,6 +28,9 @@ classifiers = [
 dependencies = [
   "PyYAML>=6.0",
   "rfc8785>=0.1.4,<0.2",
+  "numpy>=1.24",
+  "onnxruntime>=1.18",
+  "websockets>=13.1,!=14.*,!=15.*",
 ]
 
 [project.urls]
@@ -42,7 +45,9 @@ botlab-hil-gateway = "botlab.hil.gateway:main"
 [project.optional-dependencies]
 # Target inference only; no native physics or browser dependencies.
 # websockets is pure Python and only needed for gateway (outbound) mode.
-# 13.1 supports older targets. Use 16+ on current Python versions.
+# 13.1 supports older targets (Python 3.8 boards); 16+ covers Python 3.10 boards
+# (Ubuntu 22.04: RK3588 / RDK / Jetson) and 3.11+ (17.x); wsstream.py handles
+# the 17.1 legacy flag dynamically.
 target = ["numpy>=1.24", "onnxruntime>=1.18", "websockets>=13.1,!=14.*,!=15.*"]
 # Run the device gateway standalone.
 gateway = ["websockets>=13.1,!=14.*,!=15.*"]

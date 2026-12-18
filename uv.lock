@@ -589,11 +589,22 @@ wheels = [
 
 [[package]]
 name = "botlab-python"
-version = "0.4.1"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
+    { name = "numpy", version = "1.24.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.9'" },
+    { name = "numpy", version = "2.0.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.9.*'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "onnxruntime", version = "1.19.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
+    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
+    { name = "onnxruntime", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pyyaml" },
     { name = "rfc8785" },
+    { name = "websockets", version = "13.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
+    { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
+    { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
 [package.optional-dependencies]
@@ -673,9 +684,11 @@ requires-dist = [
     { name = "botlab-python", extras = ["serve"], marker = "extra == 'dev'" },
     { name = "mujoco", marker = "python_full_version >= '3.10' and extra == 'runtime'", specifier = ">=3.2" },
     { name = "mujoco", marker = "python_full_version < '3.10' and extra == 'runtime'", specifier = ">=3.2,<3.4" },
+    { name = "numpy", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'runtime'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'target'", specifier = ">=1.24" },
     { name = "onnx", marker = "extra == 'dev'", specifier = ">=1.16" },
+    { name = "onnxruntime", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'runtime'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'target'", specifier = ">=1.18" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
@@ -683,6 +696,7 @@ requires-dist = [
     { name = "rfc8785", specifier = ">=0.1.4,<0.2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "tomli", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=2.0.1" },
+    { name = "websockets", specifier = ">=13.1,!=14.*,!=15.*" },
     { name = "websockets", marker = "extra == 'gateway'", specifier = ">=13.1,!=14.*,!=15.*" },
     { name = "websockets", marker = "extra == 'runtime'", specifier = ">=13.1,!=14.*,!=15.*" },
     { name = "websockets", marker = "extra == 'target'", specifier = ">=13.1,!=14.*,!=15.*" },
