@@ -11,15 +11,17 @@ the writer to that contract.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+from botlab import load_motion
 from botlab._host import BotLabError
 from botlab._project import load_project
 from botlab._release import _is_npz_motion_source, create_project_archive, create_release_zip
 from botlab._runtime._motion import MOTION_REQUIRED_FILES, load_motion_npz
-from tests.conftest import unpack_project_archive, write_motion_npz
+from tests.conftest import unpack_project_archive, write_motion_folder, write_motion_npz
 
 IDENTITY_ONNX = (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
 
@@ -116,6 +118,52 @@ def test_missing_folder_files_error_mentions_npz(tmp_path: Path):
 
     with pytest.raises(BotLabError, match=r"single \.npz archive"):
         create_project_archive(project)
+
+
+def test_bin_folder_metadata_survives_packaging_and_loading(tmp_path: Path):
+    folder = tmp_path / "assets" / "motions" / "demos"
+    write_motion_folder(folder, frames=4, bodies=2, dofs=3)
+    metadata = {
+        "joint_names": ["hip", "knee", "ankle"],
+        "body_names": ["pelvis", "foot"],
+    }
+    metadata_bytes = json.dumps(metadata).encode("utf-8")
+    (folder / "metadata.json").write_bytes(metadata_bytes)
+    project = load_project(_motion_project(tmp_path, "assets/motions/demos"))
+
+    original = load_motion(folder)
+    assert original["joint_names"] == metadata["joint_names"]
+    assert original["body_names"] == metadata["body_names"]
+
+    release = unpack_project_archive(create_project_archive(project))
+    metadata_path = "assets/motions/demos/metadata.json"
+    assert release["entries"][metadata_path] == metadata_bytes
+    motion_entries = {
+        entry["path"]
+        for entry in release["workspace"]["assets"]
+        if entry["role"] == "motion"
+    }
+    assert motion_entries == {
+        *(f"assets/motions/demos/{name}" for name in MOTION_REQUIRED_FILES),
+        metadata_path,
+    }
+
+    # Reading the packaged tree gives the same names and array payloads.
+    extracted = tmp_path / "extracted"
+    for path, data in release["entries"].items():
+        target = extracted / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    packaged = load_motion(extracted / "assets" / "motions" / "demos")
+    assert packaged["joint_names"] == metadata["joint_names"]
+    assert packaged["body_names"] == metadata["body_names"]
+    assert set(packaged) == set(original)
+    for key in (
+        "body_position", "body_quaternion", "joint_position", "joint_velocity",
+        "body_linear_velocity", "body_angular_velocity",
+    ):
+        assert packaged[key].dtype == original[key].dtype
+        assert packaged[key].tolist() == original[key].tolist()
 
 
 @pytest.mark.parametrize(
