@@ -9,6 +9,7 @@ optional joint_names/body_names lists).
 """
 
 import io
+import json
 import math
 import struct
 import unittest
@@ -203,6 +204,129 @@ class DecodeBinTest(unittest.TestCase):
 
 
 class LoadMotionFolderTest(unittest.TestCase):
+    def test_optional_folder_names_metadata(self):
+        files = golden_motion_files()
+        files["metadata.json"] = json.dumps({
+            "body_names": ["pelvis"],
+            "joint_names": [f"joint_{i}" for i in range(DOF)],
+        }).encode()
+        motion = _motion.load_motion_folder(files)
+        self.assertEqual(motion["body_names"], ["pelvis"])
+        self.assertEqual(len(motion["joint_names"]), DOF)
+        self.assertEqual(motion["joint_position"].shape, (FRAMES * DOF,))
+
+    def test_metadata_may_declare_only_one_name_field(self):
+        files = golden_motion_files()
+        files["metadata.json"] = json.dumps({
+            "joint_names": [f"joint_{i}" for i in range(DOF)],
+        }).encode()
+        motion = _motion.load_motion_folder(files)
+        self.assertEqual(motion["joint_names"], [f"joint_{i}" for i in range(DOF)])
+        self.assertNotIn("body_names", motion)
+
+        files["metadata.json"] = json.dumps({"body_names": ["pelvis"]}).encode()
+        motion = _motion.load_motion_folder(files)
+        self.assertEqual(motion["body_names"], ["pelvis"])
+        self.assertNotIn("joint_names", motion)
+
+    def test_rejects_malformed_folder_names(self):
+        files = golden_motion_files()
+        files["metadata.json"] = b'{"body_names": ["pelvis", "foot"]}'
+        with self.assertRaisesRegex(ValueError, "1 unique non-empty names"):
+            _motion.load_motion_folder(files)
+        files["metadata.json"] = b"[]"
+        with self.assertRaisesRegex(ValueError, "metadata.json must be an object"):
+            _motion.load_motion_folder(files)
+
+    def test_metadata_name_errors_name_the_field(self):
+        cases = [
+            (
+                {"joint_names": ["joint_0"]},
+                "joint_names",
+                "29 unique non-empty names",
+            ),
+            (
+                {"body_names": ["pelvis", "foot"]},
+                "body_names",
+                "1 unique non-empty names",
+            ),
+            (
+                {"joint_names": ["joint_0"] * DOF},
+                "joint_names",
+                "duplicate",
+            ),
+            (
+                {"body_names": [""]},
+                "body_names",
+                "non-empty string",
+            ),
+            (
+                {"body_names": ["   "]},
+                "body_names",
+                "non-empty string",
+            ),
+            (
+                {"body_names": [123]},
+                "body_names",
+                "must be a string",
+            ),
+            (
+                {"joint_names": "joints"},
+                "joint_names",
+                "must be a list",
+            ),
+            (
+                {"body_names": None},
+                "body_names",
+                "must be a list",
+            ),
+        ]
+        for metadata, field, reason in cases:
+            with self.subTest(metadata=metadata):
+                files = golden_motion_files()
+                files["metadata.json"] = json.dumps(metadata).encode()
+                with self.assertRaises(ValueError) as ctx:
+                    _motion.load_motion_folder(files)
+                message = str(ctx.exception)
+                self.assertIn(field, message)
+                self.assertIn(reason, message)
+
+    def test_metadata_name_rule_matches_the_web(self):
+        """applyMotionMetadata (motionReference.ts) is the single source of
+        truth: a name must be a non-blank string and unique — whitespace
+        around it is part of the name, exactly as the browser resolves it."""
+        files = golden_motion_files()
+        files["metadata.json"] = json.dumps({"body_names": [" pelvis"]}).encode()
+        motion = _motion.load_motion_folder(files)
+        self.assertEqual(motion["body_names"], [" pelvis"])
+        files["metadata.json"] = json.dumps({"body_names": ["pelvis\t"]}).encode()
+        self.assertEqual(_motion.load_motion_folder(files)["body_names"], ["pelvis\t"])
+        # Blank (empty or whitespace-only) names stay errors on both sides.
+        for blank in ("", " ", "\t\n"):
+            files["metadata.json"] = json.dumps({"body_names": [blank]}).encode()
+            with self.subTest(blank=blank), self.assertRaisesRegex(
+                ValueError, "body_names.*non-empty string"
+            ):
+                _motion.load_motion_folder(files)
+
+    def test_directory_reader_includes_optional_metadata(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        files = golden_motion_files()
+        files["metadata.json"] = b'{"body_names": ["pelvis"]}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, payload in files.items():
+                (root / name).write_bytes(payload)
+            self.assertIn("metadata.json", _motion.read_motion_folder_files(root))
+            motion = _motion.load_motion_directory(root)
+            self.assertEqual(motion["body_names"], ["pelvis"])
+            os.remove(root / "metadata.json")
+            motion = _motion.load_motion_directory(root)
+            self.assertNotIn("body_names", motion)
+
     def test_golden_motion_folder(self):
         motion = _motion.load_motion_folder(golden_motion_files(), "inline:golden/motion")
         self.assertEqual(set(motion), BASE_KEYS)

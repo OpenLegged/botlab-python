@@ -7,7 +7,9 @@ stays standard-library only.
 """
 from __future__ import annotations
 
-from .protocol import MAX_FRAME_BYTES, HilError, gateway_endpoint
+import inspect
+
+from .protocol import MAX_FRAME_BYTES, HilError, gateway_endpoint, set_nodelay
 
 GATEWAY_TIMEOUT_HEADER = 5
 
@@ -23,9 +25,10 @@ class WebSocketStream:
     delivered lease signal from an abrupt drop.
     """
 
-    def __init__(self, websocket):
+    def __init__(self, websocket, *, keepalive=None):
         self.websocket = websocket
-        self._buffer = b""
+        self._keepalive = keepalive
+        self._buffer: memoryview | None = None
         self._timeout: float | None = None
         self.close_code: int | None = None
 
@@ -39,7 +42,7 @@ class WebSocketStream:
             raise OSError(_describe(exc)) from exc
 
     def recv(self, bufsize):
-        while not self._buffer:
+        if self._buffer is None:
             try:
                 message = self.websocket.recv(timeout=self._timeout)
             except TimeoutError:
@@ -54,12 +57,20 @@ class WebSocketStream:
                 raise OSError("Gateway channel received a non-binary WebSocket frame")
             if not message:
                 raise OSError("Gateway channel received an empty WebSocket message")
-            self._buffer = bytes(message)
-        result = self._buffer[:bufsize]
-        self._buffer = self._buffer[bufsize:]
-        return result
+            if len(message) <= bufsize:
+                return bytes(message)
+            # A large WebSocket message (a multi-megabyte tensor) may take
+            # hundreds of stream reads: slice a view of it rather than
+            # copying the unread tail at every read, and release it once
+            # drained.
+            self._buffer = memoryview(bytes(message))
+        buffer = self._buffer
+        self._buffer = buffer[bufsize:] if len(buffer) > bufsize else None
+        return bytes(buffer[:bufsize])
 
     def close(self):
+        if self._keepalive is not None:
+            self._keepalive.set()
         try:
             self.websocket.close()
         except Exception:
@@ -83,10 +94,12 @@ def gateway_url(endpoint: str, channel: str, device: str) -> str:
 
 
 def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> WebSocketStream:
-    """Dial a loopback WS gateway with bearer authentication.
+    """Dial a WS gateway with bearer authentication.
 
-    Cross-machine connections use SSH forwarding. Exactly one dial is attempted;
-    the agent or coordinator owns reconnection after a failed attempt.
+    The origin must be loopback or a private LAN/USB address (see
+    ``protocol.gateway_endpoint``); anything else needs SSH forwarding. Exactly
+    one dial is attempted; the agent or coordinator owns reconnection after a
+    failed attempt.
     """
     endpoint = gateway_endpoint(endpoint)
     try:
@@ -94,23 +107,33 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
     except ImportError as exc:
         raise HilError("Gateway mode needs the websockets package; install botlab-python[target]") from exc
     url = gateway_url(endpoint, channel, device)
-    # legacy=True keeps the long-lived connection object (no context
-    # manager); compression=None skips permessage-deflate — tensor frames
-    # pay CPU latency for negligible size wins; proxy=None dials the
-    # gateway directly, never through ambient system proxy settings.
+    parameters = inspect.signature(connect).parameters
+    options = {}
+    # 13.1 dials directly. Disable ambient proxies on proxy-aware versions.
+    if "proxy" in parameters:
+        options["proxy"] = None
+    # 17.1+ requires legacy=True for a long-lived connection object.
+    if "legacy" in parameters:
+        options["legacy"] = True
+    # compression=None skips permessage-deflate so tensor & OMOB frames avoid CPU latency.
     try:
-        import inspect
-
-        kwargs = dict(
-            additional_headers=[("Authorization", f"Bearer {token}")],
-            open_timeout=GATEWAY_TIMEOUT_HEADER,
-            max_size=MAX_FRAME_BYTES,
-            compression=None,
-            proxy=None,
-        )
-        if "legacy" in inspect.signature(connect).parameters:
-            kwargs["legacy"] = True
-        websocket = connect(url, **kwargs)
+        websocket = connect(url, additional_headers=[("Authorization", f"Bearer {token}")],
+                            open_timeout=GATEWAY_TIMEOUT_HEADER,
+                            max_size=MAX_FRAME_BYTES, compression=None, **options)
     except Exception as exc:
         raise HilError(f"Gateway connection failed: {_describe(exc)}") from exc
+    # Small frames leave as they are written: no Nagle coalescing behind an ACK.
+    set_nodelay(websocket)
+    if "ping_interval" not in parameters:
+        from .._websocket import start_keepalive
+
+        return WebSocketStream(websocket, keepalive=start_keepalive(websocket))
     return WebSocketStream(websocket)
+
+
+__all__ = [
+    "GATEWAY_TIMEOUT_HEADER",
+    "WebSocketStream",
+    "gateway_url",
+    "connect_gateway",
+]

@@ -23,8 +23,8 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
 from pathlib import Path
+from typing import Callable
 
 from .protocol import HilError, error_details, is_allowed_gateway_host, receive, send
 
@@ -32,7 +32,8 @@ Progress = Callable[[dict], None]
 _AGENT_PORT = 50052
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:%_-]{0,252}$")
 _USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}\$?$")
-_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7", "rfc8785>=0.1.4,<0.2", "websockets>=14.0")
+_REQUIREMENTS = ("numpy>=1.24,<3", "onnxruntime>=1.18,<2", "PyYAML>=6.0,<7", "rfc8785>=0.1.4,<0.2",
+                 "websockets>=13.1,!=14.*,!=15.*")
 
 # Extensible board discovery profiles: documented factory-address hints only.
 BOARD_PROFILES: dict[str, dict[str, object]] = {
@@ -247,8 +248,8 @@ class LinuxDevice:
         result = json.loads(self._python(source))
         if result.get("system") != "Linux":
             raise HilError("This device adapter requires Linux")
-        if tuple(result["python"][:2]) < (3, 10):
-            raise HilError("The target requires Python 3.10 or newer")
+        if tuple(result["python"][:2]) < (3, 8):
+            raise HilError("The target requires Python 3.8 or newer")
         if result["machine"] not in ("aarch64", "x86_64"):
             raise HilError("Built-in ONNX CPU provisioning currently supports Linux aarch64 and x86_64")
         return result
@@ -433,7 +434,8 @@ def download_wheels(info: dict, *, progress: Progress | None = None) -> Path:
         if _run([*downloader, "--version"], check=False).returncode:
             environment = folder / "pip-env"
             _run([sys.executable, "-m", "venv", str(environment)], timeout=60)
-            downloader = [str(environment / "bin" / "python"), "-m", "pip"]
+            executable = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+            downloader = [str(environment / executable), "-m", "pip"]
         wheels = folder / "wheels"
         wheels.mkdir()
         argv = [*downloader, "download", "--disable-pip-version-check", "--only-binary=:all:",
@@ -852,7 +854,7 @@ def hello():
             if not 0 < size <= 1024*1024:
                 raise RuntimeError('Target port is occupied by an incompatible service')
             result = json.loads(read(size))
-            if type(result.get('version')) is not int or result.get('version') != 2:
+            if not isinstance(result, dict) or type(result.get('version')) is not int or result.get('version') != 2:
                 raise RuntimeError('Target Agent version mismatch: 请升级板端 botlab-python / 刷新页面')
             if result.get('ok') is not True or not isinstance(result.get('device'), dict):
                 raise RuntimeError('Target port is occupied by an incompatible service')

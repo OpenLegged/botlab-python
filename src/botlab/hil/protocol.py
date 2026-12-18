@@ -21,6 +21,8 @@ import struct
 import time
 from urllib.parse import urlsplit
 
+from .._compat import zip
+
 VERSION = 2
 # Opt-in stage timing for the local HIL benchmark (scripts/hil_sim). Off by
 # default: the production hot path keeps its single encode/decode pass.
@@ -28,6 +30,9 @@ TIMING = os.environ.get("BOTLAB_HIL_TIMING") == "1"
 MAX_MODEL_BYTES = 32 * 1024 * 1024
 MAX_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_FRAME_BYTES = 48 * 1024 * 1024
+# The one byte pipe a page may open on a paired link (``pipe.open``): BotLab's
+# OMO stream, OMOB v1 frames the gateway carries unread. See omo_pipe.py.
+OMO_PIPE = "omo"
 MAX_TENSOR_ELEMENTS = 1_000_000
 MAX_TENSOR_RANK = 16
 MAX_PORTS = 128
@@ -55,9 +60,12 @@ class HilError(ValueError):
 class Message(dict):
     """Decoded JSON header plus the trailing binary tensor section (zero-copy)."""
 
-    def __init__(self, header: dict, binary: memoryview | None = None):
+    def __init__(self, header: dict, binary: memoryview | None = None, *,
+                 local_timing: dict | None = None):
         super().__init__(header)
         self.binary = binary if binary is not None else memoryview(b"")
+        # Receiver-owned measurements stay separate from peer-supplied JSON.
+        self.local_timing = local_timing
 
     def __deepcopy__(self, memo):
         # The binary view is a borrowed buffer; operation snapshots only need
@@ -196,7 +204,7 @@ def _decode(body: bytes, timing: dict | None = None) -> Message:
     if timing is not None:
         timing["decode_ms"] = (time.perf_counter() - started) * 1000
     raw = memoryview(body)[start:] if start < len(body) else memoryview(b"")
-    return Message(header, raw)
+    return Message(header, raw, local_timing=timing)
 
 
 def receive(sock: socket.socket, timing: dict | None = None) -> Message:
@@ -309,6 +317,28 @@ def _set_quickack(stream) -> None:
             stream.setsockopt(socket.IPPROTO_TCP, quickack, 1)
         except OSError:
             pass
+
+
+def set_nodelay(connection) -> bool:
+    """Turn Nagle off on the TCP socket behind a WebSocket connection.
+
+    A STATE or a COMMAND is a small frame that must leave at once, not wait
+    behind an acknowledgment for the one before it. ``connection`` is a socket,
+    or a ``websockets`` connection (sync: ``.socket``; asyncio: its transport's
+    ``socket``). Returns whether a socket was tuned: a connection without a
+    live TCP socket — a mock, a Unix socket, a closed one — is left alone.
+    """
+    sock = connection if hasattr(connection, "setsockopt") else getattr(connection, "socket", None)
+    if sock is None:
+        info = getattr(getattr(connection, "transport", None), "get_extra_info", None)
+        sock = info("socket") if callable(info) else None
+    if sock is None or not hasattr(sock, "setsockopt"):
+        return False
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        return False
+    return True
 
 
 def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], int, int, str]:
@@ -426,3 +456,26 @@ def ports(value: object) -> list[dict]:
         if any(not (n is None or type(n) is int and n >= 0 or isinstance(n, str)) for n in shape):
             raise HilError("Invalid model port dimension")
     return value
+
+
+__all__ = [
+    "Message", "decode_tensors", "pack_tensors", "encode_tensors",
+    "VERSION",
+    "MAX_MODEL_BYTES",
+    "MAX_CHUNK_BYTES",
+    "MAX_FRAME_BYTES",
+    "MAX_TENSOR_ELEMENTS",
+    "SHA256",
+    "LEASE_RELEASE_CLOSE_CODE",
+    "GATEWAY_LOOPBACK_HOSTS",
+    "HilError",
+    "error_details",
+    "endpoint_address",
+    "gateway_endpoint",
+    "is_allowed_gateway_host",
+    "receive",
+    "send",
+    "tensor",
+    "tensors",
+    "ports",
+]

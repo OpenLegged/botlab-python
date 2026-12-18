@@ -3,11 +3,28 @@ layout writers for tests that exercise both supported asset formats."""
 
 from __future__ import annotations
 
+import io
+import json
 import struct
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+
+from botlab._release import COMPILED_PLAN_ENTRY, WORKSPACE_ARCHIVE_MANIFEST
+
+
+def unpack_project_archive(package: bytes) -> dict:
+    """Unpack a project archive for assertions: its ``compiled.json`` (None for
+    a planless archive), its ``botlab.project.json`` and its entries by name."""
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    return {
+        "compiled": json.loads(entries[COMPILED_PLAN_ENTRY]) if COMPILED_PLAN_ENTRY in entries else None,
+        "workspace": json.loads(entries[WORKSPACE_ARCHIVE_MANIFEST]),
+        "entries": entries,
+    }
 
 CONTROLLER = '''
 from botlab import Model, PolicyController, Robot, concat, project
@@ -62,6 +79,48 @@ def project_dir(tmp_path: Path) -> Path:
         (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
     )
     return tmp_path
+
+
+MODIFY_CONTROLLER = CONTROLLER.replace(
+    "action = actor(observation).action()",
+    "def soften(action, frame):\n"
+    "        return [value * 0.5 for value in action]\n"
+    "    action = actor(observation).action(modify=soften)",
+)
+
+
+@pytest.fixture()
+def modify_project_dir(project_dir: Path) -> Path:
+    """The standard project with a modify= hook: no compiled plan, still packaged."""
+    (project_dir / "controller.py").write_text(MODIFY_CONTROLLER, encoding="utf-8")
+    return project_dir
+
+
+CUSTOM_CONTROLLER = '''
+from botlab import Controller, Robot, project
+
+project("Test Duck", control_hz=50, physics_hz=200)
+robot = Robot("assets/robot/scene.xml", preset="robot.preset.yaml")
+
+
+class Hold(Controller):
+    def reset(self):
+        pass
+
+    def step(self, observation, frame):
+        return [0.0, 0.0, 0.0]
+
+
+def create_controller(sim):
+    return Hold(robot)
+'''
+
+
+@pytest.fixture()
+def custom_controller_project_dir(project_dir: Path) -> Path:
+    """The standard project driven by a custom Controller: no compiled plan, still publishable."""
+    (project_dir / "controller.py").write_text(CUSTOM_CONTROLLER, encoding="utf-8")
+    return project_dir
 
 
 def _encode_bin(array, *, integer=False) -> bytes:

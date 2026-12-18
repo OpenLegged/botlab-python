@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from botlab.hil import HilError, HilHost
+from botlab.hil import HilError
 from botlab.hil.agent import AgentServer, AgentState
+from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     MAX_FRAME_BYTES,
     VERSION,

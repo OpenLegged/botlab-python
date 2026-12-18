@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -75,9 +76,12 @@ class Sim:
         self.laptop = f"{self.network}-laptop"
         self.board_ip = None
         self.token = secrets.token_urlsafe(32)
+        self.owner = f"{LABEL}.run={secrets.token_hex(12)}"
 
     def docker(self, *args, check=True, capture=True):
-        result = subprocess.run(["docker", *args], check=check, text=True,
+        # Pass the ephemeral credentials by environment name, outside argv and error logs.
+        env = dict(os.environ, BOTLAB_HIL_TOKEN=self.token, BOTLAB_HIL_GATEWAY_TOKEN=self.token)
+        result = subprocess.run(["docker", *args], check=check, text=True, env=env,
                                 stdout=subprocess.PIPE if capture else None)
         return result.stdout.strip() if capture else ""
 
@@ -93,28 +97,31 @@ class Sim:
         (board_work / "ssh").mkdir(parents=True, exist_ok=True)
         (board_work / "ssh/authorized_keys").write_text((state / "ssh/id_ed25519.pub").read_text())
         laptop_work.mkdir(parents=True, exist_ok=True)
-        self.remove()  # A previous run of this harness that was not cleaned up.
         self.started = time.time()
-        self.docker("network", "create", self.network)
-        env = {"BOTLAB_HIL_GATEWAY_TOKEN": self.token, "BOTLAB_HIL_TOKEN": self.token}
+        labels = ["--label", f"{LABEL}={self.network}", "--label", self.owner]
+        self.docker("network", "create", *labels, "--internal", self.network)
+        env = {}
         if options.timing:
             env["BOTLAB_HIL_TIMING"] = "1"
             env["BOTLAB_HIL_GATEWAY_TIMING_FILE"] = "/work/run/gateway-timing.jsonl"
         # argparse needs --opt=value when the value itself starts with a dash.
         agent_args = [f"--agent-arg={arg}" for arg in options.agent_arg]
+        platform = ["--platform", options.platform] if options.platform else []
         mounts = ["-v", f"{REPO / 'src'}:/opt/botlab-src:ro", "-v", f"{HERE}:/opt/hil_sim:ro",
                   "-e", "PYTHONPATH=/opt/botlab-src"]
-        self.docker("run", "-d", "--name", self.board, "--label", f"{LABEL}={self.network}",
+        self.docker("run", "-d", *platform, "--name", self.board, *labels,
                     "--network", self.network, "--cap-add", "NET_ADMIN",
-                    "--cpuset-cpus", options.board_cpus, "--cpus", str(options.board_cpus_count),
+                    *(["--cpuset-cpus", options.board_cpus] if options.board_cpus else []),
+                    "--cpus", str(options.board_cpus_count),
+                    "-e", "BOTLAB_HIL_GATEWAY_TOKEN", "-e", "BOTLAB_HIL_TOKEN",
                     *mounts, "-v", f"{board_work}:/work",
                     *[item for key, value in env.items() for item in ("-e", f"{key}={value}")],
                     IMAGE, "python3", "/opt/hil_sim/board_entry.py", "--work", "/work",
                     "--device", DEVICE, "--gateway-port", str(GATEWAY_PORT), "--ssh-port", str(SSH_PORT),
                     *agent_args, capture=False)
-        self.docker("run", "-d", "--name", self.laptop, "--label", f"{LABEL}={self.network}",
+        self.docker("run", "-d", *platform, "--name", self.laptop, *labels,
                     "--network", self.network, "--cap-add", "NET_ADMIN",
-                    "--cpuset-cpus", options.client_cpus, *mounts,
+                    *(["--cpuset-cpus", options.client_cpus] if options.client_cpus else []), *mounts,
                     "-v", f"{options.botlab / 'public/templates'}:/opt/templates:ro",
                     "-v", f"{state / 'ssh'}:/id:ro",
                     "-v", f"{laptop_work}:/laptop", IMAGE, "sleep", "infinity", capture=False)
@@ -124,11 +131,12 @@ class Sim:
         self.start_tunnel(laptop_work)
 
     def remove(self):
-        names = self.docker("ps", "-a", "--filter", f"label={LABEL}={self.network}", "--format", "{{.Names}}")
-        for name in names.split():
-            self.docker("rm", "-f", name)
-        if self.docker("network", "ls", "--filter", f"name=^{self.network}$", "--format", "{{.Name}}"):
-            self.docker("network", "rm", self.network)
+        # A concurrent run or a kept container can use the same tag. Remove only our IDs.
+        owned = ["--filter", f"label={self.owner}", "--quiet"]
+        for container in self.docker("ps", "-a", *owned).split():
+            self.docker("rm", "-f", container)
+        for network in self.docker("network", "ls", *owned).split():
+            self.docker("network", "rm", network)
 
     def wait_ready(self, logs: Path):
         deadline = time.time() + 90
@@ -210,7 +218,9 @@ class Sim:
         return {"clk_tck": int(lines[0].split()[1]), "procs": procs}
 
     def gateway_timing(self, reset=False) -> list[dict]:
-        if not self.options.timing or reset:
+        if not self.options.timing:
+            return []
+        if reset:
             self.exec("board", "sh", "-c", ": > /work/run/gateway-timing.jsonl")
             return []
         out = self.exec("board", "cat", "/work/run/gateway-timing.jsonl")
@@ -229,11 +239,7 @@ def cpu_per_request(before: dict, after: dict, count: int) -> dict[str, float]:
 
 
 def run_case(sim: Sim, options, netem: dict, template: str, out: Path) -> dict:
-    folder = options.botlab / "public/templates" / template
-    for path in TEMPLATES[template]:
-        if not (folder / path).is_file():
-            raise FileNotFoundError(f"{folder / path} is missing; point --botlab at a BotLab checkout")
-    label = f"{template}@{netem['delay_ms']}ms"
+    label = f"{template}@{netem['delay_ms']}ms-{netem['jitter_ms']}ms"
     before = {host: sim.cpu_snapshot(host) for host in ("board", "laptop")}
     sim.gateway_timing(reset=True)
     command = ["python3", "/opt/hil_sim/bench_client.py", "--endpoint", f"ws://127.0.0.1:{options.local_port}",
@@ -242,11 +248,10 @@ def run_case(sim: Sim, options, netem: dict, template: str, out: Path) -> dict:
                "--out", f"/laptop/{label}.json", *[part for path in TEMPLATES[template]
                                                    for part in ("--model", f"/opt/templates/{template}/{path}")]]
     print(f"== {label} (HIL v2 KServe binary)", flush=True)
-    sim.exec("laptop", *command, env=(f"BOTLAB_HIL_TOKEN={sim.token}",))
+    sim.exec("laptop", *command, env=("BOTLAB_HIL_TOKEN",))
     written = sim.state / "laptop" / f"{label}.json"
     record = json.loads(written.read_text())
     out.mkdir(parents=True, exist_ok=True)
-    out.joinpath(f"{label}.json").write_text(json.dumps(record, indent=1))
     record["meta"].update(template=template, netem=netem)
     count = len(record["requests"])
     record["cpu_ms_per_request"] = {
@@ -254,8 +259,9 @@ def run_case(sim: Sim, options, netem: dict, template: str, out: Path) -> dict:
         for host in ("board", "laptop")
         for role, ms in cpu_per_request(before[host], sim.cpu_snapshot(host), count).items()}
     record["gateway_timing"] = sim.gateway_timing()
-    (out / f"{label}.gateway.jsonl").write_text(
-        "".join(json.dumps(line) + "\n" for line in record["gateway_timing"]))
+    if options.timing:
+        (out / f"{label}.gateway.jsonl").write_text(
+            "".join(json.dumps(line) + "\n" for line in record["gateway_timing"]))
     (out / f"{label}.json").write_text(json.dumps({k: v for k, v in record.items() if k != "gateway_timing"}))
     return record
 
@@ -263,7 +269,7 @@ def run_case(sim: Sim, options, netem: dict, template: str, out: Path) -> dict:
 def cross_check(sim: Sim, options, model: str) -> dict:
     """`botlab target bench` on the same link: an independent RTT reading through HilHost."""
     cli = ["python3", "-c", "import sys; from botlab._cli import main; sys.exit(main(sys.argv[1:]))"]
-    env = ["-e", "BOTLAB_TARGETS_FILE=/laptop/targets.json", "-e", f"BOTLAB_HIL_TOKEN={sim.token}",
+    env = ["-e", "BOTLAB_TARGETS_FILE=/laptop/targets.json", "-e", "BOTLAB_HIL_TOKEN",
            "-e", "PYTHONPATH=/opt/botlab-src"]
     endpoint = f"ws://127.0.0.1:{options.local_port}"
     sim.docker("exec", *env, sim.laptop, *cli, "target", "add", DEVICE, "--gateway", endpoint, "--device", DEVICE)
@@ -318,9 +324,9 @@ def summarize(records: list[dict]) -> dict:
             if rows[0].get("timing"):
                 model["agent"] = {key: stats([r["timing"][key] for r in rows]) for key in AGENT_FIELDS}
                 model["agent"]["total_ms"] = stats([(r["timing"]["tx"] - r["timing"]["rx"]) * 1000 for r in rows])
-                model["worker"] = {key: stats([r["timing"]["worker"].get(key) for r in rows])
+                model["worker"] = {key: stats([r["timing"].get("worker", {}).get(key) for r in rows])
                                    for key in WORKER_FIELDS}
-                if all(r["timing"].get("worker") for r in rows):
+                if all(set(WORKER_FIELDS) <= r["timing"].get("worker", {}).keys() for r in rows):
                     model["worker"]["ipc_overhead_ms"] = stats([
                         r["timing"]["ipc_ms"] - sum(r["timing"]["worker"][key] for key in WORKER_FIELDS)
                         for r in rows])
@@ -330,7 +336,7 @@ def summarize(records: list[dict]) -> dict:
             entry["models"].append(model)
         entry["step_ms"] = stats([s["ms"] for s in record["steps"]])
         entry["achievable_hz_step_only"] = 1000 / entry["step_ms"]["p50"]
-        summary[f"{meta['template']}@{meta['netem']['delay_ms']}ms"] = entry
+        summary[meta["label"]] = entry
     return summary
 
 
@@ -365,7 +371,7 @@ def render(summary: dict) -> str:
                 f"{fmt(e2e['p50'])}/{fmt(e2e['p95'])} | "
                 f"{fmt(entry['step_ms']['p50'])}/{fmt(entry['step_ms']['p95'])} · {entry['achievable_hz_step_only']:.1f} |")
     lines += ["", "CPU ms per request (board: sshd / gateway / agent / worker; laptop: ssh / bench client); "
-              "all numbers are medians", "",
+              "values are snapshot deltas per recorded request, including warmup, with - for missing processes", "",
               "| template | one-way netem | ping avg/max/mdev | sshd | gateway | agent | worker | ssh | bench | aligned |",
               "|---|---|---|---|---|---|---|---|---|---|"]
     for key, entry in summary.items():
@@ -386,9 +392,9 @@ def main(argv=None) -> int:
                         help="BotLab checkout supplying public/templates (default: sibling checkout)")
     parser.add_argument("--platform", help="docker --platform for the board image, e.g. linux/arm64 "
                                            "(needs binfmt_misc qemu; default: host arch)")
-    parser.add_argument("--board-cpus", default="16-17", help="docker --cpuset-cpus for the board container")
+    parser.add_argument("--board-cpus", help="docker --cpuset-cpus for the board container")
     parser.add_argument("--board-cpus-count", type=float, default=2, help="docker --cpus quota for the board")
-    parser.add_argument("--client-cpus", default="8-11", help="docker --cpuset-cpus for the laptop container")
+    parser.add_argument("--client-cpus", help="docker --cpuset-cpus for the laptop container")
     parser.add_argument("--local-port", type=int, default=15060)
     parser.add_argument("--netem", default="0:0,0.5:0.2,2:1",
                         help="comma-separated one-way delay:jitter pairs in ms, applied per direction")
@@ -396,17 +402,40 @@ def main(argv=None) -> int:
     parser.add_argument("--steps", type=int, default=1000, help="recorded control steps per case")
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--agent-arg", action="append", default=[], help="extra botlab-agent connect argument")
-    parser.add_argument("--timing", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--timing", action="store_true", default=True,
                         help="enable the opt-in agent/gateway stage timing (default: on)")
+    parser.add_argument("--no-timing", dest="timing", action="store_false",
+                        help="skip agent and gateway stage timing")
     parser.add_argument("--cross-check", action="store_true",
                         help="also run `botlab target bench` per netem level as an independent RTT reading")
     parser.add_argument("--build", action="store_true", help="rebuild the board image first")
     parser.add_argument("--keep", action="store_true", help="leave the containers running")
     options = parser.parse_args(argv)
     options.botlab = options.botlab.resolve()
-    if not (options.botlab / "public/templates").is_dir():
-        parser.error(f"--botlab {options.botlab} has no public/templates; point it at a BotLab checkout")
-    state = options.out / "sim"
+    options.out = options.out.resolve()  # Docker bind mounts need absolute paths.
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", options.tag):
+        parser.error("use 1-64 letters, digits, underscores or hyphens for --tag")
+    if options.steps <= 0 or options.warmup < 0 or not 1 <= options.local_port <= 65535:
+        parser.error("expected positive steps, non-negative warmup and a valid local port")
+    if not math.isfinite(options.board_cpus_count) or options.board_cpus_count <= 0:
+        parser.error("expected positive --board-cpus-count")
+    templates = options.templates.split(",")
+    for template in templates:
+        if template not in TEMPLATES:
+            parser.error(f"unknown template {template!r}, choose from {', '.join(TEMPLATES)}")
+        for model in TEMPLATES[template]:
+            path = options.botlab / "public/templates" / template / model
+            if not path.is_file():
+                parser.error(f"missing {path}, check --botlab")
+    try:
+        conditions = [tuple(map(float, spec.split(":"))) for spec in options.netem.split(",")]
+        if any(len(pair) != 2 or not all(math.isfinite(v) and v >= 0 for v in pair) for pair in conditions):
+            raise ValueError
+    except ValueError:
+        parser.error("expected non-negative delay:jitter pairs in --netem")
+    if not shutil.which("docker") or not shutil.which("ssh-keygen"):
+        parser.error("the simulator requires Docker and ssh-keygen on the host")
+    state = options.out / "sim" / options.tag
     (state / "ssh").mkdir(parents=True, exist_ok=True)
     if not (state / "ssh/id_ed25519").exists():
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "botlab-hil-sim", "-f",
@@ -425,14 +454,13 @@ def main(argv=None) -> int:
             sim.build()
         sim.start()
         log(f"board {sim.board} at {sim.board_ip}; laptop {sim.laptop}; tunnel 127.0.0.1:{options.local_port} in the laptop")
-        for spec in options.netem.split(","):
-            delay, jitter = (float(part) for part in spec.split(":"))
+        for delay, jitter in conditions:
             netem = sim.netem(delay, jitter)
             log(f"netem {delay}±{jitter} ms one-way; ping avg {netem['ping_avg_ms']} max {netem['ping_max_ms']}")
-            for template in options.templates.split(","):
+            for template in templates:
                 records.append(run_case(sim, options, netem, template, out / "laptop"))
             if options.cross_check:
-                model = "/opt/templates/g1-hiking-parkour/assets/models/parkour_actor.onnx"
+                model = f"/opt/templates/{templates[0]}/{TEMPLATES[templates[0]][-1]}"
                 check = {**cross_check(sim, options, model), "netem": netem}
                 checks.append(check)
                 log(f"botlab target bench cross-check: rtt p50 {check['rtt_ms']['p50']} ms, "

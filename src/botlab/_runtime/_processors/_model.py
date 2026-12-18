@@ -21,383 +21,31 @@ documented here:
   ignoring symbolic ones (registry ``tensorDim`` semantics).
 """
 
-import json
 import math
 import os
 import re
+import time
 
 import numpy as np
 
-from .. import _deps
+from ._model_session import _io_metadata, _normalized_provider, shared_session_pool
+from ._model_spec import (
+    _coerce_number,
+    _configured_io_name,
+    _configured_output_dim,
+    _is_integer_number,
+    _move_first,
+    _number_list,
+    _numeric_dim_product,
+    _parse_constant_specs,
+    _static_element_count,
+    input_tensor_dims_from_metadata,
+    numeric_tensor_data,
+    tensor_dims_from_metadata,
+    tensor_element_count,
+)
 
 _FLOAT32_DTYPE = np.dtype(np.float32)
-
-_PROVIDER_CHOICES = ("auto", "cpu", "cuda", "wasm", "webgpu", "webnn")
-
-_NATIVE_PROVIDER_MAPPING = {
-    "auto": "auto",
-    "cpu": "cpu",
-    "cuda": "cuda",
-    # Public Model providers describe browser execution. Preserve their intent
-    # without expanding that API with native-only names: WASM is CPU, WebGPU is
-    # the native CUDA path, and WebNN has no native ORT equivalent.
-    "wasm": "cpu",
-    "webgpu": "cuda",
-    "webnn": "auto",
-}
-
-# onnxruntime names ONNX element types 'float'/'double'; the TypeScript engine
-# calls the same metadata 'float32'/'float64'.
-_ONNX_ELEMENT_TYPE_NAMES = {"float": "float32", "double": "float64"}
-
-
-def _coerce_number(value):
-    """JS ``Number()`` semantics for plan config scalars (NaN for garbage)."""
-    if isinstance(value, bool):
-        return 1.0 if value else 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return 0.0
-        try:
-            return float(text)
-        except ValueError:
-            return float("nan")
-    return float("nan")
-
-
-def _is_integer_number(value):
-    return math.isfinite(value) and float(value).is_integer()
-
-
-def _shape_text(shape):
-    return "x".join(str(dim) for dim in shape)
-
-
-def _move_first(values, index):
-    return [values[index], *values[:index], *values[index + 1:]]
-
-
-def tensor_element_count(dims):
-    count = 1
-    for dim in dims:
-        count *= dim
-    return count
-
-
-def tensor_dims_from_metadata(metadata, label):
-    """Static dims for a state/constant tensor; symbolic dims collapse to 1."""
-    if not metadata or not metadata.get("is_tensor"):
-        raise ValueError(f"[ModelProcessor] {label} shape metadata is required")
-    shape = metadata.get("shape")
-    if not shape:
-        raise ValueError(f"[ModelProcessor] {label} shape metadata is required")
-    dims = []
-    for dim in shape:
-        if (
-            not isinstance(dim, bool)
-            and isinstance(dim, (int, float))
-            and math.isfinite(dim)
-            and dim > 0
-        ):
-            dims.append(math.floor(dim))
-        elif isinstance(dim, str) and dim:
-            dims.append(1)
-        else:
-            raise ValueError(f'[ModelProcessor] {label} has invalid dimension "{dim}"')
-    return dims
-
-
-def input_tensor_dims_from_metadata(metadata, label, input_length):
-    """Resolve the primary input shape for ``input_length`` flat values.
-
-    Mirrors the TS rule: no tensor shape feeds ``[1, input_length]``; a fully
-    static shape must match exactly; one dynamic dim (or a leading dynamic
-    pair) absorbs the remainder; anything more is ambiguous and fails.
-    """
-    shape = metadata.get("shape") if metadata and metadata.get("is_tensor") else None
-    if not shape:
-        return [1, input_length]
-
-    dims = []
-    unknown_indices = []
-    known_product = 1
-    for index, dim in enumerate(shape):
-        if (
-            not isinstance(dim, bool)
-            and isinstance(dim, (int, float))
-            and math.isfinite(dim)
-            and dim > 0
-        ):
-            value = math.floor(dim)
-            dims.append(value)
-            known_product *= value
-            continue
-        dims.append(1)
-        unknown_indices.append(index)
-
-    if not unknown_indices:
-        if known_product != input_length:
-            raise ValueError(
-                f"[ModelProcessor] {label} expects {known_product} values, got {input_length}"
-            )
-        return dims
-
-    if input_length % known_product != 0:
-        raise ValueError(
-            f"[ModelProcessor] {label} shape {_shape_text(shape)} cannot fit "
-            f"{input_length} input values"
-        )
-
-    remaining = input_length // known_product
-    if len(unknown_indices) == 1:
-        dims[unknown_indices[0]] = remaining
-    elif len(unknown_indices) == 2 and unknown_indices[0] == 0:
-        dims[unknown_indices[1]] = remaining
-    else:
-        raise ValueError(
-            f"[ModelProcessor] {label} shape {_shape_text(shape)} has ambiguous "
-            "dynamic dimensions"
-        )
-
-    if tensor_element_count(dims) != input_length:
-        raise ValueError(
-            f"[ModelProcessor] {label} resolved shape does not match {input_length} "
-            "input values"
-        )
-    return dims
-
-
-def numeric_tensor_data(value, label):
-    """Numeric ndarray or an explicit failure (bool reads numeric, as in ORT-Web)."""
-    if not isinstance(value, np.ndarray) or value.dtype.kind not in "biufc":
-        raise ValueError(f"[ModelProcessor] {label} is not a numeric tensor")
-    return value
-
-
-def _static_element_count(metadata):
-    """Element count when every dim is a positive integer, else None."""
-    shape = metadata.get("shape") if metadata else None
-    if not metadata or not metadata.get("is_tensor") or not shape:
-        return None
-    count = 1
-    for dim in shape:
-        if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
-            return None
-        count *= dim
-    return count
-
-
-def _numeric_dim_product(metadata):
-    """Browser registry inference: product of the positive numeric dims."""
-    shape = metadata.get("shape") if metadata else None
-    if not metadata or not metadata.get("is_tensor") or not shape:
-        return 0
-    dim = 1
-    for part in shape:
-        if isinstance(part, bool) or not isinstance(part, (int, float)):
-            continue
-        if not math.isfinite(part) or part <= 0:
-            continue
-        dim *= part
-    return dim if dim > 1 else 0
-
-
-def _configured_io_name(raw, field):
-    if raw is None or raw == "":
-        return None
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"[ModelProcessor] {field} must be a non-empty string when provided")
-    return raw.strip()
-
-
-def _configured_output_dim(raw):
-    if raw is None or raw == "":
-        return None
-    value = _coerce_number(raw)
-    if not _is_integer_number(value) or value <= 0:
-        raise ValueError("[ModelProcessor] outputDim must be a positive integer when provided")
-    return int(value)
-
-
-def _normalized_provider(raw):
-    if raw is None or raw == "":
-        return "auto"
-    if not isinstance(raw, str) or raw.strip().lower() not in _PROVIDER_CHOICES:
-        raise ValueError(
-            "[ModelProcessor] executionProvider must be one of "
-            f"{list(_PROVIDER_CHOICES)} when provided"
-        )
-    return raw.strip().lower()
-
-
-def _native_provider_request(raw):
-    requested = _normalized_provider(raw)
-    warning = None
-    if requested == "webnn":
-        warning = (
-            'browser model provider "webnn" has no native onnxruntime '
-            "equivalent; using automatic CUDA/CPU selection"
-        )
-    return _NATIVE_PROVIDER_MAPPING[requested], warning
-
-
-def _number_list(raw, label):
-    if isinstance(raw, bool):
-        raise ValueError(f"[ModelProcessor] {label} must be a number list")
-    if isinstance(raw, (int, float)):
-        if not math.isfinite(raw):
-            raise ValueError(f"[ModelProcessor] {label} must contain finite numbers")
-        return [float(raw)]
-    if isinstance(raw, str):
-        values = [
-            _coerce_number(part) for part in re.split(r"[\s,]+", raw) if part
-        ]
-    elif isinstance(raw, (list, tuple, np.ndarray)):
-        values = [_coerce_number(item) for item in raw]
-    else:
-        raise ValueError(f"[ModelProcessor] {label} must be a number list")
-    if any(not math.isfinite(value) for value in values):
-        raise ValueError(f"[ModelProcessor] {label} must contain finite numbers")
-    return values
-
-
-def _parse_constant_specs(raw, field):
-    if raw is None or raw == "":
-        return []
-    parsed = raw
-    if isinstance(parsed, str):
-        try:
-            parsed = json.loads(parsed)
-        except ValueError as error:
-            raise ValueError(f"[ModelProcessor] {field} must be valid JSON: {error}") from error
-    if field == "constants" and isinstance(parsed, dict):
-        return [{"name": name, "values": values} for name, values in parsed.items()]
-    if not isinstance(parsed, list):
-        expected = "a mapping or an array" if field == "constants" else "an array"
-        raise ValueError(f"[ModelProcessor] {field} must be {expected}")
-    for index, spec in enumerate(parsed):
-        if not isinstance(spec, dict):
-            raise ValueError(f"[ModelProcessor] {field}[{index}] must be an object")
-    return parsed
-
-
-def _io_metadata(args, kind, resource_id):
-    """Normalized ``{name, is_tensor, type, shape}`` entries for one session side."""
-    if not args:
-        raise ValueError(
-            f'[ModelProcessor] ONNX model resource "{resource_id}" has no {kind} names'
-        )
-    entries = []
-    for arg in args:
-        type_name = str(getattr(arg, "type", "") or "")
-        is_tensor = type_name.startswith("tensor(") and type_name.endswith(")")
-        element_type = type_name[7:-1] if is_tensor else type_name
-        entries.append(
-            {
-                "name": str(arg.name),
-                "is_tensor": is_tensor,
-                "type": _ONNX_ELEMENT_TYPE_NAMES.get(element_type, element_type),
-                "shape": list(arg.shape) if getattr(arg, "shape", None) is not None else None,
-            }
-        )
-    return entries
-
-
-def _default_session_factory(model_bytes, providers):
-    import onnxruntime
-
-    options = onnxruntime.SessionOptions()
-    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return onnxruntime.InferenceSession(
-        model_bytes, sess_options=options, providers=providers
-    )
-
-
-class OnnxSessionPool:
-    """One onnxruntime session per model resource id, loaded from file bytes.
-
-    The browser preloads project model resources into a registry keyed by
-    resource id; this pool is the local equivalent. The first ``get`` for an id
-    reads the model file (explicit failure when it is missing or will not load
-    as ONNX) and creates a session with ``_deps.select_execution_providers``
-    — a requested-but-missing CUDA provider prints the fallback warning, it is
-    never silent. Later ``get`` calls return the same session whatever path is
-    passed: the id is the identity, the path only feeds the initial load.
-    """
-
-    def __init__(self, session_factory=None, available_providers=None):
-        self._sessions = {}
-        self._session_factory = session_factory or _default_session_factory
-        self._available_providers = available_providers
-
-    def get(self, resource_id, model_path, requested="auto"):
-        session = self._sessions.get(resource_id)
-        if session is not None:
-            return session
-        requested, compatibility_warning = _native_provider_request(requested)
-        if not isinstance(model_path, str) or not model_path.strip():
-            raise ValueError(
-                f'[ModelProcessor] ONNX model resource "{resource_id}" has no model path'
-            )
-        if not os.path.isfile(model_path):
-            raise FileNotFoundError(
-                f'[ModelProcessor] ONNX model resource "{resource_id}" model file '
-                f'not found: "{model_path}"'
-            )
-        with open(model_path, "rb") as handle:
-            model_bytes = handle.read()
-        available = self._available_execution_providers()
-        if requested == "cpu":
-            available = [
-                provider for provider in available
-                if provider != "CUDAExecutionProvider"
-            ]
-        providers, selection_warning = _deps.select_execution_providers(
-            available, requested
-        )
-        for warning in (compatibility_warning, selection_warning):
-            if warning:
-                print(f'[ModelProcessor] ONNX model resource "{resource_id}": {warning}')
-        try:
-            session = self._session_factory(model_bytes, providers)
-        except Exception as error:
-            raise RuntimeError(
-                f'[ModelProcessor] ONNX model resource "{resource_id}" failed to '
-                f'load from "{model_path}": {error}'
-            ) from error
-        self._sessions[resource_id] = session
-        return session
-
-    def _available_execution_providers(self):
-        if self._available_providers is not None:
-            return list(self._available_providers)
-        import onnxruntime
-
-        return onnxruntime.get_available_providers()
-
-    def clear(self):
-        """Drop every cached session; later ``get`` calls reload from disk.
-
-        ``botlab-run`` loads one project per process so the cache never
-        goes stale, but repeatable open/close cycles (``botlab.open_headless``)
-        re-fetch the same resource ids against different files — a run that
-        closes must not leave its sessions behind for the next one.
-        """
-        self._sessions = {}
-
-
-_SHARED_SESSION_POOL = None
-
-
-def shared_session_pool():
-    """The process-wide pool model nodes reuse, like the browser's registry."""
-    global _SHARED_SESSION_POOL
-    if _SHARED_SESSION_POOL is None:
-        _SHARED_SESSION_POOL = OnnxSessionPool()
-    return _SHARED_SESSION_POOL
 
 
 class _SessionRuntime:
@@ -405,6 +53,7 @@ class _SessionRuntime:
 
     __slots__ = (
         "session",
+        "resource_id",
         "input_name",
         "input_names",
         "input_metadata",
@@ -414,9 +63,10 @@ class _SessionRuntime:
         "output_dim",
     )
 
-    def __init__(self, session, input_names, input_metadata, output_names, output_metadata,
-                 output_dim):
+    def __init__(self, session, resource_id, input_names, input_metadata, output_names,
+                 output_metadata, output_dim):
         self.session = session
+        self.resource_id = resource_id
         self.input_names = input_names
         self.input_metadata = input_metadata
         self.output_names = output_names
@@ -473,7 +123,38 @@ class _PolicyRuntime:
         return self.stages[-1].runtime.output_dim
 
 
-class ModelProcessor:
+class InferenceObservable:
+    """The observers of one ONNX caller (a ``model-onnx`` node or the
+    ``Model.predict`` pool), told about every successful run.
+
+    An observer is called as ``observer(node_id, resource_id, feeds, outputs,
+    elapsed_ns)``: the node's id (``None`` for ``Model.predict``), the resource
+    id, the exact input and output arrays and the wall time of the run alone.
+    Several observers may be registered and all of them run, in registration
+    order — a run report records I/O while a controller telemetry counts and
+    times the calls. An observer that raises fails the step it observed.
+    """
+
+    def add_inference_observer(self, observer):
+        if not callable(observer):
+            raise TypeError("[botlab] an inference observer must be callable")
+        self.inference_observers.append(observer)
+
+    @property
+    def inference_observer(self):
+        """The first registered observer, or None (the single-observer form)."""
+        return self.inference_observers[0] if self.inference_observers else None
+
+    @inference_observer.setter
+    def inference_observer(self, observer):
+        self.inference_observers = [] if observer is None else [observer]
+
+    def _notify_inference(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        for observe in tuple(self.inference_observers):
+            observe(node_id, resource_id, feeds, outputs, elapsed_ns)
+
+
+class ModelProcessor(InferenceObservable):
     """``model-onnx`` node processor: one ONNX inference per active control step.
 
     Contract matches the executor's duck-typed processors (``output_buffers``
@@ -484,6 +165,7 @@ class ModelProcessor:
     def __init__(self, session_pool=None):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
         self._pool = session_pool if session_pool is not None else shared_session_pool()
+        self.inference_observers = []
         self._node_id = ""
         self._resource_id = ""
         self._model_path = ""
@@ -504,6 +186,8 @@ class ModelProcessor:
         self._policy_runtimes = []
         self._last_policy_mode = None
         self._pending_policy_reset_keys = set()
+        # policy_bank(enabled=...): the scalar input slot that gates inference.
+        self._enabled_slot = None
 
     def init(self, config, input_dims):
         node_id = config.get("nodeId")
@@ -533,6 +217,16 @@ class ModelProcessor:
         self._control_decimation = self._parse_control_decimation(config)
         self._constants_config = config.get("constants")
         self._extra_inputs_config = config.get("extraInputs")
+        self._enabled_slot = config.get("enabledSlot")
+        if self._enabled_slot is not None and (
+            not self._use_policy_bank
+            or self._enabled_slot != len(input_dims) - 1
+            or input_dims[self._enabled_slot] != 1
+        ):
+            raise ValueError(
+                f"[ModelProcessor] policy bank enabled must be a scalar input for node "
+                f"{self._node_id}"
+            )
         if self._use_policy_bank:
             self._init_policy_bank(config, input_dims, policies)
             return
@@ -930,6 +624,7 @@ class ModelProcessor:
         )
         return _SessionRuntime(
             session,
+            resource_id,
             input_names,
             input_metadata,
             output_names,
@@ -1104,6 +799,21 @@ class ModelProcessor:
         return states
 
     def _compute_policy_bank(self, inputs):
+        if self._enabled_slot is not None:
+            enabled = np.asarray(inputs[self._enabled_slot]).ravel()[0] if (
+                self._enabled_slot < len(inputs) and inputs[self._enabled_slot] is not None
+            ) else None
+            if enabled is None:
+                raise ValueError(
+                    f"[ModelProcessor] policy bank enabled input is missing for node "
+                    f"{self._node_id}"
+                )
+            if float(enabled) <= 0:
+                # Disabled: zeros out, the decimation counter back to its
+                # first step, no inference. Upstream features still compute.
+                self.output_buffers[0][:] = 0.0
+                self._step_count = 0
+                return
         mode_input = inputs[0] if inputs else None
         if mode_input is None or np.size(mode_input) != 1:
             raise ValueError(
@@ -1179,7 +889,18 @@ class ModelProcessor:
         fetch_names = _ordered_unique(
             [runtime.output_name] + [state.output_name for state in recurrent_states]
         )
-        results = dict(zip(fetch_names, runtime.session.run(fetch_names, feeds)))
+        observers = self.inference_observers
+        if observers:
+            # Time the run alone, after gating and control decimation: only a
+            # successful ONNX call is an inference.
+            started = time.perf_counter_ns()
+        outputs = runtime.session.run(fetch_names, feeds)
+        results = dict(zip(fetch_names, outputs))
+        if observers:
+            self._notify_inference(
+                self._node_id, runtime.resource_id, feeds, results,
+                time.perf_counter_ns() - started,
+            )
         return self._copy_outputs(
             runtime, results, recurrent_states, output_buffer
         )

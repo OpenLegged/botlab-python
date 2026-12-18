@@ -1,0 +1,307 @@
+{
+  "meta": "{\"type\":\"meta\",\"project\":\"Golden\",\"controlHz\":50,\"physicsHz\":200,\"qposDim\":3,\"qvelDim\":2}",
+  "downstream": [
+    {
+      "name": "state playing",
+      "text": "{\"type\":\"state\",\"playing\":true,\"step\":12,\"time\":0.24}"
+    },
+    {
+      "name": "state held at the initial state",
+      "text": "{\"type\":\"state\",\"playing\":false,\"step\":0,\"time\":0.0}"
+    },
+    {
+      "name": "stats",
+      "text": "{\"type\":\"stats\",\"step\":12,\"fps\":49.5,\"realTimeFactor\":0.99}"
+    },
+    {
+      "name": "ack ok",
+      "text": "{\"type\":\"ack\",\"id\":\"reset:1\",\"ok\":true}"
+    },
+    {
+      "name": "ack refused",
+      "text": "{\"type\":\"ack\",\"id\":7,\"ok\":false,\"error\":\"unknown parameter \\\"gain\\\"\"}"
+    },
+    {
+      "name": "metrics",
+      "text": "{\"type\":\"metrics\",\"metrics\":{\"command_forward_velocity\":0.35,\"speed\":7.5}}"
+    },
+    {
+      "name": "diagnostics",
+      "text": "{\"type\":\"diagnostics\",\"diagnostics\":[{\"message\":\"tilt\",\"level\":\"warn\"}]}"
+    },
+    {
+      "name": "readback",
+      "text": "{\"type\":\"readback\",\"values\":{\"forward\":0.7,\"yaw\":-0.25}}"
+    },
+    {
+      "name": "commandNodes",
+      "text": "{\"type\":\"commandNodes\",\"plans\":[{\"owner\":null,\"nodes\":[{\"id\":\"cmd\",\"type\":\"obs-commands\",\"data\":{\"commandMode\":\"keyboard\",\"dim\":3,\"values\":[0,0,0]}}]}]}"
+    },
+    {
+      "name": "commandNodes grouped by robot",
+      "text": "{\"type\":\"commandNodes\",\"plans\":[{\"owner\":\"r1\",\"nodes\":[{\"id\":\"cmd\",\"type\":\"obs-commands\",\"data\":{\"commandMode\":\"keyboard\",\"dim\":3,\"values\":[0,0,0]}}]},{\"owner\":\"r2\",\"nodes\":[{\"id\":\"cmd\",\"type\":\"obs-commands\",\"data\":{\"commandMode\":\"gamepad\",\"dim\":3,\"values\":[0,0,0],\"gamepadSlot\":1}}]}]}"
+    },
+    {
+      "name": "claimedKeys",
+      "text": "{\"type\":\"claimedKeys\",\"codes\":[\"KeyA\",\"Space\"]}"
+    },
+    {
+      "name": "actuatorForces",
+      "text": "{\"type\":\"actuatorForces\",\"values\":[12.5,-3.25,0.0]}"
+    }
+  ],
+  "frame": {
+    "hex": "0ad7a33c0000803f000000bf0000803e0000003e00000040",
+    "time": 0.019999999552965164,
+    "qpos": [
+      1.0,
+      -0.5,
+      0.25
+    ],
+    "qvel": [
+      0.125,
+      2.0
+    ]
+  },
+  "upstream": [
+    {
+      "name": "parameter",
+      "text": "{\"type\":\"parameter\",\"name\":\"gain\",\"value\":0.5}",
+      "command": {
+        "type": "parameter",
+        "name": "gain",
+        "value": 0.5
+      }
+    },
+    {
+      "name": "reset with the revision id",
+      "text": "{\"type\":\"reset\",\"id\":\"reset:1\"}",
+      "command": {
+        "type": "reset",
+        "id": "reset:1"
+      },
+      "normalized": {
+        "type": "reset",
+        "id": "reset:1",
+        "placement": "initial"
+      }
+    },
+    {
+      "name": "reset respawns nearby",
+      "text": "{\"type\":\"reset\",\"id\":\"reset:2\",\"placement\":\"nearby\"}",
+      "command": {
+        "type": "reset",
+        "id": "reset:2",
+        "placement": "nearby"
+      },
+      "normalized": {
+        "type": "reset",
+        "id": "reset:2",
+        "placement": "nearby"
+      }
+    },
+    {
+      "name": "play",
+      "text": "{\"type\":\"play\",\"playing\":false}",
+      "command": {
+        "type": "play",
+        "playing": false
+      }
+    },
+    {
+      "name": "keys dedupe and sort",
+      "text": "{\"type\":\"keys\",\"pressed\":[\"KeyD\",\"KeyA\",\"KeyD\"]}",
+      "command": {
+        "type": "keys",
+        "pressed": [
+          "KeyD",
+          "KeyA",
+          "KeyD"
+        ]
+      },
+      "normalized": {
+        "type": "keys",
+        "id": null,
+        "pressed": [
+          "KeyA",
+          "KeyD"
+        ]
+      }
+    },
+    {
+      "name": "gamepad snapshot",
+      "text": "{\"type\":\"gamepad\",\"pads\":[{\"id\":\"Xbox Wireless Controller\",\"index\":0,\"connected\":true,\"axes\":[0.25,-0.5,0,0],\"buttons\":[{\"pressed\":true,\"value\":1},{\"pressed\":false,\"value\":0}]}]}",
+      "command": {
+        "type": "gamepad",
+        "pads": [
+          {
+            "id": "Xbox Wireless Controller",
+            "index": 0,
+            "connected": true,
+            "axes": [
+              0.25,
+              -0.5,
+              0,
+              0
+            ],
+            "buttons": [
+              {
+                "pressed": true,
+                "value": 1
+              },
+              {
+                "pressed": false,
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "normalized": {
+        "type": "gamepad",
+        "id": null,
+        "pads": [
+          {
+            "id": "Xbox Wireless Controller",
+            "index": 0,
+            "connected": true,
+            "axes": [
+              0.25,
+              -0.5,
+              0.0,
+              0.0
+            ],
+            "buttons": [
+              {
+                "pressed": true,
+                "value": 1.0
+              },
+              {
+                "pressed": false,
+                "value": 0.0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "touch buttons dedupe and sort",
+      "text": "{\"type\":\"touch\",\"active\":true,\"pressed\":[\"turnLeft\",\"accelerator\",\"accelerator\"]}",
+      "command": {
+        "type": "touch",
+        "active": true,
+        "pressed": [
+          "turnLeft",
+          "accelerator",
+          "accelerator"
+        ]
+      },
+      "normalized": {
+        "type": "touch",
+        "id": null,
+        "active": true,
+        "pressed": [
+          "accelerator",
+          "turnLeft"
+        ]
+      }
+    },
+    {
+      "name": "drag",
+      "text": "{\"type\":\"drag\",\"bodyID\":1,\"force\":[0,0,5],\"point\":[0.1,0.2,0.3]}",
+      "command": {
+        "type": "drag",
+        "bodyID": 1,
+        "force": [
+          0,
+          0,
+          5
+        ],
+        "point": [
+          0.1,
+          0.2,
+          0.3
+        ]
+      },
+      "normalized": {
+        "type": "drag",
+        "id": null,
+        "bodyID": 1,
+        "force": [
+          0.0,
+          0.0,
+          5.0
+        ],
+        "point": [
+          0.1,
+          0.2,
+          0.3
+        ]
+      }
+    },
+    {
+      "name": "place",
+      "text": "{\"type\":\"place\",\"bodyID\":1,\"offset\":[0.5,0,0]}",
+      "command": {
+        "type": "place",
+        "bodyID": 1,
+        "offset": [
+          0.5,
+          0,
+          0
+        ]
+      },
+      "normalized": {
+        "type": "place",
+        "id": null,
+        "bodyID": 1,
+        "offset": [
+          0.5,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "name": "unknown field",
+      "text": "{\"type\":\"play\",\"playing\":true,\"speed\":1}",
+      "error": "unknown fields: speed"
+    },
+    {
+      "name": "missing field",
+      "text": "{\"type\":\"parameter\",\"name\":\"gain\"}",
+      "error": "missing fields: value"
+    },
+    {
+      "name": "unknown type",
+      "text": "{\"type\":\"stop\"}",
+      "error": "unknown command type: 'stop'"
+    },
+    {
+      "name": "non-finite value",
+      "text": "{\"type\":\"parameter\",\"name\":\"gain\",\"value\":1e999}",
+      "error": "parameter.value must be finite"
+    },
+    {
+      "name": "reset placement",
+      "text": "{\"type\":\"reset\",\"placement\":\"random\"}",
+      "error": "reset.placement must be one of initial, nearby"
+    },
+    {
+      "name": "gamepad unknown field",
+      "text": "{\"type\":\"gamepad\",\"pads\":[{\"id\":\"pad\",\"index\":0,\"connected\":true,\"axes\":[],\"buttons\":[],\"rumble\":1}]}",
+      "error": "unknown fields: rumble"
+    },
+    {
+      "name": "drag force length",
+      "text": "{\"type\":\"drag\",\"bodyID\":1,\"force\":[0,5],\"point\":[0.1,0.2,0.3]}",
+      "error": "drag.force must be an array of 3 numbers"
+    },
+    {
+      "name": "touch empty id",
+      "text": "{\"type\":\"touch\",\"active\":true,\"pressed\":[\"\"]}",
+      "error": "touch.pressed must be an array of button ids (at most 32 of at most 128 characters)"
+    }
+  ]
+}

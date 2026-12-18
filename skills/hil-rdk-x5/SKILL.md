@@ -1,6 +1,6 @@
 ---
 name: hil-rdk-x5
-description: RDK X5（地瓜机器人 / D-Robotics，Sunrise OS）HIL 板卡部署补充——直连默认组网 192.168.127.x、系统 Python 3.10 需独立 CPython 3.12、时钟漂移与远端 pkill 自匹配等实测坑
+description: RDK X5（地瓜机器人 / D-Robotics，Sunrise OS）HIL 板卡部署补充——直连默认组网 192.168.127.x、系统 Python 3.10 缺 venv 实测用独立 CPython 3.12、时钟漂移与远端 pkill 自匹配等实测坑
 metadata:
   hardware: D-Robotics RDK X5（RDK X5 / RDK X5 Module）
   os: Sunrise OS（Ubuntu 22.04 aarch64 基座）
@@ -35,11 +35,11 @@ sudo 免密。
 
 ## 与通用流程的差异 / 实测坑
 
-1. **系统 Python 只有 3.10 且缺 `python3-venv`**——不满足 `websockets>=17.1` 的
-   ≥3.11 门槛，直接走 runbook §4 的独立 CPython 路线
-   （python-build-standalone `cpython-3.12.*-aarch64-install_only.tar.gz`，自带
-   ensurepip）。不要 apt 升级系统 Python，也不要降级 websockets（拨号代码传
-   `legacy=True`，16.x 直接 TypeError）。
+1. **系统 Python 只有 3.10 且缺 `python3-venv`**——3.10 已满足本包下限（当时
+   实测的版本要求 ≥3.11），但系统缺 `python3-venv`、实测走的是 runbook §4 的
+   独立 CPython 路线（python-build-standalone
+   `cpython-3.12.*-aarch64-install_only.tar.gz`，自带 ensurepip）。不要 apt 升级
+   系统 Python。
 2. **系统时钟可能停在 2000 年**（板卡无外网时不自动对时）。装包/校验前先对时：
    主机 `date +%s` 取本机 epoch → 板卡 `sudo date -s @<该值>`。
 3. **经 ssh 远程执行 `pkill -f botlab-…` 会匹配到承载命令的 bash 自身**，连接以

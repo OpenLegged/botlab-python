@@ -10,7 +10,7 @@ dev=eth0
 delay=$1
 jitter=$2
 tc qdisc del dev "$dev" root 2>/dev/null || true
-if [ "$delay" = "0" ] && [ "$jitter" = "0" ]; then
+if [ "${delay%.0}" = "0" ] && [ "${jitter%.0}" = "0" ]; then
   echo "netem cleared on $dev"
   exit 0
 fi

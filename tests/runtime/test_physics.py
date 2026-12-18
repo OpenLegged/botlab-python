@@ -8,7 +8,10 @@ from unittest import mock
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
-from botlab._runtime import _physics  # noqa: E402
+from botlab._runtime import (
+    _physics,  # noqa: E402
+    _physics_ctrl,  # noqa: E402
+)
 
 HINGE_XML = """
 <mujoco>
@@ -78,6 +81,25 @@ DUAL_HINGE_XML = """
 </mujoco>
 """
 
+# The hinge robot with a free-joint ball behind it in qpos / qvel.
+HINGE_AND_BALL_XML = """
+<mujoco>
+  <worldbody>
+    <body name="arm" pos="0 0 0.5">
+      <joint name="hinge" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom name="arm_geom" type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="1"/>
+    </body>
+    <body name="ball" pos="1 0 0.1">
+      <freejoint name="ball_root"/>
+      <geom name="ball_geom" type="sphere" size="0.1" mass="0.35"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hinge_motor" joint="hinge" gear="1"/>
+  </actuator>
+</mujoco>
+"""
+
 
 def robot_resource(**config):
     return {
@@ -95,13 +117,13 @@ def robot_resource(**config):
 
 class CtrlOffsetTest(unittest.TestCase):
     def test_floating_base_prefix_and_plain_match(self):
-        self.assertEqual(_physics.ctrl_offset(8, 1, 7, "qpos"), 7)
-        self.assertEqual(_physics.ctrl_offset(7, 1, 6, "qvel"), 6)
-        self.assertEqual(_physics.ctrl_offset(1, 1, 7, "qpos"), 0)
+        self.assertEqual(_physics_ctrl.ctrl_offset(8, 1, 7, "qpos"), 7)
+        self.assertEqual(_physics_ctrl.ctrl_offset(7, 1, 6, "qvel"), 6)
+        self.assertEqual(_physics_ctrl.ctrl_offset(1, 1, 7, "qpos"), 0)
 
     def test_incompatible_lengths_are_explicit(self):
         with self.assertRaises(ValueError) as ctx:
-            _physics.ctrl_offset(9, 1, 7, "qpos")
+            _physics_ctrl.ctrl_offset(9, 1, 7, "qpos")
         self.assertIn("incompatible", str(ctx.exception))
 
 
@@ -121,7 +143,7 @@ class SubstepPdMathTest(unittest.TestCase):
         qvel = np.zeros(7)
         qvel[6] = 2.0
         ctrl = np.zeros(1)
-        prepared = _physics.PreparedSubstepPd(
+        prepared = _physics_ctrl.PreparedSubstepPd(
             make_pd([0.5], [40.0], [4.0], [-10.0], [10.0]), qpos, qvel, ctrl
         )
         prepared.apply(qpos, qvel, ctrl)
@@ -137,7 +159,7 @@ class SubstepPdMathTest(unittest.TestCase):
         qpos = np.array([0, 0, 1, 1, 0, 0, 0, 0.3])
         qvel = np.zeros(7)
         ctrl = np.zeros(1)
-        prepared = _physics.PreparedSubstepPd(
+        prepared = _physics_ctrl.PreparedSubstepPd(
             make_pd(
                 [0.5], [40.0], [4.0], [-100.0], [100.0],
                 qpos_indices=[7], qvel_indices=[6], ctrl_indices=[0],
@@ -154,7 +176,7 @@ class SubstepPdMathTest(unittest.TestCase):
         qvel = np.zeros(1)
         ctrl = np.zeros(1)
         with self.assertRaises(ValueError) as ctx:
-            _physics.PreparedSubstepPd(
+            _physics_ctrl.PreparedSubstepPd(
                 make_pd([0.0], [1.0], [1.0], [-1.0], [1.0], qpos_indices=[0]),
                 qpos, qvel, ctrl,
             )
@@ -165,13 +187,13 @@ class SubstepPdMathTest(unittest.TestCase):
         qvel = np.zeros(1)
         ctrl = np.zeros(1)
         with self.assertRaises(ValueError) as ctx:
-            _physics.PreparedSubstepPd(
+            _physics_ctrl.PreparedSubstepPd(
                 make_pd([0.0, 0.0], [1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0]),
                 qpos, qvel, ctrl,
             )
         self.assertIn("legacy substep PD buffers must match ctrl length 1", str(ctx.exception))
         with self.assertRaises(ValueError) as ctx:
-            _physics.PreparedSubstepPd(
+            _physics_ctrl.PreparedSubstepPd(
                 make_pd(
                     [0.0], [1.0], [1.0], [-1.0], [1.0],
                     qpos_indices=[5], qvel_indices=[0], ctrl_indices=[0],
@@ -259,6 +281,44 @@ class MujocoPhysicsTest(unittest.TestCase):
         })
         physics.step_substeps(20)
         self.assertGreater(float(physics.data.qpos[0]), before)
+
+    def test_robot_observation_keeps_the_whole_state_and_adds_bound_fields(self):
+        physics = _physics.MujocoPhysics.from_xml_string(
+            HINGE_AND_BALL_XML,
+            mujoco,
+            resources=[robot_resource()],
+            initial_qpos=[0.25, 1.0, 0.0, 0.1, 1.0, 0.0, 0.0, 0.0],
+            initial_qvel=[0.0] * 7,
+        )
+        base = physics.robot_observation("robot")
+        # qpos / qvel are the complete model vectors, the scene's ball included;
+        # the joint fields are the robot's own explicit slice.
+        self.assertEqual(len(base["qpos"]), physics.model.nq)
+        self.assertEqual(len(base["qvel"]), physics.model.nv)
+        self.assertEqual(base["qpos"][:1], [0.25])
+        self.assertEqual(base["scene_qpos"], base["qpos"])
+        self.assertEqual(base["scene_qvel"], base["qvel"])
+        self.assertEqual(base["robot_qpos"], [0.25])
+        self.assertEqual(base["robot_qvel"], [0.0])
+        self.assertEqual(base["joint_position"], [0.25])
+        self.assertEqual(base["joint_velocity"], [0.0])
+
+        bound = physics.robot_observation("robot", {
+            "scaled_angle": {"type": "obs-mujoco-query",
+                             "data": {"query": "qpos", "start": 0, "length": 1, "dim": 1, "scale": 2}},
+            "arm_xmat": {"type": "obs-mujoco-query",
+                         "data": {"query": "body.xmat", "target": "arm", "length": 9, "dim": 9}},
+            "ball_pos": {"type": "obs-mujoco-query",
+                         "data": {"query": "body.xpos", "target": "ball", "length": 3, "dim": 3}},
+        })
+        self.assertEqual({name: bound[name] for name in base}, base)
+        self.assertEqual(bound["scaled_angle"], [0.5])
+        np.testing.assert_allclose(bound["arm_xmat"], np.asarray(physics.data.body("arm").xmat).ravel())
+        np.testing.assert_allclose(bound["ball_pos"], [1.0, 0.0, 0.1])
+        with self.assertRaisesRegex(ValueError, "invalid observation 'wrong_size'"):
+            physics.robot_observation("robot", {
+                "wrong_size": {"type": "obs-mujoco-query", "data": {"query": "qpos", "dim": 2}},
+            })
 
     def test_custom_position_pd_respects_actuator_joint_order(self):
         physics = _physics.MujocoPhysics.from_xml_string(

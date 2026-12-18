@@ -146,3 +146,16 @@ def uninstall_service(name: str, env_file: Path | None = None) -> dict:
     if env_file is not None:
         env_file.unlink(missing_ok=True)
     return {"unit": name, "removed": unit_path, "env_file": env_file}
+
+
+__all__ = [
+    "UNIT_TARGET",
+    "unit_hash",
+    "check_env_token",
+    "user_manager_available",
+    "linger_enabled",
+    "try_enable_linger",
+    "unit_body",
+    "install_service",
+    "uninstall_service",
+]

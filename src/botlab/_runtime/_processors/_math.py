@@ -27,6 +27,8 @@ import math
 
 import numpy as np
 
+from .._quat import quat_multiply
+
 _LCG_MULTIPLIER = 1664525
 _LCG_INCREMENT = 1013904223
 _LCG_MODULUS = 2 ** 32
@@ -121,21 +123,6 @@ def _lcg_uniforms(state, count):
     return uniforms, int(states[-1])
 
 
-def _quat_multiply(a, b):
-    """Hamilton product of (batch, 4) wxyz quaternions (float64 in/out)."""
-    aw, ax, ay, az = a[:, 0], a[:, 1], a[:, 2], a[:, 3]
-    bw, bx, by, bz = b[:, 0], b[:, 1], b[:, 2], b[:, 3]
-    return np.stack(
-        [
-            aw * bw - ax * bx - ay * by - az * bz,
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-        ],
-        axis=1,
-    )
-
-
 def _quat_rotate(quaternion, norm_squared, vectors, inverse):
     """Rotate (batch, 3) vectors by wxyz quaternions; tolerates non-unit input."""
     w = quaternion[:, 0]
@@ -208,6 +195,14 @@ class MathProcessor:
             self._offset = _broadcast_operand(config.get("offset"), dim, "offset")
         else:
             raise _error("MathProcessor", f'unsupported operation "{operation}"')
+        # Round operands to Float32 once, then calculate in binary64 like
+        # JavaScript. Only the final store rounds the affine result.
+        if dim == 1:
+            self._scale = float(self._scale[0])
+            self._offset = float(self._offset[0])
+        else:
+            self._scale = self._scale.astype(np.float64)
+            self._offset = self._offset.astype(np.float64)
         self.output_buffers = [np.zeros(dim, dtype=np.float32)]
 
     def compute(self, inputs):
@@ -220,12 +215,10 @@ class MathProcessor:
                 "MathProcessor",
                 f"input length changed from {len(output)} to {len(source)}",
             )
-        result = (
-            source.astype(np.float64)
-            * self._scale.astype(np.float64)
-            + self._offset.astype(np.float64)
-        )
-        output[:] = result
+        if len(output) == 1:
+            output[0] = float(source[0]) * self._scale + self._offset
+        else:
+            output[:] = source * self._scale + self._offset
 
 
 class VectorMathProcessor:
@@ -260,6 +253,8 @@ class VectorMathProcessor:
         apply = self._OPERATIONS.get(operation) if isinstance(operation, str) else None
         if apply is None:
             raise _error(label, f"operation must be one of {', '.join(self._OPERATIONS)}")
+        # Kept by name for the plan description (the kernel's opcode).
+        self._operation = operation
         self._apply = apply
         self._left_dim = left
         self._right_dim = right
@@ -559,7 +554,7 @@ class SpatialMathProcessor:
         if operation == "quat_multiply":
             a, _ = quaternion(0, "first quaternion")
             b, _ = quaternion(1, "second quaternion")
-            result = _quat_multiply(a, b)
+            result = quat_multiply(a, b)
         elif operation == "quat_inverse":
             a, norm_squared = quaternion(0, "quaternion")
             conjugate = a * np.array([1.0, -1.0, -1.0, -1.0])
@@ -611,7 +606,7 @@ class SpatialMathProcessor:
             reference, norm_squared = quaternion(1, "reference")
             inverse_reference = reference * np.array([1.0, -1.0, -1.0, -1.0])
             inverse_reference = inverse_reference / norm_squared[:, None]
-            result = _quat_multiply(inverse_reference, orientation)
+            result = quat_multiply(inverse_reference, orientation)
 
         output[:] = result.reshape(-1)
         if not np.isfinite(output).all():
@@ -626,12 +621,24 @@ class ClampProcessor:
         self._min_values = np.zeros(0, dtype=np.float64)
         self._max_values = np.zeros(0, dtype=np.float64)
 
+    @staticmethod
+    def _limits(raw, dim, field):
+        values = _coerce_limit_vector(raw, dim, "ClampProcessor", field)
+        # Preserve array aliases and the float64 clip loop's signed-zero ties.
+        if isinstance(raw, np.ndarray) or not values.all():
+            return values
+        # Keep float32 signals in their native dtype when the limits are
+        # exact. Rounding a finer limit here could hide an inverted range.
+        with np.errstate(over="ignore", under="ignore"):
+            compact = values.astype(np.float32)
+        return compact if np.array_equal(compact, values) else values
+
     def init(self, config, input_dims):
         label = "ClampProcessor"
         dim = _require_input_dim(input_dims, label)
         self.output_buffers = [np.zeros(dim, dtype=np.float32)]
-        self._min_values = _coerce_limit_vector(config.get("min"), dim, label, "min")
-        self._max_values = _coerce_limit_vector(config.get("max"), dim, label, "max")
+        self._min_values = self._limits(config.get("min"), dim, "min")
+        self._max_values = self._limits(config.get("max"), dim, "max")
         if (self._min_values > self._max_values).any():
             index = int(np.flatnonzero(self._min_values > self._max_values)[0])
             raise _error(label, f"min[{index}] must be <= max[{index}]")
@@ -649,7 +656,7 @@ class ClampProcessor:
             )
         if not np.isfinite(source).all():
             raise _error(label, f"input[{_first_nonfinite_index(source)}] is not finite")
-        np.clip(source, self._min_values, self._max_values, out=output)
+        np.asarray(source).clip(self._min_values, self._max_values, out=output)
 
 
 class SignalFilterProcessor:

@@ -43,6 +43,7 @@ class Signal:
         "_data",
         "_inputs",
         "_node_id",
+        "_robot_id",
         "_modify",
         "_node",
         "_output_slot",
@@ -54,6 +55,9 @@ class Signal:
         self._data = data
         self._inputs = tuple(inputs)
         self._node_id = node_id
+        # The robot an observation Signal reads (Robot._observation); None
+        # for every derived node. A plan writes it on nodes read across robots.
+        self._robot_id = None
         self._modify = modify
         self._node = self
         self._output_slot = 0
@@ -156,8 +160,9 @@ class Signal:
         """Mark this signal as the controller action.
 
         The marked value is fed back to ``robot.last_action()`` on the next frame
-        and is the one per-frame Python extension point: ``modify(action, frame)``
-        runs between the policy-order action and the output stage.
+        and ``modify(action, frame)`` runs between the policy-order action and
+        the output stage. It is the per-frame Python hook on the action path;
+        other per-frame Python work belongs in ``compute()`` nodes.
         """
         if modify is not None and not callable(modify):
             raise TypeError("Signal.action modify must be callable or None")
@@ -235,6 +240,7 @@ class Signal:
         output._data = self._data
         output._inputs = self._inputs
         output._node_id = self._node_id
+        output._robot_id = self._robot_id
         output._modify = self._modify
         output._node = self._node
         output._output_slot = slot

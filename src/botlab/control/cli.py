@@ -85,8 +85,11 @@ def run(args: argparse.Namespace) -> dict:
             from .serve_service import ControlError as ServeError
             from .serve_service import serve as serve_middleware
         except ImportError as error:
-            raise ControlError("missing_dependency",
-                               "botlab control serve needs the serve extra: pip install 'botlab-python[serve]'") from error
+            raise ControlError(
+                "missing_dependency",
+                "botlab control serve requires aiohttp. From the matching botlab-python checkout, "
+                'run python -m pip install ".[serve]"',
+            ) from error
         try:
             return serve_middleware(args)
         except ServeError as error:

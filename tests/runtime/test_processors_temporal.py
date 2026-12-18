@@ -57,6 +57,42 @@ class HistoryProcessorTest(unittest.TestCase):
         self.assertEqual(outputs[1], [1, 2, 3, 1, 2, 3, 4, 5, 6])
         self.assertEqual(outputs[6], [13, 14, 15, 16, 17, 18, 19, 20, 21])
 
+    def test_whole_ring_copy_matches_a_plain_ring_buffer(self):
+        """The two-contiguous-copy fast path is exactly oldest-first stacking."""
+        processor = _temporal.HistoryProcessor()
+        processor.init({"stackSize": 4, "order": "oldest-first", "stackMode": "isaacgym"}, [2])
+        self.assertTrue(processor._whole_ring)
+        rng = np.random.default_rng(3)
+        ring = None
+        for _ in range(25):
+            frame = rng.normal(size=2).astype(np.float32)
+            processor.compute([frame])
+            if ring is None:
+                ring = [frame.copy() for _ in range(4)]  # the initial fill
+            else:
+                ring.pop(0)
+                ring.append(frame.copy())
+            np.testing.assert_array_equal(
+                processor.output_buffers[0], np.concatenate(ring)
+            )
+            # Every wrap position of the ring buffer is covered: the copy split
+            # moves with the cursor.
+        self.assertEqual(int(processor._cursor), 25 % 4)
+
+    def test_fast_path_needs_the_whole_ring(self):
+        def whole(config, input_dims):
+            processor = _temporal.HistoryProcessor()
+            processor.init({"stackSize": 3, "stackMode": "isaacgym", "order": "oldest-first", **config}, input_dims)
+            return processor._whole_ring
+
+        self.assertTrue(whole({}, [3]))
+        # Sampled frames, another order, another layout or a larger source
+        # buffer gather instead.
+        self.assertFalse(whole({"sampleOffsets": [-1, 1, 2]}, [3]))
+        self.assertFalse(whole({"order": "newest-first"}, [3]))
+        self.assertFalse(whole({"stackMode": "isaaclab"}, [3]))
+        self.assertFalse(whole({"sourceBufferSize": 5}, [3]))
+
     def test_newest_first_order(self):
         processor = _temporal.HistoryProcessor()
         processor.init({"stackSize": 3, "order": "newest-first", "stackMode": "isaacgym"}, [2])

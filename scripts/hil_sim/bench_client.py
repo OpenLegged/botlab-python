@@ -21,6 +21,7 @@ import struct
 import sys
 import time
 from array import array
+from contextlib import closing, suppress
 from pathlib import Path
 
 from botlab.hil.protocol import (
@@ -107,13 +108,13 @@ def decode_frame(body: bytes) -> tuple[dict, memoryview]:
         raise HilError("Malformed HIL JSON") from exc
     if not isinstance(header, dict):
         raise HilError("Malformed HIL JSON")
-    if header.get("version") != VERSION:
+    if type(header.get("version")) is not int or header["version"] != VERSION:
         raise HilError(
             f"Unsupported HIL protocol version {header.get('version')!r} "
             f"(expected {VERSION}): {UPGRADE_HINT}")
     start = end
     if end < len(body):
-        while start % 4 and body[start] == 0x20:
+        while start % 4 and start < len(body) and body[start] == 0x20:
             start += 1
         if start % 4:
             raise HilError("Binary HIL header is not padded to 4 bytes")
@@ -154,10 +155,7 @@ def decode_outputs(descriptors: object, raw: memoryview, ports: list[dict]) -> d
     return outputs
 
 
-def read_frame(stream) -> bytes:
-    size = struct.unpack("!I", stream.recv(4))[0]
-    if not 0 < size <= MAX_FRAME_BYTES:
-        raise HilError("HIL message exceeds the frame limit")
+def read_exact(stream, size: int) -> bytes:
     body = bytearray()
     while len(body) < size:
         chunk = stream.recv(size - len(body))
@@ -165,6 +163,13 @@ def read_frame(stream) -> bytes:
             raise EOFError("gateway disconnected")
         body += chunk
     return bytes(body)
+
+
+def read_frame(stream) -> bytes:
+    size = struct.unpack("!I", read_exact(stream, 4))[0]
+    if not 0 < size <= MAX_FRAME_BYTES:
+        raise HilError("HIL message exceeds the frame limit")
+    return read_exact(stream, size)
 
 
 def load_model(rpc, session: str, path: Path) -> dict:
@@ -195,17 +200,26 @@ def run(options) -> dict:
     token = os.environ.get("BOTLAB_HIL_TOKEN")
     if not token:
         raise HilError("Set BOTLAB_HIL_TOKEN to the gateway token")
-    stream = connect_gateway(options.endpoint, "device", options.device, token)
+    if options.steps <= 0 or options.warmup < 0:
+        raise HilError("Expected positive steps and non-negative warmup")
+    with closing(connect_gateway(options.endpoint, "device", options.device, token)) as stream:
+        return benchmark(stream, options)
+
+
+def benchmark(stream, options) -> dict:
+    stream.settimeout(60)
 
     def rpc(message):
         send(stream, message)
         reply = receive(stream)
+        if reply.binary:
+            raise HilError("Unexpected tensor payload in control reply")
         if reply.get("ok") is not True:
             raise HilError(f"Gateway agent rejected the operation: {reply.get('error')}")
         return reply
 
     hello = rpc({"op": "hello"})["device"]
-    if hello.get("protocol") != VERSION:
+    if type(hello.get("protocol")) is not int or hello["protocol"] != VERSION:
         raise HilError(
             f"Unsupported HIL protocol version {hello.get('protocol')!r} "
             f"(expected {VERSION}): {UPGRADE_HINT}")
@@ -248,10 +262,10 @@ def run(options) -> dict:
                 received_perf = time.perf_counter()
                 received = time.time()
                 reply, raw = decode_frame(body)
-                outputs = decode_outputs(reply.get("outputs"), raw, model["outputs"])
                 if reply.get("ok") is not True:
                     raise HilError(f"Gateway agent rejected the operation: {reply.get('error')}")
-                if reply.get("session") != session or reply.get("seq") != sequence:
+                outputs = decode_outputs(reply.get("outputs"), raw, model["outputs"])
+                if reply.get("session") != session or type(reply.get("seq")) is not int or reply["seq"] != sequence:
                     raise HilError("Gateway returned a stale or mismatched response")
                 decoded = time.perf_counter()
                 if step >= options.warmup:
@@ -274,11 +288,12 @@ def run(options) -> dict:
                 sequence += 1
             if step >= options.warmup:
                 steps.append((step - options.warmup, step_started, time.perf_counter()))
-    finally:
-        try:
+    except Exception:
+        # Preserve the original inference error if the agent already closed its lease.
+        with suppress(HilError, EOFError, OSError):
             rpc({"op": "stop", "session": session})
-        finally:
-            stream.close()
+        raise
+    rpc({"op": "stop", "session": session})
     result = {
         "meta": {"endpoint": options.endpoint, "device": options.device,
                  "encoding": "kserve-binary", "agent": hello,

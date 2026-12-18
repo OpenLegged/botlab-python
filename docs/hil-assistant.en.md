@@ -1,11 +1,10 @@
 # BotLab HIL device-link deployment runbook (for AI assistants)
 
-This file is the **target document** of the BotLab web "Device Gateway" panel prompt: the panel
-prompt only needs a one-sentence pointer here. The reader is the AI assistant the user delegates
-to. Following this file end to end brings up the "browser ↔ gateway ↔ device agent" chain.
-
-**Goal**: get the browser's "Device Gateway" panel connected to the gateway, with model inference
-dispatched to the target device for execution.
+This guide covers model inference with the legacy **Device Gateway** panel
+and standalone Agent. For **Add device**, follow the [OMO board guide](https://github.com/OpenLegged/onboard-magic-os/blob/1c9f7b2c093f0c467c70e060c6923e242de986a1/docs/hil-assistant.en.md)
+using the version specified by BotLab. One installation supports SSH forwarding
+and direct connections over LAN or USB networking. Skip the standalone deployment
+on boards running OMO. Never enter an OMO direct token into a legacy gateway.
 
 ## 0. Confirm the scenario and token choice before deploying
 
@@ -16,7 +15,7 @@ until then, run read-only checks only. The deployment scenarios are:
 
 - **A. Local trial (no board)**: gateway + agent on the same computer; the browser connects to
   `ws://127.0.0.1:50060`.
-- **B. Real Linux board** (board HIL requires Python ≥3.11; if the system Python is older, ship a
+- **B. Real Linux board** (check the SDK and dependencies against the board Python and, if needed, ship a
   standalone CPython — step 4) **connected to the user's computer over Ethernet/LAN and reachable
   over SSH**: gateway + agent both run on the board's loopback; a single `ssh -L` tunnel on the
   user's computer surfaces the gateway on the local loopback, and the browser still connects to
@@ -46,13 +45,11 @@ Follow the user's token choice:
 
 ## 2. Install / update
 
-- Source: PyPI `botlab-python>=0.4.1`; fall back to the git source
-  `git+https://github.com/OpenLegged/botlab-python.git@main` only when an unreleased fix is needed.
-- ⚠️ **git-source builds must be prefixed with `BOTLAB_ALLOW_MISSING_UI=1`**: the UI snapshot
-  (`src/botlab/ui`) is a generated artifact that never enters git; without the prefix the build
-  hook refuses to produce a package. HIL never touches the UI — this is a supported mode.
-- A local checkout that contains `src/botlab/ui` can be installed from that directory directly
-  (same commit, no toggle, keeps the UI — strictly better).
+- Source: GitHub `main` source `git+https://github.com/OpenLegged/botlab-python.git@main`
+  (do not install from PyPI).
+- The wheel ships no UI (the editor is a separate browser-runtime archive; the HIL gateway,
+  agent and target never need it), so both the git source and a local checkout `pip install` /
+  `uv build` directly with no prerequisite artifacts.
 - Extras: `[gateway]` = websockets (gateway machine); `[target]` = numpy + onnxruntime +
   websockets (required for on-device inference; without it the agent registers but cannot run
   models); `[runtime]` = local MuJoCo simulation, not needed for HIL.
@@ -60,13 +57,13 @@ Follow the user's token choice:
   builds this package's wheel, downloads dependency wheels tagged for the target, scps them over,
   then runs `pip install --no-index --find-links` (full commands in step 4). No installing over an
   improvised shared network or borrowed Wi-Fi.
-- **HIL hard floor: Python ≥3.11**: `websockets>=17.1` declares Requires-Python ≥3.11, and the
-  dial code (`hil/wsstream.py`) passes the `legacy=True` flag that only exists in 17.1 — dropping
-  to 16.x fails immediately with TypeError. If the board's system Python is older, use a standalone
-  CPython (step 4). Offline wheel cp/ABI tags must match the board venv's actual Python (pip
-  silently ignores a cp310 wheel inside a 3.12 venv and reports `from versions: none`).
+- This SDK branch supports Python 3.8+ with `websockets>=13.1,!=14.*,!=15.*` for
+  the gateway and target. Boards also need compatible NumPy and ONNX Runtime wheels.
+  Check the selected revision's `pyproject.toml` and use a standalone CPython
+  if wheels for the system interpreter are unavailable (step 4).
 - With a restricted system pip, create a venv first; on Windows use `py -3 -m pip`; in a uv tool
-  environment use `uv tool install --reinstall "botlab-python[...] @ <source>"`.
+  environment use
+  `uv tool install --reinstall "botlab-python[...] @ git+https://github.com/OpenLegged/botlab-python.git@main"`.
 
 ## 3. Scenario A commands (local trial)
 
@@ -102,20 +99,21 @@ miss, follow this section's generic commands, and once things work you are welco
 one back per `skills/README.md`.
 
 ```bash
-# Assistant machine (internet + a checkout of this repo): build this package's wheel + download dependency wheels for the board's tags
+# Assistant machine (internet, Python ≥3.10, and git): build this package's wheel from GitHub main + download dependency wheels for the board's tags
 # --python-version/--abi must equal the Python the board venv will use (example: 3.12/aarch64)
-uv build --wheel   # the local checkout contains src/botlab/ui, so no BOTLAB_ALLOW_MISSING_UI needed
+# If this machine already has a checkout of this repository, `uv build --wheel && cp dist/botlab_python-*.whl botlab-pkgs/` can replace the first command
+python3 -m pip wheel --no-deps -w botlab-pkgs \
+  "git+https://github.com/OpenLegged/botlab-python.git@main"
 python3 -m pip download -d botlab-pkgs --no-cache-dir --only-binary=:all: \
   --python-version 3.12 --abi cp312 --implementation cp \
   --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
   --platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64 \
-  numpy "onnxruntime>=1.18" "websockets>=17.1" "pyyaml>=6.0"
-cp dist/botlab_python-*.whl botlab-pkgs/
+  "numpy>=1.24" "onnxruntime>=1.18" "websockets>=13.1,!=14.*,!=15.*" "pyyaml>=6.0" "rfc8785>=0.1.4,<0.2"
 scp -r botlab-pkgs <user>@<board>:~/
 
-# Board: create the venv — directly if system Python >= 3.11
+# Board: create the venv — directly if the wheels match the system Python
 python3 -m venv ~/botlab-venv
-# If system Python < 3.11 (websockets>=17.1 needs >= 3.11), or venv complains about missing ensurepip:
+# If the wheels require a different Python or venv complains about missing ensurepip:
 # the assistant machine downloads cpython-3.12.*-<board arch>-install_only.tar.gz from the
 # astral-sh/python-build-standalone releases (bundles ensurepip), scps it to the board, then:
 mkdir -p ~/botlab-python && tar xzf cpython-*.tar.gz -C ~/botlab-python --strip-components=1
@@ -176,17 +174,14 @@ and is never stored.
 Paste the full error, analyze the root cause, then act — never blindly switch ports or reinstall.
 Known-trap quick reference:
 
-- `src/botlab/ui is missing` → the git source lacks the UI snapshot; prefix the install command
-  with `BOTLAB_ALLOW_MISSING_UI=1`;
 - Port-related errors → check occupancy with `lsof -iTCP:<port>` before deciding; don't just
   switch ports;
 - The agent registers but inference errors → missing `[target]` extras (numpy/onnxruntime);
   install them;
 - Offline install reports `from versions: none` → the wheel's cp/ABI tags don't match the board
   venv's Python; re-run `pip download` for the venv's actual version;
-- `websockets>=17.1` won't install (17.x Requires-Python ≥3.11) → the board Python is too old;
-  build the venv on a standalone CPython; do not downgrade to 16.x (the dial passes `legacy=True`
-  and will TypeError);
+- If websockets fails to install, check the selected SDK requirements, board
+  Python version and offline wheel tags. Use a standalone CPython if necessary.
 - The browser can't connect although the board agent is registered → the local `ssh -L` tunnel
   dropped or local port 50060 is occupied; find out with `lsof -nP -iTCP:50060`, then rerun the
   tunnel command;

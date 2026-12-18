@@ -2,15 +2,15 @@
 
 import json
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 
-import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
+from websockets.exceptions import ConnectionClosedError  # noqa: E402
 from websockets.sync.client import connect  # noqa: E402
 
 from botlab._runtime import _display  # noqa: E402
-from botlab._runtime.mujoco_scene import MujocoSceneProvider  # noqa: E402
 
 
 class DisplayServerTest(unittest.TestCase):
@@ -59,6 +59,38 @@ class DisplayServerTest(unittest.TestCase):
                 },
             )
 
+    def test_intro_frames_reach_attached_and_later_viewers_replacing_by_type(self):
+        server = self.start_server()
+        server.publish_intro({"type": "commandNodes", "plans": []})
+        server.publish_intro({"type": "readback", "values": {"forward": 0.0}})
+        with connect(server.url) as client:
+            client.recv(timeout=5)
+            self.assertEqual(
+                [json.loads(client.recv(timeout=5)) for _ in range(2)],
+                [
+                    {"type": "commandNodes", "plans": []},
+                    {"type": "readback", "values": {"forward": 0.0}},
+                ],
+            )
+            # A changed readback replaces the stored one; viewers attached now
+            # hear it once.
+            server.publish_intro({"type": "readback", "values": {"forward": 0.5}})
+            self.assertEqual(
+                json.loads(client.recv(timeout=5)),
+                {"type": "readback", "values": {"forward": 0.5}},
+            )
+            # A page attached while the robot idles still learns the current
+            # values: the latest frame of each type, right after meta.
+            with connect(server.url) as later:
+                later.recv(timeout=5)
+                self.assertEqual(
+                    [json.loads(later.recv(timeout=5)) for _ in range(2)],
+                    [
+                        {"type": "commandNodes", "plans": []},
+                        {"type": "readback", "values": {"forward": 0.5}},
+                    ],
+                )
+
     def test_invalid_output_payloads_fail_before_broadcast(self):
         server = self.start_server()
         with self.assertRaises(ValueError):
@@ -92,13 +124,95 @@ class DisplayServerTest(unittest.TestCase):
             with self.assertRaises(Exception):
                 client.recv(timeout=1)
 
-    def test_client_messages_close_the_read_only_stream(self):
+    def _wait_for_commands(self, server, count):
+        """The handler thread queues each frame after its own recv; collect
+        until the expected number arrived rather than racing the thread."""
+        commands = []
+        deadline = time.monotonic() + 5
+        while len(commands) < count and time.monotonic() < deadline:
+            commands.extend(server.poll_commands())
+            time.sleep(0.005)
+        return commands
+
+    def test_browser_commands_are_validated_and_queued(self):
         server = self.start_server()
+        pad = {"id": "pad", "index": 0, "connected": True, "axes": [0, -1], "buttons": [{"pressed": True, "value": 1}]}
         with connect(server.url) as client:
             client.recv(timeout=5)
-            client.send("not allowed")
-            with self.assertRaises(Exception):
-                client.recv(timeout=1)
+            client.send(json.dumps({"type": "parameter", "name": "gain", "value": 2, "id": 7}))
+            client.send(json.dumps({"type": "play", "playing": False}))
+            client.send(json.dumps({"type": "reset"}))
+            client.send(json.dumps({"type": "reset", "placement": "nearby"}))
+            client.send(json.dumps({"type": "keys", "pressed": ["Space", "KeyW", "KeyW"]}))
+            client.send(json.dumps({"type": "gamepad", "pads": [pad]}))
+            client.send(json.dumps({"type": "touch", "active": True, "pressed": ["turnLeft", "accelerator", "turnLeft"]}))
+            client.send(json.dumps({"type": "drag", "bodyID": 1, "force": [0, 0, 5], "point": [0.1, 0.2, 0.3]}))
+            client.send(json.dumps({"type": "place", "bodyID": 1, "offset": [0.5, 0, 0]}))
+            # The stream keeps flowing after commands; the loop drains later.
+            server.update_metrics({"speed": 1})
+            self.assertEqual(json.loads(client.recv(timeout=5))["type"], "metrics")
+            self.assertEqual(
+                self._wait_for_commands(server, 9),
+                [
+                    {"type": "parameter", "id": 7, "name": "gain", "value": 2.0},
+                    {"type": "play", "id": None, "playing": False},
+                    {"type": "reset", "id": None, "placement": "initial"},
+                    {"type": "reset", "id": None, "placement": "nearby"},
+                    {"type": "keys", "id": None, "pressed": ["KeyW", "Space"]},
+                    {"type": "gamepad", "id": None, "pads": [
+                        {"id": "pad", "index": 0, "connected": True, "axes": [0.0, -1.0],
+                         "buttons": [{"pressed": True, "value": 1.0}]},
+                    ]},
+                    {"type": "touch", "id": None, "active": True, "pressed": ["accelerator", "turnLeft"]},
+                    {"type": "drag", "id": None, "bodyID": 1, "force": [0.0, 0.0, 5.0], "point": [0.1, 0.2, 0.3]},
+                    {"type": "place", "id": None, "bodyID": 1, "offset": [0.5, 0.0, 0.0]},
+                ],
+            )
+            self.assertEqual(server.poll_commands(), [])
+            server.reply(7, True)
+            server.reply(None, True)
+            server.reply("x", False, ValueError("nope"))
+            self.assertEqual(json.loads(client.recv(timeout=5)), {"type": "ack", "id": 7, "ok": True})
+            self.assertEqual(
+                json.loads(client.recv(timeout=5)),
+                {"type": "ack", "id": "x", "ok": False, "error": "nope"},
+            )
+            self.assertEqual(server.client_count, 1)
+
+    def test_invalid_browser_commands_close_the_stream_with_the_reason(self):
+        server = self.start_server()
+        cases = (
+            ("not allowed", "not valid JSON"),
+            ("[]", "JSON object"),
+            ('{"type":"nope"}', "unknown command type"),
+            ('{"type":"parameter","name":"g"}', "missing fields: value"),
+            ('{"type":"parameter","name":"g","value":true}', "must be a number"),
+            ('{"type":"parameter","name":"g","value":1,"extra":1}', "unknown fields: extra"),
+            ('{"type":"play","playing":"yes"}', "must be a boolean"),
+            ('{"type":"keys","pressed":["a", 1]}', "array of key codes"),
+            ('{"type":"reset","id":1.5}', "id must be"),
+            ('{"type":"reset","placement":"here"}', "reset.placement must be one of initial, nearby"),
+            ('{"type":"gamepad","pads":[{"id":"p","index":0,"connected":true,"axes":[0],"buttons":[],"rumble":1}]}', "unknown fields: rumble"),
+            ('{"type":"gamepad","pads":[{"id":"p","index":4,"connected":true,"axes":[0],"buttons":[]}]}', "gamepad index 0..3"),
+            ('{"type":"gamepad","pads":[{"id":"p","index":0,"connected":true,"axes":[0],"buttons":[{"pressed":1,"value":0}]}]}', "pressed must be a boolean"),
+            ('{"type":"gamepad","pads":[{"id":"p","index":0,"connected":true,"axes":[1e999],"buttons":[]}]}', "must be finite"),
+            ('{"type":"touch","active":"yes","pressed":[]}', "touch.active must be a boolean"),
+            ('{"type":"touch","active":true,"pressed":[1]}', "array of button ids"),
+            ('{"type":"drag","bodyID":1,"force":[0,0],"point":[0,0,0]}', "drag.force must be an array of 3 numbers"),
+            ('{"type":"drag","bodyID":-1,"force":[0,0,0],"point":[0,0,0]}', "non-negative integer"),
+            ('{"type":"place","bodyID":1,"offset":[0,0,1e999]}', "must be finite"),
+        )
+        for raw, reason in cases:
+            with self.subTest(raw=raw):
+                with connect(server.url) as client:
+                    client.recv(timeout=5)
+                    client.send(raw)
+                    with self.assertRaises(ConnectionClosedError) as ctx:
+                        client.recv(timeout=2)
+                    self.assertEqual(ctx.exception.rcvd.code, 1008)
+                    self.assertIn(reason, ctx.exception.rcvd.reason)
+        self.assertEqual(server.client_count, 0)
+        self.assertEqual(server.poll_commands(), [])
 
     def test_stop_disconnects_clients_and_is_idempotent(self):
         server = self.start_server()
@@ -114,41 +228,8 @@ class DisplayServerTest(unittest.TestCase):
         with self.assertRaises(OSError):
             connect(server.url, close_timeout=1)
 
-
-class SceneDisplayTest(unittest.TestCase):
-    @staticmethod
-    def model_and_data():
-        obj = b"""v 0 0 0
-v 1 0 0
-v 0 1 0
-v 0 0 1
-f 1 3 2
-f 1 2 4
-f 2 3 4
-f 3 1 4
-"""
-        model = mujoco.MjModel.from_xml_string(
-            """<mujoco><asset><mesh name="tetra" file="tetra.obj"/></asset>
-            <worldbody><body name="robot" pos="1 2 3"><freejoint/>
-            <geom type="box" size=".1 .2 .3"/>
-            <geom type="mesh" mesh="tetra"/></body></worldbody></mujoco>""",
-            assets={"tetra.obj": obj},
-        )
-        data = mujoco.MjData(model)
-        mujoco.mj_forward(model, data)
-        return model, data
-
     def test_first_frame_is_not_lost_during_initial_message_send(self):
-        for scene in (False, True):
-            with self.subTest(scene=scene):
-                self.assert_initial_message_keeps_first_frame(scene)
-
-    def assert_initial_message_keeps_first_frame(self, scene):
-        server = _display.DisplayServer(
-            {}, scene_provider=SimpleNamespace(
-                payload='{"type":"scene"}', frame_size=11, frame=lambda _: b"scene-frame",
-            ),
-        )
+        server = _display.DisplayServer({})
         messages = []
         errors = []
         finished = threading.Event()
@@ -165,10 +246,7 @@ f 3 1 4
         test = self
 
         class Client:
-            request = SimpleNamespace(
-                path=f"/display/{server._token}" + ("?scene=1" if scene else ""),
-                headers={},
-            )
+            request = SimpleNamespace(path=f"/display/{server._token}", headers={})
 
             def send(self, payload):
                 messages.append(payload)
@@ -191,157 +269,6 @@ f 3 1 4
         self.assertEqual(len(messages), 2)
         self.assertIsInstance(messages[0], str)
         self.assertIsInstance(messages[1], bytes)
-
-    def test_scene_exports_parser_model_and_world_transforms(self):
-        model, data = self.model_and_data()
-        provider = MujocoSceneProvider(model, data, mujoco, "Test scene")
-        server = _display.DisplayServer(
-            {"qposDim": model.nq, "qvelDim": model.nv},
-            scene_provider=provider,
-        )
-        server.start()
-        self.addCleanup(server.stop)
-        with connect(server.url + "?scene=1", origin="http://localhost:5173") as scene:
-            message = json.loads(scene.recv(timeout=5))
-            self.assertEqual(message["type"], "scene")
-            self.assertEqual(message["version"], 1)
-            self.assertEqual(message["project"], "Test scene")
-            self.assertEqual(message["model"]["ngeom"], 2)
-            self.assertEqual(message["model"]["geom_type"], [6, 7])
-            self.assertEqual(message["geomTypes"]["mjGEOM_MESH"], 7)
-            self.assertEqual(message["model"]["mesh_facenum"], model.mesh_facenum.tolist())
-            self.assertEqual(message["model"]["mesh_face"], model.mesh_face.ravel().tolist())
-            self.assertEqual(message["model"]["names"], list(model.names))
-            self.assertGreater(len(message["model"]["mesh_vert"]), 0)
-            for name in (
-                "geom_pos", "geom_quat", "geom_size", "geom_rgba", "mesh_vert",
-                "mesh_face", "mesh_faceadr", "mesh_facenum", "mesh_normal",
-                "mesh_facenormal", "mat_texid", "tex_data", "hfield_data",
-            ):
-                self.assertEqual(message["model"][name], np.asarray(getattr(model, name)).ravel().tolist())
-            self.assertEqual(message["frameFields"][0], {"name": "xpos", "size": 6})
-            self.assertEqual(message["frameFields"][1], {"name": "xquat", "size": 8})
-
-            data.qpos[:3] = [4, 5, 6]
-            mujoco.mj_forward(model, data)
-            server.broadcast(1.25, data.qpos, data.qvel)
-            values = np.frombuffer(scene.recv(timeout=5), dtype="<f4")
-            self.assertEqual(len(values), 1 + sum(field["size"] for field in message["frameFields"]))
-            self.assertEqual(values[0], 1.25)
-            np.testing.assert_allclose(values[1:7], data.xpos.ravel())
-            np.testing.assert_allclose(values[7:15], data.xquat.ravel())
-
-    def test_scene_frame_includes_dynamic_heightfield_values(self):
-        model = mujoco.MjModel.from_xml_string(
-            '<mujoco><asset><hfield name="h" nrow="2" ncol="2" '
-            'size="1 1 1 .1"/></asset><worldbody><geom type="hfield" '
-            'hfield="h"/></worldbody></mujoco>'
-        )
-        data = mujoco.MjData(model)
-        provider = MujocoSceneProvider(model, data, mujoco, "Terrain")
-        message = json.loads(provider.payload)
-        self.assertEqual(message["model"]["hfield_data"], [0, 0, 0, 0])
-        self.assertEqual(message["frameFields"][-1], {"name": "hfield_data", "size": 4})
-        model.hfield_data[:] = [0.0, 0.25, 0.5, 1.0]
-        values = np.frombuffer(provider.frame(0.5), dtype="<f4")
-        np.testing.assert_array_equal(values[-4:], model.hfield_data)
-
-    def test_scene_uses_integrated_pose_without_mutating_physics_data(self):
-        model, data = self.model_and_data()
-        model.opt.gravity[:] = 0
-        model.opt.timestep = 0.01
-        data.qvel[0] = 1
-        mujoco.mj_forward(model, data)
-        provider = MujocoSceneProvider(model, data, mujoco, "Motion")
-        mujoco.mj_step(model, data)
-        self.assertNotEqual(data.qpos[0], data.xpos[1, 0])
-        stale_xpos = data.xpos.copy()
-        values = np.frombuffer(provider.frame(data.time), dtype="<f4")
-        self.assertAlmostEqual(values[1 + 3], data.qpos[0])
-        np.testing.assert_array_equal(data.xpos, stale_xpos)
-
-    def test_scene_lights_match_forward_kinematics(self):
-        model = mujoco.MjModel.from_xml_string(
-            '<mujoco><option timestep=".01" gravity="0 0 0"/>'
-            '<worldbody><body name="robot"><freejoint/>'
-            '<geom type="sphere" size=".1"/>'
-            '<light pos="1 2 3" dir="1 0 -1"/>'
-            '</body></worldbody></mujoco>'
-        )
-        data = mujoco.MjData(model)
-        data.qvel[0] = 1
-        mujoco.mj_forward(model, data)
-        provider = MujocoSceneProvider(model, data, mujoco, "Light")
-        shadow = json.loads(provider.payload)["model"]["light_castshadow"]
-        self.assertEqual(shadow, [1])
-        self.assertTrue(all(type(value) is int for value in shadow))
-        mujoco.mj_step(model, data)
-        stale_lights = data.light_xpos.copy()
-        values = np.frombuffer(provider.frame(data.time), dtype="<f4")
-        reference = mujoco.MjData(model)
-        reference.qpos[:] = data.qpos
-        mujoco.mj_forward(model, reference)
-        fields = json.loads(provider.payload)["frameFields"]
-        offset = 1
-        for field in fields:
-            if field["name"] == "light_xpos":
-                np.testing.assert_allclose(values[offset:offset + 3], reference.light_xpos.ravel())
-            if field["name"] == "light_xdir":
-                np.testing.assert_allclose(values[offset:offset + 3], reference.light_xdir.ravel())
-                self.assertAlmostEqual(np.linalg.norm(values[offset:offset + 3]), 1, places=6)
-            offset += field["size"]
-        np.testing.assert_array_equal(data.light_xpos, stale_lights)
-
-    def test_scene_negotiation_does_not_change_legacy_stream(self):
-        model, data = self.model_and_data()
-        server = _display.DisplayServer(
-            {"qposDim": model.nq, "qvelDim": model.nv},
-            scene_provider=MujocoSceneProvider(model, data, mujoco, "Test scene"),
-        )
-        server.start()
-        self.addCleanup(server.stop)
-        with connect(server.url) as legacy, connect(server.url + "?scene=1") as scene:
-            self.assertEqual(json.loads(legacy.recv(timeout=5))["type"], "meta")
-            self.assertEqual(json.loads(scene.recv(timeout=5))["type"], "scene")
-            server.broadcast(0.5, data.qpos, data.qvel)
-            np.testing.assert_array_equal(
-                np.frombuffer(legacy.recv(timeout=5), dtype="<f4"),
-                np.concatenate(([0.5], data.qpos, data.qvel)).astype("<f4"),
-            )
-            self.assertEqual(
-                len(scene.recv(timeout=5)), server._scene_provider.frame_size
-            )
-            server._next_scene_frame_at = float("inf")
-            server.broadcast(0.6, data.qpos, data.qvel)
-            self.assertIsInstance(legacy.recv(timeout=5), bytes)
-            with self.assertRaises(TimeoutError):
-                scene.recv(timeout=0.1)
-            server._next_scene_frame_at = 0
-            server.broadcast(0.7, data.qpos, data.qvel)
-            self.assertIsInstance(legacy.recv(timeout=5), bytes)
-            self.assertIsInstance(scene.recv(timeout=5), bytes)
-            server.update_metrics({"speed": 1})
-            self.assertEqual(json.loads(legacy.recv(timeout=5))["type"], "metrics")
-            with self.assertRaises(TimeoutError):
-                scene.recv(timeout=0.1)
-
-    def test_scene_rejects_bad_token_query_and_origin(self):
-        model, data = self.model_and_data()
-        server = _display.DisplayServer(
-            {}, scene_provider=MujocoSceneProvider(model, data, mujoco, "Test scene")
-        )
-        server.start()
-        self.addCleanup(server.stop)
-        for url, origin in (
-            (server.url + "?scene=0", None),
-            (server.url + "?scene=1&extra=1", None),
-            (server.url.replace("/display/", "/display/wrong") + "?scene=1", None),
-            (server.url + "?scene=1", "https://example.com"),
-        ):
-            with self.subTest(url=url, origin=origin):
-                with connect(url, origin=origin) as client:
-                    with self.assertRaises(Exception):
-                        client.recv(timeout=1)
 
 
 if __name__ == "__main__":

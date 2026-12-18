@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .._compat import zip
 from .protocol import HilError
 
 _CDLL_PATCHED = False
@@ -180,3 +181,9 @@ class RknnBackend:
 
 def create_backend(**options: Any) -> RknnBackend:
     return RknnBackend(**options)
+
+
+__all__ = [
+    "RknnBackend",
+    "create_backend",
+]

@@ -91,6 +91,29 @@ class ComposedPhysicsTest(unittest.TestCase):
         self.assertEqual(second["joint_position"], [0.1])
         self.assertEqual(first["joint_position"], [0.1])
 
+    def test_scene_and_robot_vectors_share_one_frozen_frame(self):
+        physics = _two_duck_physics()
+        physics.data.qpos[:] = range(16)
+        physics.data.qvel[:] = range(14)
+        physics.data.actuator_force[:] = [20, 21]
+        first = physics.robot_observation("first")
+        second = physics.robot_observation("second")
+        physics.data.qpos[:] = 0
+        physics.data.qvel[:] = 0
+        for state in (first, second):
+            self.assertEqual(state["scene_qpos"], list(range(16)))
+            self.assertEqual(state["scene_qvel"], list(range(14)))
+            self.assertEqual(state["qpos"], state["scene_qpos"])
+            self.assertEqual(state["qvel"], state["scene_qvel"])
+        self.assertEqual(first["robot_qpos"], list(range(8)))
+        self.assertEqual(first["robot_qvel"], list(range(7)))
+        self.assertEqual(second["robot_qpos"], list(range(8, 16)))
+        self.assertEqual(second["robot_qvel"], list(range(7, 14)))
+        self.assertEqual(second["base_position"], [8, 9, 10])
+        self.assertEqual(second["joint_position"], [15])
+        self.assertEqual(second["joint_velocity"], [13])
+        self.assertEqual(second["joint_torque"], [21])
+
     def test_apply_action_raw_ctrl_lands_in_scope(self):
         physics = _two_duck_physics()
         physics.apply_action("second", [0.5])

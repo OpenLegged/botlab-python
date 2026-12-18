@@ -72,16 +72,32 @@ def clock(*, unit="seconds"):
     return Signal("proc-clock", "clock", {"unit": unit})
 
 
+def _uint32_seed(seed, label):
+    seed = _non_negative_integer(seed, label)
+    if seed > 0xffffffff:
+        raise ValueError(f"{label} must fit uint32")
+    return seed
+
+
 def noise(source, *, distribution="uniform", scale=1.0, bias=0.0, seed):
     """Add repeatable noise; reset replays the explicitly seeded sequence."""
     if distribution not in ("uniform", "gaussian"):
         raise ValueError('noise distribution must be "uniform" or "gaussian"')
-    seed = _non_negative_integer(seed, "noise seed")
-    if seed > 0xffffffff:
-        raise ValueError("noise seed must fit uint32")
     return Signal("proc-signal-noise", "noise", {
-        "distribution": distribution, "scale": scale, "bias": bias, "seed": seed,
+        "distribution": distribution, "scale": scale, "bias": bias,
+        "seed": _uint32_seed(seed, "noise seed"),
     }, (_require_signal(source, "noise source"),))
+
+
+def dropout(source, *, probability, fill, seed):
+    """Replace each element with ``fill`` independently at ``probability``; reset replays the sequence."""
+    source = _require_signal(source, "dropout source")
+    probability = _finite_number(probability, "dropout probability")
+    if not 0 <= probability <= 1:
+        raise ValueError("dropout probability must be in [0, 1]")
+    return Signal("proc-signal-dropout", f"{source._label}-dropout", {
+        "probability": probability, "fill": fill, "seed": _uint32_seed(seed, "dropout seed"),
+    }, (source,))
 
 
 def low_pass(source, *, alpha):
@@ -97,6 +113,14 @@ def moving_average(source, *, window):
     return Signal("proc-signal-filter", "moving-average", {
         "kind": "moving_average", "window": _positive_integer(window, "moving_average window"),
     }, (_require_signal(source, "moving_average source"),))
+
+
+def sample_hold(source, *, every):
+    """Pass the source once every ``every`` control steps; hold that sample in between."""
+    source = _require_signal(source, "sample_hold source")
+    return Signal("proc-sample-hold", f"{source._label}-sample-hold", {
+        "every": _positive_integer(every, "sample_hold every"),
+    }, (source,))
 
 
 def derivative(source, *, dt):

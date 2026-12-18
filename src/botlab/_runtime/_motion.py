@@ -12,17 +12,20 @@ page-lifetime concern owned by the TS host.
 Output dicts follow the ``loadPythonMotion`` contract in
 src/domain/python/botlabBridge.ts: snake_case keys with flat float32 numpy
 buffers plus optional ``joint_names``/``body_names`` lists when the motion
-format declares them (NPZ variant only — the .bin folder variant has no
-names files on the TS side either).
+format declares them (in an NPZ archive or the optional ``metadata.json`` of a
+.bin folder).
 """
 
 import io
+import json
+import os
 import struct
 import zipfile
 from collections import namedtuple
 
 import numpy as np
 
+MOTION_METADATA_FILE = "metadata.json"
 MOTION_REQUIRED_FILES = (
     "body_pos_w.bin",
     "body_quat_w.bin",
@@ -125,8 +128,8 @@ def load_motion_folder(files, source="inline:motion"):
     Mirrors the inline branch of loadMotionData in motionReference.ts: the
     six channel buffers must be float ('f') .bin arrays with consistent
     frame/body/dof shapes, fps must be a single int64 ('l') value, and every
-    buffer value must be finite. The folder variant carries no names —
-    joint_names/body_names never appear in its output, like on the TS side.
+    buffer value must be finite. An optional metadata.json names the bodies
+    and joints (applyMotionMetadata) without changing the seven-file loading.
     """
     arrays = {}
     for file_name in MOTION_REQUIRED_FILES:
@@ -167,13 +170,92 @@ def load_motion_folder(files, source="inline:motion"):
     for _, output_key, label in _FOLDER_FLOAT_FILES:
         _assert_finite(buffers[output_key], label)
 
-    return {
+    result = {
         "frame_count": frame_count,
         "body_count": body_count,
         "dof_count": dof_count,
         "fps": fps_value,
         **buffers,
     }
+    if MOTION_METADATA_FILE in files:
+        try:
+            metadata = json.loads(bytes(files[MOTION_METADATA_FILE]).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(
+                "[motionReference] metadata.json is not valid UTF-8 JSON"
+            ) from error
+        if not isinstance(metadata, dict):
+            raise ValueError("[motionReference] metadata.json must be an object")
+        for key, count in (("body_names", body_count), ("joint_names", dof_count)):
+            if key not in metadata:
+                continue
+            names = metadata[key]
+            if not isinstance(names, list):
+                raise ValueError(
+                    f"[motionReference] metadata.json field {key} must be a list "
+                    f"of {count} unique non-empty names"
+                )
+            if len(names) != count:
+                raise ValueError(
+                    f"[motionReference] metadata.json field {key} must contain "
+                    f"{count} unique non-empty names, got {len(names)}"
+                )
+            seen = set()
+            for index, name in enumerate(names):
+                # The same rule as applyMotionMetadata: a name must be a
+                # non-blank string and unique. Surrounding whitespace is part
+                # of the name, as on the web (the lookup is exact).
+                if not isinstance(name, str):
+                    raise ValueError(
+                        f"[motionReference] metadata.json field {key} must contain "
+                        f"{count} unique non-empty names; name at index {index} "
+                        "must be a string"
+                    )
+                if not name.strip():
+                    raise ValueError(
+                        f"[motionReference] metadata.json field {key} must contain "
+                        f"{count} unique non-empty names; name at index {index} "
+                        "must be a non-empty string"
+                    )
+                if name in seen:
+                    raise ValueError(
+                        f"[motionReference] metadata.json field {key} must contain "
+                        f"{count} unique non-empty names; duplicate name {name!r}"
+                    )
+                seen.add(name)
+            result[key] = list(names)
+    return result
+
+
+def read_motion_folder_files(path):
+    """Read a .bin motion directory's required files and optional metadata.json.
+
+    Shared by the public headless loader and the native physics runtime so both
+    accept the same directory layout, including the optional metadata.json that
+    names joints and bodies.
+    """
+    directory = os.fspath(path)
+    files = {}
+    for file_name in MOTION_REQUIRED_FILES:
+        file_path = os.path.join(directory, file_name)
+        if not os.path.isfile(file_path):
+            raise ValueError(
+                f"[motionReference] {directory} is missing required file {file_name}"
+            )
+        with open(file_path, "rb") as handle:
+            files[file_name] = handle.read()
+    metadata_path = os.path.join(directory, MOTION_METADATA_FILE)
+    if os.path.isfile(metadata_path):
+        with open(metadata_path, "rb") as handle:
+            files[MOTION_METADATA_FILE] = handle.read()
+    return files
+
+
+def load_motion_directory(path, source=None):
+    """Load a .bin motion directory (including optional metadata.json)."""
+    directory = os.fspath(path)
+    label = directory if source is None else str(source)
+    return load_motion_folder(read_motion_folder_files(directory), label)
 
 
 def _read_npy(payload, source):

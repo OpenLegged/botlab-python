@@ -35,6 +35,20 @@ class MathProcessorTest(unittest.TestCase):
             processor.output_buffers[0], [11.0, 18.0, 33.0], rtol=1e-6, atol=1e-7
         )
 
+    def test_affine_rounds_to_float32_only_after_the_addition(self):
+        # Multiplication in float32 would round away the low bits before cancellation.
+        x = float(np.float32(1 + 2**-23))
+        bias = -(1 + 2**-22)
+        for dim in (1, 3):
+            processor = init_processor(
+                _math.MathProcessor, {"operation": "affine", "scale": x, "offset": bias}, [dim]
+            )
+            for value in (x, 1.0, -x):
+                source = np.full(dim, value, dtype=np.float32)
+                processor.compute([source])
+                expected = np.full(dim, value * x + bias, dtype=np.float32)
+                np.testing.assert_array_equal(processor.output_buffers[0], expected)
+
     def test_multiply_scalar_and_affine_vectors(self):
         multiply = init_processor(
             _math.MathProcessor, {"operation": "multiply", "value": 0.5}, [2]
@@ -450,6 +464,51 @@ class SpatialMathProcessorTest(unittest.TestCase):
 
 
 class ClampProcessorTest(unittest.TestCase):
+    def test_exact_and_fine_limits_match_float64_clipping_bit_for_bit(self):
+        for low, high in (
+            (-18.0, 18.0),
+            ([-1.0, -0.0, 0.0, -2.0], [0.0, 1.0, 1.0, 2.0]),
+            ([-1.1, -1.0e-50, -0.1, -1.0e100], [1.0, 0.0, 1.0, 1.1]),
+        ):
+            with self.subTest(low=low), np.errstate(over="raise", under="raise"):
+                processor = init_processor(_math.ClampProcessor, {"min": low, "max": high}, [4])
+                output = processor.output_buffers[0]
+                for source in (f32(-21, -0.0, +0.0, 21), f32(1.25, 2, -1, -1.25)):
+                    expected = np.empty_like(source)
+                    np.clip(source, np.full(4, low, dtype=np.float64),
+                            np.full(4, high, dtype=np.float64), out=expected)
+                    processor.compute([source])
+                    self.assertIs(processor.output_buffers[0], output)
+                    self.assertEqual(output.tobytes(), expected.tobytes())
+
+    def test_bounds_that_round_to_the_same_float32_can_still_be_inverted(self):
+        with self.assertRaisesRegex(ValueError, r"min\[0\] must be <= max\[0\]"):
+            _math.ClampProcessor().init({"min": math.nextafter(1.0, 2.0), "max": 1.0}, [1])
+
+    def test_scalar_bound_preserves_signed_zero_ties(self):
+        processor = init_processor(_math.ClampProcessor, {"min": 0.0, "max": 1.0}, [1])
+        source = f32(-0.0)
+        expected = np.empty_like(source)
+        np.clip(source, np.array([0.0]), np.array([1.0]), out=expected)
+        processor.compute([source])
+        self.assertEqual(processor.output_buffers[0].tobytes(), expected.tobytes())
+
+    def test_only_exactly_representable_limits_drop_to_float32(self):
+        # A float32 signal stays in its own dtype when the limits are exact...
+        processor = init_processor(_math.ClampProcessor, {"min": -1.0, "max": [0.5, 18.0]}, [2])
+        self.assertEqual(processor._min_values.dtype, np.float32)
+        self.assertEqual(processor._max_values.dtype, np.float32)
+        # ...never when a finer double limit would be rounded by the cast.
+        processor = init_processor(_math.ClampProcessor, {"min": 0.1, "max": 1.0}, [2])
+        self.assertEqual(processor._min_values.dtype, np.float64)
+        # An array keeps its identity and dtype (a caller may still alias it).
+        limits = np.array([-1.0, 0.25], dtype=np.float64)
+        processor = init_processor(_math.ClampProcessor, {"min": limits, "max": 1.0}, [2])
+        self.assertIs(processor._min_values, limits)
+        # A zero limit is left alone: float64 signed-zero ties depend on it.
+        processor = init_processor(_math.ClampProcessor, {"min": -0.0, "max": 1.0}, [2])
+        self.assertEqual(processor._min_values.dtype, np.float64)
+
     def test_clamps_against_scalar_and_vector_limits(self):
         processor = init_processor(
             _math.ClampProcessor, {"min": -1.0, "max": [2.0, 0.5]}, [2]

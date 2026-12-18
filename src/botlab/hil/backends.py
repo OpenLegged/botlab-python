@@ -1,9 +1,10 @@
 """Execution plugins.
 
-Any board-side inference package (e.g. RKNN, Horizon BPU, TensorRT) can
-implement :class:`HilBackend` and register a factory under the
-``botlab.hil.backends`` Python entry-point group, or be loaded directly via
-``--backend module:factory``.
+load(path) returns (handle, inputs, outputs); infer(handle, named_tensors)
+returns named float32 ndarrays. Any board-side inference package (e.g. RKNN,
+Horizon BPU, TensorRT) can implement :class:`HilBackend` and register a factory
+under the ``botlab.hil.backends`` Python entry-point group, or be loaded
+directly via ``--backend module:factory``.
 """
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from ._onnx import require_embedded_tensors
+from .._compat import zip
+from .onnx import require_embedded_tensors
 from .protocol import HilError
 
 CPU_PROVIDER = "CPUExecutionProvider"
@@ -210,6 +212,18 @@ class HybridBackend:
         backend.close(inner)
 
 
+def group_entry_points(group: str) -> list:
+    """Installed entry points of ``group``, on every supported Python.
+
+    ``importlib.metadata.entry_points`` only takes the ``group`` keyword from
+    Python 3.10; 3.8 and 3.9 return the mapping of every group instead.
+    """
+    try:
+        return list(importlib.metadata.entry_points(group=group))
+    except TypeError:  # Python 3.8 and 3.9
+        return list(importlib.metadata.entry_points().get(group, ()))
+
+
 def discover_backends() -> dict[str, Any]:
     """Return built-in and installed ``botlab.hil.backends`` entry-point factories."""
     found: dict[str, Any] = {
@@ -218,7 +232,7 @@ def discover_backends() -> dict[str, Any]:
         "rknn": "botlab.hil.rknn_backend:create_backend",
         "bpu": "botlab.hil.bpu_backend:create_backend",
     }
-    for ep in importlib.metadata.entry_points(group=BACKEND_ENTRY_POINT_GROUP):
+    for ep in group_entry_points(BACKEND_ENTRY_POINT_GROUP):
         if ep.name and ep.name not in found:
             found[ep.name] = ep
     return found
@@ -268,14 +282,14 @@ class OnnxRuntimeBackend:
                 f"ORT provider {self.provider} is not available in this onnxruntime build; "
                 f"available: {', '.join(available)}")
 
-    def describe(self):
+    def describe(self=None):
         return {
             "backend": "onnxruntime",
-            "provider": self.provider,
-            "intra_op_threads": self.threads,
+            "provider": self.provider if self is not None else CPU_PROVIDER,
+            "intra_op_threads": self.threads if self is not None else 2,
             "inter_op_threads": 1,
-            "allow_spinning": self.allow_spinning,
-            "io_binding": self.io_binding,
+            "allow_spinning": self.allow_spinning if self is not None else False,
+            "io_binding": self.io_binding if self is not None else True,
             "graph_optimization": "all",
             "dtypes": ["float32"],
             "formats": [".onnx"],
@@ -418,3 +432,17 @@ def create_backend(name: str, options: dict | None = None):
         if not callable(getattr(backend, method, None)):
             raise HilError(f"Backend is missing {method}()")
     return backend
+
+
+__all__ = [
+    "BACKEND_ENTRY_POINT_GROUP",
+    "HilBackend",
+    "HybridBackend",
+    "OnnxRuntimeBackend",
+    "apply_cpu_affinity",
+    "create_backend",
+    "discover_backends",
+    "group_entry_points",
+    "parse_backend_options",
+    "parse_cpu_affinity",
+]

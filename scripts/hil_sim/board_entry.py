@@ -77,7 +77,7 @@ def main() -> int:
         spawn("sshd", ["/usr/sbin/sshd", "-D", "-f", str(run / "sshd_config"), "-E", str(logs / "sshd.log")],
               dict(os.environ))
         spawn("gateway", [sys.executable, "-m", "botlab.hil.gateway", "--host", "127.0.0.1",
-                          "--port", str(options.gateway_port), "--print-token"], gateway_env)
+                          "--port", str(options.gateway_port)], gateway_env)
         spawn("agent", [sys.executable, "-m", "botlab.hil.agent", "connect", "--device", options.device,
                         "--gateway", f"ws://127.0.0.1:{options.gateway_port}", "--root", str(root),
                         "--retry-interval", "1", *options.agent_arg], agent_env)

@@ -1,0 +1,79 @@
+{
+  "_comment": "Cross-language project digest vectors: sha256(canonicalJson({ manifest, files })) as computed by src/domain/assets/pythonReleaseIntegrity.ts pythonReleaseProjectDigest(), its offline assembler mirror scripts/build-embed-plan.mjs projectDigest(), and botlab-python _project.python_release_project_digest. cases[0] is pinned byte-for-byte in botlab-python tests/test_project.py (PINNED_DIGEST_HEX); change it on both sides together.",
+  "cases": [
+    {
+      "name": "nested-config-duck (pinned with botlab-python)",
+      "manifest": {
+        "botlab": 1,
+        "project": {
+          "entry": "main.py",
+          "name": "Nested Config Duck"
+        },
+        "parameters": {
+          "speed": {
+            "default": 0.4,
+            "max": 0.5,
+            "min": 0,
+            "step": 0.05,
+            "unit": "m/s"
+          }
+        },
+        "resources": []
+      },
+      "files": {
+        "main.py": "from botlab import Simulation\nfrom controller import create_controller\n\nsim = Simulation.from_project()\nsim.run(create_controller(sim))\n",
+        "controller.py": "\nfrom botlab import Model, PolicyController, Robot, concat, project, read_config\n\nruntime = read_config(\"config/runtime.yaml\")\nproject(\n    runtime[\"name\"],\n    control_hz=runtime[\"control_hz\"],\n    physics_hz=runtime[\"physics_hz\"],\n    parameters=read_config(\"config/parameters.yaml\"),\n)\nrobot = Robot(\"assets/robot/scene.xml\", preset=\"robot.preset.yaml\")\nactor = Model(\"assets/models/policy.onnx\")\n\ndef create_controller(sim):\n    observation = concat([\n        robot.projected_gravity(),\n        robot.joint_position(default=robot.default_angles),\n    ])\n    action = actor(observation).action()\n    control = robot.default_angles + robot.action_scale * action[robot.motor_order]\n    return PolicyController(robot, control=control)\n",
+        "config/runtime.yaml": "name: Nested Config Duck\ncontrol_hz: 50\nphysics_hz: 200\n",
+        "config/parameters.yaml": "speed:\n  default: 0.4\n  range: [0, 0.5]\n  step: 0.05\n  unit: m/s\n"
+      },
+      "digest": "cf149d18d1f6b4363b3a258d93c85cd6d2b7e848f0e5c1456027d20c7259c4d4"
+    },
+    {
+      "name": "key order: array-index keys first, the rest by UTF-16 code unit; numbers as ECMAScript renders them",
+      "manifest": {
+        "botlab": 1,
+        "project": {
+          "entry": "main.py",
+          "name": "键序 ✓"
+        },
+        "runtime": {
+          "language": "python",
+          "simulator": "mujoco",
+          "version": "3",
+          "controlHz": 50,
+          "physicsHz": 200
+        },
+        "resources": [],
+        "parameters": {
+          "9": {
+            "default": 1.5
+          },
+          "10": {
+            "default": 1
+          },
+          "B": {
+            "default": -0.25
+          },
+          "a": {
+            "default": 1e-7
+          },
+          "_x": {
+            "default": 123456789012
+          }
+        },
+        "outputs": {
+          "variables": [],
+          "curves": []
+        }
+      },
+      "files": {
+        "README.md": "# Demo\n",
+        "controller.py": "x = 0.1 + 2e21\n",
+        "main.py": "print('héllo 🦆')\n",
+        "Zeta.py": "z = 0\n",
+        "docs/说明.md": "说明\n"
+      },
+      "digest": "530347f79e3c74d1ca6d9b673d7232e520add5241d513a2aee043dc544a4d7e7"
+    }
+  ]
+}

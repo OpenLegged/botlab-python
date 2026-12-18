@@ -32,7 +32,7 @@ def _dist(tmp_path: Path) -> Path:
     return dist
 
 
-def test_export_install_and_validate_cache(tmp_path: Path, monkeypatch):
+def test_export_install_and_ensure_the_cache(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(tmp_path / "cache"))
     _dist(tmp_path)
     archive = tmp_path / "runtime.zip"

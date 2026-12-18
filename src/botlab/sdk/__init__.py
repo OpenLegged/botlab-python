@@ -4,13 +4,16 @@ Everything public is re-exported here; import names from ``botlab`` only.
 """
 
 from ._compat import create_proxy
+from ._computation import UserInput, compute, user_input
 from ._config import read_config
 from ._controllers import Controller, PolicyController, PositionController
 from ._declaration import (
     action,
     control_profile,
     declare_control,
+    declare_observation,
     default_joint_positions,
+    observation_profile,
     project,
     resource_config,
 )
@@ -22,6 +25,7 @@ from ._math import (
     cross,
     derivative,
     dot,
+    dropout,
     exp,
     log,
     low_pass,
@@ -32,6 +36,7 @@ from ._math import (
     reduce_max,
     reduce_min,
     reduce_sum,
+    sample_hold,
     sin,
     sqrt,
 )
@@ -97,6 +102,7 @@ __all__ = [
     "Sensor",
     "Signal",
     "Simulation",
+    "UserInput",
     "absolute",
     "action",
     "affine",
@@ -104,6 +110,7 @@ __all__ = [
     "any_of",
     "clip",
     "clock",
+    "compute",
     "concat",
     "constant",
     "control_profile",
@@ -111,9 +118,11 @@ __all__ = [
     "cross",
     "default_joint_positions",
     "declare_control",
+    "declare_observation",
     "delay",
     "derivative",
     "dot",
+    "dropout",
     "exp",
     "history",
     "inverse_rotate",
@@ -128,6 +137,7 @@ __all__ = [
     "norm",
     "normalize",
     "observe",
+    "observation_profile",
     "one_hot",
     "one_hot_index",
     "phase_clock",
@@ -154,12 +164,14 @@ __all__ = [
     "rotation_6d",
     "rotation_matrix",
     "rule_index",
+    "sample_hold",
     "sin",
     "split",
     "sqrt",
     "state_machine",
     "take",
     "tangent_normal",
+    "user_input",
     "waypoint_tracking",
     "where",
 ]

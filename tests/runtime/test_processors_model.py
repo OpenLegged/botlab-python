@@ -17,7 +17,10 @@ from contextlib import redirect_stdout
 import numpy as np
 
 from botlab._runtime import _executor  # noqa: E402
-from botlab._runtime._processors import _model  # noqa: E402
+from botlab._runtime._processors import (
+    _model,  # noqa: E402
+    _model_session,  # noqa: E402
+)
 
 try:
     import onnxruntime  # noqa: E402
@@ -141,7 +144,7 @@ class TestSessionPool(unittest.TestCase):
             self.factory_calls.append((model_bytes, list(providers)))
             return _FakeMarkerSession(model_bytes.decode("utf-8"))
 
-        return _model.OnnxSessionPool(
+        return _model_session.OnnxSessionPool(
             session_factory=factory, available_providers=available_providers
         )
 
@@ -270,7 +273,7 @@ class TestModelProcessorFakes(unittest.TestCase):
         self._sessions = {}
         self._counter = 0
         self._factory_calls = []
-        self.pool = _model.OnnxSessionPool(
+        self.pool = _model_session.OnnxSessionPool(
             session_factory=self._factory,
             available_providers=["CPUExecutionProvider"],
         )
@@ -638,6 +641,103 @@ class TestModelProcessorFakes(unittest.TestCase):
             processor.output_buffers[0], np.zeros(2, np.float32)
         )
 
+    def test_policy_bank_enabled_must_be_the_last_scalar_input(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"]],
+        )
+        walk_path = self.attach(walk)
+        policies = [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}]
+        # The gate is the last input and one value wide; anything else is refused.
+        for input_dims, slot in (([1, 2, 2], 2), ([1, 2, 1], 1), ([1, 2], 2)):
+            with self.assertRaisesRegex(ValueError, "enabled must be a scalar input"):
+                self.init_policy_processor(policies, input_dims, enabledSlot=slot)
+        # And it belongs to a policy bank, not to a single model node.
+        with self.assertRaisesRegex(ValueError, "enabled must be a scalar input"):
+            self.init_processor(walk, [2, 1], enabledSlot=1)
+
+    def test_policy_bank_enabled_gate_skips_inference_and_restarts_decimation(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"] * 2.0],
+        )
+        walk_path = self.attach(walk)
+        processor = self.init_policy_processor(
+            [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}],
+            [1, 2, 1],
+            enabledSlot=2,
+            controlDecimation=2,
+        )
+        mode = np.array([0.0], np.float32)
+        obs = np.array([1.0, 2.0], np.float32)
+
+        def step(enabled):
+            processor.compute([mode, obs, np.array([enabled], np.float32)])
+            return processor.output_buffers[0].copy()
+
+        processor.output_buffers[0][:] = 7.0
+        # Disabled: the stale output is cleared and nothing is inferred.
+        np.testing.assert_array_equal(step(0.0), [0.0, 0.0])
+        self.assertEqual(len(walk.runs), 0)
+        # The decimation counter restarted with the gate: the first enabled
+        # step infers, the second is the skipped one.
+        np.testing.assert_allclose(step(1.0), [2.0, 4.0])
+        np.testing.assert_allclose(step(1.0), [2.0, 4.0])
+        self.assertEqual(len(walk.runs), 1)
+        # Disabling in between restarts the counter again.
+        np.testing.assert_array_equal(step(-0.5), [0.0, 0.0])
+        np.testing.assert_allclose(step(0.25), [2.0, 4.0])
+        self.assertEqual(len(walk.runs), 2)
+
+    def test_inference_observers_run_once_per_onnx_run_with_timing(self):
+        walk = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [feeds["obs"] * 2.0],
+        )
+        walk_path = self.attach(walk)
+        processor = self.init_policy_processor(
+            [{"key": "walk", "mode": 0, "inputSlot": 1, "resourceId": walk_path}],
+            [1, 2, 1], enabledSlot=2, controlDecimation=2,
+        )
+        seen = []
+        processor.add_inference_observer(lambda *call: seen.append(call))
+        mode = np.array([0.0], np.float32)
+        obs = np.array([1.0, 2.0], np.float32)
+        gate = lambda value: np.array([value], np.float32)  # noqa: E731
+
+        processor.compute([mode, obs, gate(0.0)])  # gated off: no run, no call
+        self.assertEqual(seen, [])
+        processor.compute([mode, obs, gate(1.0)])  # the first enabled step infers
+        self.assertEqual(len(seen), 1)
+        node_id, resource_id, feeds, outputs, elapsed = seen[0]
+        self.assertEqual((node_id, resource_id), ("policy-bank", walk_path))
+        (feed,) = feeds.values()
+        np.testing.assert_array_equal(feed, [[1.0, 2.0]])
+        np.testing.assert_array_equal(next(iter(outputs.values())), [[2.0, 4.0]])
+        self.assertIsInstance(elapsed, int)
+        self.assertGreaterEqual(elapsed, 0)
+        processor.compute([mode, obs, gate(1.0)])  # decimation skips: no run, no call
+        self.assertEqual(len(seen), 1)
+        # Every registered observer sees the same run, in order; one that
+        # raises fails the compute it observed.
+        order = []
+        processor.add_inference_observer(lambda *call: order.append("second"))
+        seen.clear()
+        processor.compute([mode, obs, gate(1.0)])
+        self.assertEqual((len(seen), order), (1, ["second"]))
+        self.assertEqual(processor.inference_observer, seen and processor.inference_observers[0])
+        processor.add_inference_observer(
+            lambda *call: (_ for _ in ()).throw(RuntimeError("telemetry down"))
+        )
+        processor.compute([mode, obs, gate(1.0)])  # the skipped step runs nothing
+        with self.assertRaisesRegex(RuntimeError, "telemetry down"):
+            processor.compute([mode, obs, gate(1.0)])
+        with self.assertRaisesRegex(TypeError, "observer must be callable"):
+            processor.add_inference_observer(3)
+
     def test_policy_bank_reuses_one_session_for_shared_resource(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", [1, 2])],
@@ -905,7 +1005,7 @@ class TestModelProcessorFakes(unittest.TestCase):
             provider_calls.append(list(providers))
             return self._sessions[model_bytes.decode("utf-8")]
 
-        pool = _model.OnnxSessionPool(
+        pool = _model_session.OnnxSessionPool(
             session_factory=factory,
             available_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
         )

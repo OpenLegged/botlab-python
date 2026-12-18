@@ -152,7 +152,12 @@ class HistoryProcessor:
         self.output_buffers = [np.zeros(self._stack_size * self._item_size, dtype=np.float32)]
         self._ring = np.zeros(self._source_buffer_size * self._item_size, dtype=np.float32)
         self._cursor = 0
-        self._build_gather()
+        self._whole_ring = (
+            self._stack_mode == "isaacgym" and self._order == "oldest-first"
+            and self._sample_offsets is None and self._source_buffer_size == self._stack_size
+        )
+        if not self._whole_ring:
+            self._build_gather()
 
     def compute(self, inputs):
         source = inputs[0] if inputs else None
@@ -173,6 +178,16 @@ class HistoryProcessor:
                 self._has_sample = True
             self._cursor = (self._cursor + 1) % self._source_buffer_size
         self._step_count += 1
+
+        if self._whole_ring:
+            # The next write slot is also the oldest frame. Two contiguous
+            # copies avoid a fresh per-element index array on every tick.
+            start = self._cursor * self._item_size
+            split = self._ring.size - start
+            output = self.output_buffers[0]
+            output[:split] = self._ring[start:]
+            output[split:] = self._ring[:start]
+            return
 
         ring_indices = (self._cursor + self._slot_deltas) % self._source_buffer_size
         frame_base = ring_indices * self._item_size

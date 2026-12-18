@@ -15,7 +15,6 @@ an accelerator-equipped board (e.g. RK3588 RKNN or D-Robotics RDK X5/S100 BPU),
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata
 import json
 import shutil
 import subprocess
@@ -24,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from .backends import group_entry_points
 from .protocol import HilError
 
 COMPILER_ENTRY_POINT_GROUP = "botlab.hil.compilers"
@@ -287,7 +287,7 @@ def discover_compilers() -> dict[str, Any]:
         "rknn": RknnCompiler,
         "bpu": BpuCompiler,
     }
-    for ep in importlib.metadata.entry_points(group=COMPILER_ENTRY_POINT_GROUP):
+    for ep in group_entry_points(COMPILER_ENTRY_POINT_GROUP):
         if ep.name and ep.name not in found:
             found[ep.name] = ep
     return found
@@ -375,3 +375,20 @@ def prepare_model_for_target(
         encoding="utf-8",
     )
     return artifact
+
+
+__all__ = [
+    "COMPILER_ENTRY_POINT_GROUP",
+    "DEFAULT_MIN_COSINE_SIM",
+    "DEFAULT_MIN_NPU_BYTES",
+    "BpuCompiler",
+    "CompiledArtifact",
+    "HilCompiler",
+    "RknnCompiler",
+    "create_compiler",
+    "default_cache_dir",
+    "discover_compilers",
+    "inspect_onnx_ports",
+    "prepare_model_for_target",
+    "should_offload_to_npu",
+]

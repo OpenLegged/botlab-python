@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import io
-import json
-import zipfile
 from dataclasses import replace
 
 import pytest
 
 from botlab import _host
 from botlab._cli import main
-from botlab._debug import build_debug_release
 from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
-from botlab._release import create_release_package
+from botlab._release import create_project_archive, create_release_zip
+from tests.conftest import unpack_project_archive
 
 DEFAULT_PANELS = {
     "watch": None,
@@ -76,21 +73,23 @@ def panels_project(project_dir):
     return project_dir
 
 
-def _package_config(package):
-    with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        return json.loads(archive.read("release.json"))
+def _published_manifest(package) -> dict:
+    """The manifest a release carries (compiled.json), read the way the player does."""
+    return unpack_project_archive(package)["compiled"]["manifest"]
 
 
-def test_declared_panels_are_in_manifest_debug_and_release(panels_project):
+def test_declared_panels_are_in_manifest_site_and_build(panels_project):
     project = load_project(panels_project)
     assert project.manifest["panels"] == EXPECTED_PANELS
-    for package in (build_debug_release(project), create_release_package(project)):
-        published = _package_config(package)["project"]
-        assert published["manifest"]["panels"] == EXPECTED_PANELS
-        assert published["projectDigest"] == python_release_project_digest(
-            project.manifest, project.files
-        )
-        assert "config/curves.yaml" in {entry["path"] for entry in published["files"]}
+    # The site's release.zip carries the plan; the project archive carries the
+    # config files the panels read, plan or not.
+    release = unpack_project_archive(create_release_zip(project))
+    assert release["compiled"]["manifest"]["panels"] == EXPECTED_PANELS
+    assert release["compiled"]["compiledController"]["projectDigest"] == (
+        python_release_project_digest(project.manifest, project.files)
+    )
+    assert "config/curves.yaml" in release["entries"]
+    assert "config/curves.yaml" in unpack_project_archive(create_project_archive(project))["entries"]
 
 
 def test_panels_do_not_change_control_plan(project_dir):
@@ -115,15 +114,30 @@ def test_missing_panel_file_fails_with_its_path(project_dir):
         load_project(project_dir)
 
 
-@pytest.mark.parametrize("command", ["run", "build", "validate"])
-def test_cli_commands_accept_declared_panels(panels_project, command):
-    args = [command, str(panels_project)]
-    if command == "run":
-        args.append("--no-server")
-    assert main(args) == 0
-    if command == "build":
-        config = _package_config((panels_project / "release.zip").read_bytes())
-        assert config["project"]["manifest"]["panels"] == EXPECTED_PANELS
+@pytest.mark.parametrize("command", ["build", "validate"])
+def test_cli_commands_accept_declared_panels(panels_project, command, tmp_path_factory, monkeypatch):
+    assert main([command, str(panels_project)]) == 0
+    if command != "build":
+        return
+    # The package carries the config files the panels read; the site built next
+    # to it carries the manifest — panels included — in its release.zip.
+    package = unpack_project_archive((panels_project / "project.botlab.zip").read_bytes())
+    assert {"config/curves.yaml", "config/readouts.yaml"} <= set(package["entries"])
+    # Outside the project folder: the second build walks it again, and a site's
+    # binaries outside assets/ are refused like any other.
+    outputs = tmp_path_factory.mktemp("site")
+    snapshot = outputs / "snapshot"
+    (snapshot / "wasm" / "obj-parser").mkdir(parents=True)
+    (snapshot / "embed.html").write_text("<html></html>", encoding="utf-8")
+    (snapshot / "wasm" / "obj-parser" / "objParser.js").write_bytes(b"worker")
+    (snapshot / "wasm" / "obj-parser" / "objParser.wasm").write_bytes(b"wasm")
+    (snapshot / "runtime-variants.json").write_text('{"version": 1, "components": {}}', encoding="utf-8")
+    from botlab import _site
+
+    monkeypatch.setattr(_site, "ensure_browser_runtime", lambda: snapshot)
+    site = outputs / "site"
+    assert main(["build", str(panels_project), "--site", str(site)]) == 0
+    assert _published_manifest((site / "release.zip").read_bytes())["panels"] == EXPECTED_PANELS
 
 
 def test_native_host_copies_panel_metadata():
@@ -149,4 +163,21 @@ def test_release_rejects_invalid_panels_even_with_valid_digest(panels_project):
     project.manifest["panels"]["metrics"]["phase"]["digits"] = 10
     project = replace(project, project_digest=python_release_project_digest(project.manifest, project.files))
     with pytest.raises(BotLabError, match="digits"):
-        create_release_package(project)
+        create_project_archive(project)
+
+
+def test_runtime_channels_cover_the_gateway_telemetry():
+    """The runtime tile sources: the local loop's own and the OMO gateway's
+    (loop deadline misses, the target's control rate and per-step timings)."""
+    from botlab.sdk import _panels
+
+    tiles = [
+        "runtime:controlFrequency", "runtime:deadlineMiss", "runtime:loopDeadlineMiss",
+        "runtime:targetControlHz", "runtime:computeMs", "runtime:loopMs",
+        "runtime:inferenceCalls", "runtime:inferenceMs", "runtime:receiptMs",
+        "runtime:overheadMs",
+    ]
+    section = {"tiles": tiles, "candidates": tiles}
+    assert _panels.normalize_panels({"metrics": section})["tiles"] == tiles
+    with pytest.raises(ValueError, match='invalid channel id "runtime:notAChannel"'):
+        _panels.normalize_panels({"metrics": {**section, "tiles": ["runtime:notAChannel"]}})

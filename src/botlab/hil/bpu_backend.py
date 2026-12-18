@@ -139,3 +139,9 @@ class BpuBackend:
 
 def create_backend(**options: Any) -> BpuBackend:
     return BpuBackend(**options)
+
+
+__all__ = [
+    "BpuBackend",
+    "create_backend",
+]

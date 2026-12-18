@@ -1,9 +1,12 @@
 """Model, Motion, Sensor and Scene resources plus their shared node builders."""
+import array
+
 import botlab_host
 
 from ._declaration import (
     _ResourceValues,
     _declare_resource,
+    _host_list,
     _host_snapshot,
     _host_value,
     _non_empty_string,
@@ -81,8 +84,10 @@ class Model:
         return handle
 
     async def predict(self, values):
-        result = await botlab_host.predictModel(self.id, values)
-        return _host_value(result)
+        # The browser host returns the inference output as a Float32Array, which
+        # `.to_py()` maps to a zero-copy buffer view that ``list()`` materializes
+        # in C; the native host returns a list. Either way the result is list[float].
+        return _host_list(await botlab_host.predictModel(self.id, values))
 
     def __call__(
         self,
@@ -183,6 +188,18 @@ _CAMERA_CHANNEL_SLOTS = {
     "rgb": {"rgb": 0},
     "depth": {"depth": 0},
     "rgbd": {"rgb": 0, "depth": 1},
+    "semantic": {"semantic": 0},
+    "thermal": {"thermal": 0},
+}
+
+# Plan node label of each output mode. ``rgbd`` keeps its historical ``depth`` label so
+# that plan node ids of existing projects do not move.
+_CAMERA_NODE_LABELS = {
+    "rgb": "rgb",
+    "depth": "depth",
+    "rgbd": "depth",
+    "semantic": "semantic",
+    "thermal": "thermal",
 }
 
 
@@ -242,14 +259,56 @@ class Sensor:
             )
         return snapshot[channel]
 
+    def preview_rgb(self, data):
+        """Display processed RGB values in this camera's browser preview.
+
+        Call from Controller.step with float pixels in [0, 1] for the full observed
+        frame: a flat HWC sequence, or an array shaped (height, width, 3). None
+        clears the override and shows the camera's own frame again. The host
+        validates length and range; a rejected call leaves the previous preview.
+        """
+        if data is None:
+            botlab_host.publishRgbPreview(self.id, None)
+            return
+        if isinstance(data, Signal):
+            raise TypeError(
+                "preview_rgb takes concrete pixel values, not a Signal; "
+                "the preview is imperative output from Controller.step"
+            )
+        shape = getattr(data, "shape", None)
+        if shape is not None:
+            shape = tuple(shape)
+            if len(shape) != 3 or shape[2] != 3:
+                raise ValueError(f"preview_rgb array shape must be (H, W, 3), got {shape}")
+            if not hasattr(data, "astype"):
+                raise TypeError("preview_rgb array input must be a numpy-style array")
+            pixels = array.array(
+                "f", data.astype("float32", copy=False).ravel().tobytes()
+            )
+        else:
+            try:
+                pixels = array.array("f", data)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise TypeError(
+                    "preview_rgb data must be a flat sequence of floats, "
+                    "an (H, W, 3) array, or None"
+                ) from error
+        if shape is None:
+            botlab_host.publishRgbPreview(self.id, pixels)
+        else:
+            # The host compares the declared height and width with the camera's own,
+            # so (W, H, 3) cannot pass as (H, W, 3) just by having the same length.
+            botlab_host.publishRgbPreview(self.id, pixels, int(shape[0]), int(shape[1]))
+
     def _output_mode(self):
         """The camera's channel layout, as its preset calibrated it."""
         mode = _host_value(botlab_host.resourceConfig(self.id, "outputMode"))
         if mode is None:
             return "rgbd"
-        if mode not in ("rgb", "depth", "rgbd"):
+        if mode not in _CAMERA_CHANNEL_SLOTS:
             raise ValueError(
-                f'sensor "{self.id}" outputMode must be "rgb", "depth" or "rgbd", got "{mode}"'
+                f'sensor "{self.id}" outputMode must be one of {list(_CAMERA_CHANNEL_SLOTS)}, '
+                f'got "{mode}"'
             )
         return mode
 
@@ -267,7 +326,7 @@ class Sensor:
         # render and one plan node with two outputs, not two nodes over the same frame.
         signal = self._camera_nodes.get(max_age)
         if signal is None:
-            signal = Signal("obs-camera", "rgb" if mode == "rgb" else "depth", {
+            signal = Signal("obs-camera", _CAMERA_NODE_LABELS[mode], {
                 "resourceId": self.id,
                 "maxAgeSteps": max_age,
             })
@@ -282,6 +341,15 @@ class Sensor:
         """Latest depth frame, rejected once it is older than `max_age` steps."""
         return self._channel("depth", max_age)
 
+    def semantic(self, *, max_age=0):
+        """Latest semantic class-id frame, rejected once it is older than `max_age` steps."""
+        return self._channel("semantic", max_age)
+
+    def thermal(self, *, max_age=0):
+        """Latest thermal frame in degrees Celsius, rejected once it is older
+        than `max_age` steps."""
+        return self._channel("thermal", max_age)
+
     def depth_frame(self, *, max_age=0):
         """Depth data and its frame age, exposed as outputs of one camera node."""
         mode = self._output_mode()
@@ -295,6 +363,22 @@ class Sensor:
             "includeAgeSteps": True,
         })
         return _DepthFrame(signal, 1)
+
+    def gimbal_angles(self, *, max_age=0):
+        """Actual pan and tilt angles of the latest camera frame, in radians.
+
+        One 2-wide signal ``[pan, tilt]`` that belongs to the same frame as the image. It is
+        a slot of one camera node, the way ``depth_frame().age_steps`` is. The camera's
+        preset needs a ``gimbal``.
+        """
+        mode = self._output_mode()
+        signal = Signal("obs-camera", _CAMERA_NODE_LABELS[mode], {
+            "resourceId": self.id,
+            "maxAgeSteps": _non_negative_integer(max_age, "gimbal_angles max_age"),
+            "includeGimbalAngles": True,
+        })
+        # The slot after every image channel of the output mode.
+        return signal._output(len(_CAMERA_CHANNEL_SLOTS[mode]), "gimbal-angles")
 
 
 class Scene:

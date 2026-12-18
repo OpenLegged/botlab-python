@@ -140,7 +140,7 @@ def _serve(connection, backend_name, options):
 class WorkerBackend:
     """Backend-compatible proxy used by the CLI, with opaque generation handles."""
 
-    def __init__(self, name, *, inference_timeout=3.0, load_timeout=30.0, options=None):
+    def __init__(self, name, *, inference_timeout=3.0, load_timeout=30.0, options=None, metadata=None):
         for value in (inference_timeout, load_timeout):
             if not math.isfinite(value) or value <= 0:
                 raise HilError("Worker timeouts must be finite and positive")
@@ -151,9 +151,12 @@ class WorkerBackend:
         self.lock = threading.Lock()
         self.process = self.connection = None
         self.generation = 0
-        self.metadata = None
-        with self.lock:
-            self._start()
+        # A board that already knows the backend description can answer
+        # hello without launching an idle inference process for every HIL run.
+        self.metadata = metadata
+        if metadata is None:
+            with self.lock:
+                self._start()
 
     def _read(self, connection, timeout):
         if not connection.poll(timeout):
@@ -299,3 +302,9 @@ class InProcBackend:
                 self._backend.close(inner)
             except Exception:
                 pass
+
+
+__all__ = [
+    "InProcBackend",
+    "WorkerBackend",
+]

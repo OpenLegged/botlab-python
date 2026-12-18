@@ -30,7 +30,9 @@ _ROBOT_CHANNELS = frozenset({
     "body_linear_velocity",
     "body_angular_velocity",
     "sensor_data",
+    "sensor_samples",
     "height_scan",
+    "ray_scan",
 })
 
 # Calibration vectors an order entry may name instead of spelling out.
@@ -41,7 +43,7 @@ _ROTATION_VECTORS = ("imu_extrinsic",)
 
 # Camera channels that are plain Signals. `depth_frame` returns a frame object
 # for custom pipelines, so those stay in controller.py.
-_SENSOR_READS = ("rgb", "depth")
+_SENSOR_READS = ("rgb", "depth", "semantic", "thermal")
 
 _HISTORY_KEYS = ("steps", "stride", "order", "layout", "fill")
 _GROUP_KEYS = frozenset({"channels", "sensor", "read", "params", "history"})

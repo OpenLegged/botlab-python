@@ -1,91 +1,80 @@
-"""BotLab Python release package writer (format version 3).
+"""BotLab project archive writer (``botlab-project`` v1) and the site's ``release.zip``.
 
-The browser embed runtime (``embed.html`` → ``fetchPublishedProject``) reads
-``./release.zip``: ``release.json`` plus ``project/`` sources and ``assets/``
-binaries, with SHA-256 integrity for every entry. This module writes the same
-archive from a compiled :class:`botlab._project.LoadedProject` — asset
-packaging differs from the browser writer only where the browser would fetch
-remote URLs: the CLI packages project-local files by path instead.
+编辑器「保存项目」、「发布」上传 BotWorld 和 ``botlab build`` 写的是同一份项目包，清单与
+BotLab 编辑器写手（``src/app/low-code/workspaceArchive.ts``）逐字段同形：
+
+    botlab.project.json   清单：format / version / files / assets / assetBase / assetPaths
+    <text files>          源码（``project.files``），逐个 UTF-8
+    assets/**             二进制资产，保持工程相对路径（source === path）
+
+Every entry under ``assets/`` is a binary asset, every other entry is a UTF-8
+text file. Assets keep their project-relative path, so MJCF includes, mesh
+directories and motion folders resolve exactly as they do in the workspace;
+binary resources therefore live under ``assets/`` and project text files
+outside it.
+
+项目包不带编译计划。``compiled.json`` 只有 embed 运行时要（它没有 Python），只出现在站点
+自己的 ``release.zip`` 里——这才是「发布包」，不上传、留给用户自己托管：
+
+    release.zip = 项目包 + 根级 compiled.json（{ manifest, compiledController }，由归档自己的文本编译得到）
+
+发布只要求工程能在编辑器里跑：``Signal.action(modify=...)``、``compute()`` 节点这类逐帧 Python
+编译不出计划，项目包照样出；需要计划的读取端（独立站点）明确拒绝，不静默降级。
+
+``compiled.json`` 不在清单的 ``files`` 里：工程目录 walker 在根级跳过它，所以把 release.zip
+解回工程目录再 build 一次，``files`` 与 ``project_digest`` 都不变。没有 ``revision`` 键——
+归档自己的摘要写不进归档，也不需要：计划通过 ``compiledController.projectDigest`` 钉在它
+编译自的那份源码上。
+
+The archive is deterministic — the same project snapshot yields the same
+bytes (fixed entry timestamps, sorted entries, no creation time).
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import re
 import zipfile
-from datetime import UTC
 from pathlib import Path
 
-from ._host import MOTION_REQUIRED_FILES, BotLabError
-from ._project import MAX_PYTHON_RELEASE_PACKAGE_BYTES, LoadedProject
+from ._compat import is_relative_to
+from ._contract import MOTION_REQUIRED_FILES
+from ._errors import BotLabError
+from ._project import (
+    MAX_PYTHON_RELEASE_PACKAGE_BYTES,
+    LoadedProject,
+    _is_safe_archive_path,
+    compiled_controller_envelope,
+)
 
-ASSET_FOLDERS = {
-    "model": "models",
-    "motion": "motions",
-    "mesh": "meshes",
-    "robot": "robots",
-    "scene": "scenes",
-}
+PROJECT_ARCHIVE_ENTRY = "project.botlab.zip"
+# ``release.zip`` 的根条目：派生产物，不是源码。项目包不带它；工程目录 walker 在根级跳过它。
+COMPILED_PLAN_ENTRY = "compiled.json"
+# 归档条目数上限，与 BotLab inspectPythonReleaseArchive 一致（整份 zip，compiled.json 也算一条）。
+MAX_PROJECT_ARCHIVE_ENTRIES = 1024
 
-MIME_BY_ROLE_SUFFIX = {
+WORKSPACE_ARCHIVE_FORMAT = "botlab-project"
+WORKSPACE_ARCHIVE_VERSION = 1
+WORKSPACE_ARCHIVE_MANIFEST = "botlab.project.json"
+# 清单的 assetBase：资产路径相对工程根（编辑器的 portable 归档同值）。
+WORKSPACE_ASSET_BASE = "project"
+ASSETS_PREFIX = "assets/"
+MOTION_METADATA_FILE = "metadata.json"
+
+MIME_BY_ROLE = {
     "model": "application/octet-stream",
+    "motion": "application/octet-stream",
+    "mesh": "application/octet-stream",
     "robot": "application/xml",
     "scene": "application/xml",
 }
 
-
-def _sha256_integrity(data: bytes) -> dict:
-    return {
-        "algorithm": "SHA-256",
-        "byteLength": len(data),
-        "digest": hashlib.sha256(data).hexdigest(),
-    }
-
-
-def _sanitize_segment(value: str, fallback: str) -> str:
-    import re
-
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-")
-    return safe or fallback
-
-
-def _source_file_name(resource: dict, role: str) -> str:
-    source = resource["source"]
-    if source.startswith(("data:", "blob:")):
-        extension = "onnx" if role == "model" else ("xml" if role in ("robot", "scene") else "bin")
-        return f"{_sanitize_segment(resource['id'], role)}.{extension}"
-    # Same URL stripping the npz detection uses, so a query-bearing source
-    # still derives its plain file name ("demos.npz?raw=1" → "demos.npz") —
-    # consumers key npz-ness off the packaged name.
-    name = _strip_url_extras(source).rstrip("/").split("/")[-1]
-    return _sanitize_segment(name, f"{_sanitize_segment(resource['id'], role)}.bin")
-
-
-def _asset_path(role: str, resource_id: str, name: str, used: set[str]) -> str:
-    base = _sanitize_segment(resource_id, role)
-    path = f"assets/{ASSET_FOLDERS[role]}/{base}-{name}"
-    suffix = 2
-    while path in used:
-        path = f"assets/{ASSET_FOLDERS[role]}/{base}-{suffix}-{name}"
-        suffix += 1
-    used.add(path)
-    return path
-
-
-def _should_package(resource: dict) -> bool:
-    kind = resource["kind"]
-    if kind == "sensor":
-        return False
-    if kind in ("model", "motion", "mesh"):
-        return True
-    if resource["source"].startswith("procedural://"):
-        return False
-    # Robot/scene XML keeps its project-relative source so the embed runtime
-    # resolves it (and its relative mesh includes) through the asset inventory
-    # served at /project/ — the same shape built-in demos use. Restoring an
-    # XML from assets/ would rewrite its source to a blob: URL, whose opaque
-    # base cannot resolve the MJCF's relative mesh paths.
-    return False
+# 同一份工程快照必须产出逐字节相同的包：条目时间固定、不写生成时刻。
+_ENTRY_DATE_TIME = (2000, 1, 1, 0, 0, 0)
+_ENTRY_EXTERNAL_ATTR = 0o100644 << 16
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def _strip_url_extras(source: str) -> str:
@@ -104,191 +93,282 @@ def _is_npz_motion_source(source: str) -> bool:
     return _strip_url_extras(source).lower().endswith(".npz")
 
 
-def _pack_resource(project_dir: Path, resource: dict, used: set[str]) -> list[dict]:
-    """Read one resource's bytes from the project directory.
+def _write_zip(entries: list[tuple[str, bytes, int]]) -> bytes:
+    """A deterministic zip: fixed entry time and mode, entries in the given order."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data, method in entries:
+            info = zipfile.ZipInfo(name, date_time=_ENTRY_DATE_TIME)
+            info.compress_type = method
+            info.create_system = 3
+            info.external_attr = _ENTRY_EXTERNAL_ATTR
+            archive.writestr(info, data, compresslevel=None if method == zipfile.ZIP_STORED else 6)
+    return buffer.getvalue()
 
-    The compiled-controller embed runtime resolves ``assets/`` entries into
-    object URLs and rewrites ``resource.source`` to them; the manifest source
-    therefore only has to be resolvable at package time.
+
+def _require_asset_path(path: str, label: str) -> None:
+    """The archive classifies by prefix: every ``assets/`` entry is binary, so a
+    binary resource cannot live anywhere else."""
+    if (
+        not _is_safe_archive_path(path)
+        or not path.startswith(ASSETS_PREFIX)
+        or path == ASSETS_PREFIX
+    ):
+        raise BotLabError(
+            f'{label} "{path}" must be a project file under assets/: the project archive '
+            "treats every other path as a text file. Move the file into assets/ and "
+            "reference it project-relatively."
+        )
+
+
+def _read_project_file(project_dir: Path, relative: str, label: str) -> bytes:
+    path = project_dir / relative
+    if not path.is_file():
+        raise BotLabError(f'{label} "{relative}" is missing or is not a file in the project.')
+    if not is_relative_to(path.resolve(), project_dir.resolve()):
+        raise BotLabError(f'{label} "{relative}" escapes the project directory.')
+    return path.read_bytes()
+
+
+def _claim(
+    project_dir: Path, resource: dict, relative: str, name: str, claimed: set[str], entries: list[dict]
+) -> None:
+    """List ``relative`` under its declaring resource, once per path.
+
+    Two resources may point at the same file (two Model resources on one ONNX
+    file, two motions on one folder). The archive lists a path at most once;
+    the other resource resolves through the inventory of ``assets/`` entries
+    the same way undeclared MJCF dependencies do.
     """
-    if not _should_package(resource):
-        return []
-    role = resource["kind"]
-    if role not in ASSET_FOLDERS:
-        return []
-    entries: list[dict] = []
-
-    def read_file(relative: str) -> bytes:
-        path = project_dir / relative
-        if not path.is_file():
-            raise BotLabError(
-                f'Resource {resource["id"]!r} asset "{relative}" does not exist in the project.'
-            )
-        return path.read_bytes()
-
-    if role == "motion":
-        if _is_npz_motion_source(resource["source"]):
-            # Single-file NPZ motions travel as one asset; the embed runtime
-            # re-registers them under a "<prefix>.npz" registry entry and keeps
-            # their dof/body names, which the .bin folder layout drops.
-            data = read_file(resource["source"])
-            name = _source_file_name(resource, role)
-            entries.append({
-                "resourceId": resource["id"],
-                "path": _asset_path(role, resource["id"], name, used),
-                "name": name,
-                "mimeType": "application/octet-stream",
-                "role": role,
-                "integrity": _sha256_integrity(data),
-                "_buffer": data,
-            })
-            return entries
-        base = resource["source"].rstrip("/")
-        for required in MOTION_REQUIRED_FILES:
-            try:
-                data = read_file(f"{base}/{required}")
-            except BotLabError as error:
-                raise BotLabError(
-                    f"{error} Motions package either as a single .npz archive "
-                    "(source ending in .npz) or as a folder with the required "
-                    f".bin files: {', '.join(MOTION_REQUIRED_FILES)}."
-                ) from error
-            entries.append({
-                "resourceId": resource["id"],
-                "path": _asset_path(role, resource["id"], required, used),
-                "name": required,
-                "mimeType": "application/octet-stream",
-                "role": role,
-                "integrity": _sha256_integrity(data),
-                "_buffer": data,
-            })
-        return entries
-
-    data = read_file(resource["source"])
-    name = _source_file_name(resource, role)
-    mime = MIME_BY_ROLE_SUFFIX.get(role, "application/octet-stream")
+    if relative in claimed:
+        return
+    claimed.add(relative)
+    data = _read_project_file(project_dir, relative, f'Resource {resource["id"]!r} asset')
     entries.append({
         "resourceId": resource["id"],
-        "path": _asset_path(role, resource["id"], name, used),
+        "source": resource["source"],
+        "path": relative,
         "name": name,
-        "mimeType": mime,
-        "role": role,
-        "integrity": _sha256_integrity(data),
+        "mimeType": MIME_BY_ROLE[resource["kind"]],
+        "role": resource["kind"],
         "_buffer": data,
     })
+
+
+def _pack_resource(project_dir: Path, resource: dict, claimed: set[str]) -> list[dict]:
+    """Read one declared resource's bytes from the project directory."""
+    kind = resource["kind"]
+    if kind == "sensor":
+        return []
+    source = resource["source"]
+    if source.startswith("procedural://"):
+        return []
+    scheme = _SCHEME.match(source)
+    if scheme:
+        raise BotLabError(
+            f'Resource {resource["id"]!r} loads "{source}" from a {scheme.group(0)} URL. '
+            "A project archive is self-contained: download the file into assets/ "
+            "and reference it project-relatively."
+        )
+    _require_asset_path(source, f'Resource {resource["id"]!r} source')
+
+    entries: list[dict] = []
+    if kind == "motion" and not _is_npz_motion_source(source):
+        folder = source.rstrip("/")
+        for required in MOTION_REQUIRED_FILES:
+            relative = f"{folder}/{required}"
+            if not (project_dir / relative).is_file():
+                raise BotLabError(
+                    f'Resource {resource["id"]!r} motion folder "{folder}" is missing "{required}". '
+                    "Motions package either as a single .npz archive (source ending in "
+                    f".npz) or as a folder with the required files: {', '.join(MOTION_REQUIRED_FILES)}."
+                )
+            _claim(project_dir, resource, relative, required, claimed, entries)
+        metadata = f"{folder}/{MOTION_METADATA_FILE}"
+        if (project_dir / metadata).is_file():
+            _claim(project_dir, resource, metadata, MOTION_METADATA_FILE, claimed, entries)
+        return entries
+
+    if not (project_dir / source).is_file():
+        raise BotLabError(
+            f'Resource {resource["id"]!r} source "{source}" is missing or is not a file in the project.'
+        )
+    _claim(project_dir, resource, source, source.rsplit("/", 1)[-1], claimed, entries)
     return entries
 
 
-def create_release_package(
-    project: LoadedProject, metadata: dict | None = None, *, compression: str = "deflate"
-) -> bytes:
-    """Build release.zip bytes for a loaded project.
+def _sanitize_segment(value: str, fallback: str) -> str:
+    """Editor sanitizeAssetPathSegment, mirrored."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-")
+    return safe or fallback
 
-    Compiled projects carry a ``compiledController`` plan and run without
-    Python. Projects whose action hook needs a live runtime (``modify=...``)
-    travel as sources + manifest only: the embed runtime boots Pyodide and
-    executes ``main.py`` itself.
 
-    Robot/scene sources stay project-relative in the manifest; the embed
-    runtime receives the project directory as its asset inventory (served at
-    ``/project/`` by the CLI), so meshes referenced by the MJCF resolve through
-    the inventory the same way they do for workspace projects.
+def _inventory_entry(path: str, data: bytes, used_resource_ids: set[str]) -> dict:
+    """An ``assets/`` file no declared resource names (MJCF includes, meshes,
+    textures): listed the way the editor lists its own inventory assets —
+    under a synthetic id that cannot collide with a declared resource, with
+    the mesh storage role and ``source === path``. No declaration is added."""
+    base = f"workspace-asset-{_sanitize_segment(path.replace('/', '-'), 'asset')}"
+    resource_id, suffix = base, 2
+    while resource_id in used_resource_ids:
+        resource_id = f"{base}-{suffix}"
+        suffix += 1
+    used_resource_ids.add(resource_id)
+    return {
+        "resourceId": resource_id,
+        "source": path,
+        "path": path,
+        "name": path.rsplit("/", 1)[-1],
+        "mimeType": "application/octet-stream",
+        "role": "mesh",
+        "_buffer": data,
+    }
 
-    ``compression`` picks the zip method: ``"deflate"`` for publishable
-    packages (``botlab build``) and ``"stored"`` for the debug server, which
-    rebuilds the package in memory on every source change and cares about
-    build latency, not package size. The archive payload and integrity
-    digests are identical either way.
+
+def _workspace_archive(
+    project: LoadedProject, *, compiled_bytes: bytes | None = None
+) -> tuple[bytes, list[dict]]:
+    """The ``botlab-project`` v1 archive bytes and the manifest's asset entries.
+
+    Text entries are exactly ``project.files``; ``assets/`` entries are every
+    file of the ``assets/`` tree — the declared resource files (and what they
+    resolve underneath: MJCF includes, meshes) listed under their resource, the
+    rest as inventory entries, the way the editor lists the folder it opens.
+    ``compiled_bytes`` is the ``compiled.json`` root entry of a
+    ``release.zip``, placed right after the container manifest; a project
+    archive passes none.
     """
-    if compression not in ("deflate", "stored"):
-        raise BotLabError(f"release compression must be 'deflate' or 'stored', got {compression!r}")
+    text_under_assets = sorted(path for path in project.files if path.startswith(ASSETS_PREFIX))
+    if text_under_assets:
+        raise BotLabError(
+            "Project text files must not live under assets/ (the project archive treats every "
+            f"assets/ entry as a binary asset): {', '.join(text_under_assets)}. Move them next "
+            "to main.py or into config/."
+        )
+
+    claimed: set[str] = set()
+    listed: list[dict] = []
+    used_resource_ids = {resource["id"] for resource in project.manifest["resources"]}
+    for resource in project.manifest["resources"]:
+        listed.extend(_pack_resource(project.project_dir, resource, claimed))
+    assets: dict[str, bytes] = {entry["path"]: entry["_buffer"] for entry in listed}
+    inventory: list[dict] = []
+
+    for relative in project.asset_paths:
+        if relative in assets:
+            continue
+        _require_asset_path(relative, "Project asset")
+        data = _read_project_file(project.project_dir, relative, "Project asset")
+        assets[relative] = data
+        inventory.append(_inventory_entry(relative, data, used_resource_ids))
+    inventory.sort(key=lambda entry: entry["path"])
+
+    manifest = {
+        "format": WORKSPACE_ARCHIVE_FORMAT,
+        "version": WORKSPACE_ARCHIVE_VERSION,
+        "files": sorted(project.files),
+        "assets": [
+            {key: value for key, value in entry.items() if key != "_buffer"}
+            for entry in (*listed, *inventory)
+        ],
+        "assetBase": WORKSPACE_ASSET_BASE,
+        "assetPaths": sorted(assets),
+    }
+    entries: list[tuple[str, bytes, int]] = [
+        (WORKSPACE_ARCHIVE_MANIFEST, json.dumps(manifest, indent=2).encode("utf-8"), zipfile.ZIP_DEFLATED)
+    ]
+    if compiled_bytes is not None:
+        entries.append((COMPILED_PLAN_ENTRY, compiled_bytes, zipfile.ZIP_DEFLATED))
+    entries.extend(
+        (path, project.files[path].encode("utf-8"), zipfile.ZIP_DEFLATED) for path in sorted(project.files)
+    )
+    entries.extend((path, data, zipfile.ZIP_DEFLATED) for path, data in sorted(assets.items()))
+    if len(entries) > MAX_PROJECT_ARCHIVE_ENTRIES:
+        raise BotLabError(
+            f"Project archive has {len(entries)} entries; the editor accepts at most "
+            f"{MAX_PROJECT_ARCHIVE_ENTRIES}. Remove unused files from the project."
+        )
+    return _write_zip(entries), listed
+
+
+def _compiled_plan(project: LoadedProject) -> tuple[dict, bytes] | None:
+    """``(compiledController, compiled.json bytes)`` for a project with a plan.
+
+    The plan is pinned to the sources it was compiled from: the envelope's
+    ``projectDigest`` must equal the digest of the manifest and files the
+    archive will carry.
+    """
+    if project.compiled_plan is None:
+        return None
+    compiled = compiled_controller_envelope(project.compiled_plan, project.manifest, project.files)
+    if compiled["projectDigest"] != project.project_digest:
+        raise BotLabError(
+            "Cannot package the project: compiled controller does not match "
+            "the current manifest and source files."
+        )
+    data = json.dumps(
+        {
+            "manifest": project.manifest,
+            "compiledController": compiled,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return compiled, data
+
+
+def _package(project: LoadedProject, *, plan: tuple[dict, bytes] | None, compiled_json: bool) -> bytes:
     if "panels" in project.manifest:
         from ._host import validate_project_panels
 
         validate_project_panels(project.manifest["panels"])
-    compiled = None
-    if project.compiled_plan is not None:
-        from ._project import compiled_controller_envelope
 
-        compiled = compiled_controller_envelope(
-            project.compiled_plan, project.manifest, project.files
-        )
-        if compiled["projectDigest"] != project.project_digest:
-            raise BotLabError(
-                "Cannot create Python release package: compiled controller does not match "
-                "the current manifest and source files."
-            )
-
-    used_paths = {f"project/{path}" for path in project.files}
-    packed: list[dict] = []
-    for resource in project.manifest["resources"]:
-        packed.extend(_pack_resource(project.project_dir, resource, used_paths))
-    _validate_onnx_assets(packed, compiled)
-    total_declared = sum(entry["integrity"]["byteLength"] for entry in packed)
-    if total_declared > MAX_PYTHON_RELEASE_PACKAGE_BYTES:
+    # ``plan`` is the project's compiled plan whether or not it is written:
+    # the model-call names it declares are validated on every package, so a
+    # project archive catches the same faults as its release.zip.
+    archive, listed = _workspace_archive(project, compiled_bytes=plan[1] if compiled_json else None)
+    _validate_onnx_assets(listed, None if plan is None else plan[0])
+    if not 0 < len(archive) <= MAX_PYTHON_RELEASE_PACKAGE_BYTES:
         raise BotLabError(
-            "Cannot create Python release package: declared assets exceed the "
-            f"{MAX_PYTHON_RELEASE_PACKAGE_BYTES}-byte limit."
+            f"Cannot create project archive: archive is {len(archive)} bytes, "
+            f"outside the 1..{MAX_PYTHON_RELEASE_PACKAGE_BYTES}-byte range."
         )
+    return archive
 
-    source_manifest = [
-        {
-            "path": path,
-            "archivePath": f"project/{path}",
-            "integrity": _sha256_integrity(project.files[path].encode("utf-8")),
-        }
-        for path in sorted(project.files)
-    ]
 
-    normalized_metadata = {
-        key: value.strip()
-        for key, value in (metadata or {}).items()
-        if isinstance(value, str) and value.strip()
-    } or None
+def create_project_archive(project: LoadedProject) -> bytes:
+    """Build the ``botlab-project`` v1 project archive for a loaded project.
 
-    config = {
-        "format": "botlab-release",
-        "version": 3,
-        "runtime": "python",
-        "createdAt": _release_timestamp(),
-        "metadata": normalized_metadata,
-        "project": {
-            "manifest": project.manifest,
-            "files": source_manifest,
-            "projectDigest": project.project_digest,
-            **({"compiledController": compiled} if compiled is not None else {}),
-            "assetBase": "project",
-            "assetPaths": project.asset_paths,
-        },
-        "assets": [
-            {key: value for key, value in entry.items() if key != "_buffer"} for entry in packed
-        ],
-    }
+    Sources and assets only — the same package the editor's save and publish
+    write, with no compiled plan. A project whose action hook needs a live
+    runtime (``modify=...``, a custom ``Controller`` or a ``compute()`` node)
+    packages the same way; the readers that need a plan (standalone site)
+    refuse the release, never the package.
+    """
+    return _package(project, plan=_compiled_plan(project), compiled_json=False)
 
-    import io
 
-    zip_method = zipfile.ZIP_STORED if compression == "stored" else zipfile.ZIP_DEFLATED
-    zip_level = None if compression == "stored" else 6
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zip_method, compresslevel=zip_level) as archive:
-        archive.writestr("release.json", json.dumps(config, indent=2))
-        for path, source in sorted(project.files.items()):
-            archive.writestr(f"project/{path}", source)
-        for entry in packed:
-            archive.writestr(entry["path"], entry["_buffer"])
-    package = buffer.getvalue()
-    if len(package) > MAX_PYTHON_RELEASE_PACKAGE_BYTES:
+def create_release_zip(project: LoadedProject) -> bytes:
+    """Build ``release.zip``: the project archive plus its compiled plan as the
+    root ``compiled.json`` — the one thing the embed runtime fetches (the
+    standalone site), assembled here and never uploaded anywhere.
+
+    A project without a plan is refused by name: the embed runtime has no
+    Python. Its project archive still imports into the editor.
+    """
+    plan = _compiled_plan(project)
+    if plan is None:
         raise BotLabError(
-            f"Cannot create Python release package: package is {len(package)} bytes, "
-            f"exceeding the {MAX_PYTHON_RELEASE_PACKAGE_BYTES}-byte limit."
+            "Project archive carries no compiled plan (no compiled.json): this project runs "
+            "live Python (scene effects, Signal.action(modify=...), a compute() node or a custom "
+            "Controller.step()), which the embed runtime cannot execute. `botlab build` writes "
+            "its project archive for the BotLab editor; a site needs a plan."
         )
-    return package
+    return _package(project, plan=plan, compiled_json=True)
 
 
-def _release_timestamp() -> str:
-    from datetime import datetime
-
-    return datetime.now(UTC).isoformat()
+# ── ONNX validation ────────────────────────────────────────────────────────────────────────────
 
 
 def _optional_onnx_module():
@@ -308,10 +388,9 @@ def _model_graph_facts(onnx, data: bytes, resource_id: str, digest: str | None):
     """Parse the model once per content digest: (input names, output names).
 
     The parse plus the external-weights check are the expensive part of
-    validation (a full protobuf read); the debug server rebuilds packages on
-    every source change, so successful facts are memoized by the digest the
-    package entry already computed. Faults are never memoized — they raise
-    again on the next build until the bytes change.
+    validation (a full protobuf read); successful facts are memoized by the
+    digest the package entry already computed. Faults are never memoized —
+    they raise again on the next build until the bytes change.
     """
     if digest is not None and digest in _GRAPH_FACTS_BY_DIGEST:
         return _GRAPH_FACTS_BY_DIGEST[digest]
@@ -421,10 +500,11 @@ def _validate_onnx_assets(packed: list[dict], compiled: dict | None) -> None:
                         calls.setdefault(resource_id, []).append(call)
     for entry in packed:
         if entry["role"] == "model":
+            data = entry["_buffer"]
             _validate_onnx_model(
                 onnx,
-                entry["_buffer"],
+                data,
                 entry["resourceId"],
                 calls.get(entry["resourceId"], []),
-                digest=entry["integrity"]["digest"],
+                digest=hashlib.sha256(data).hexdigest(),
             )

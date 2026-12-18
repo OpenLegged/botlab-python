@@ -5,6 +5,8 @@ import os
 import re
 import tempfile
 
+from .._compat import is_relative_to
+
 _RESULT_PATH = re.compile(
     r"results/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.json"
 )
@@ -66,7 +68,7 @@ def write_result_file(directory, path, content):
         candidate = candidate / part
         if candidate.is_symlink():
             raise ValueError("[botlab] Runtime result path cannot contain symlinks")
-    if not target.resolve().is_relative_to(directory):
+    if not is_relative_to(target.resolve(), directory):
         raise ValueError("[botlab] Runtime result path must stay inside the project")
     if target.exists():
         try:

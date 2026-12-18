@@ -17,8 +17,8 @@ class Host:
 @pytest.fixture
 def server(tmp_path):
     (tmp_path / "index.html").write_text("<html><head></head><body>editor</body></html>")
-    httpd, base = start_project_server(tmp_path, None, "127.0.0.1", 0,
-                                      ui_dir=tmp_path, release_provider=lambda: b"zip", hil=Host())
+    httpd, base = start_project_server(tmp_path, "127.0.0.1", 0,
+                                      ui_dir=tmp_path, hil=Host())
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -73,15 +73,18 @@ def test_valid_post_and_stale_token(server):
         urlopen(Request(base + "/hil/start", data=b"{}", headers=headers))
     assert error.value.code == 403
 
-@pytest.mark.parametrize("option", ["--native", "--headless", "--no-server"])
+@pytest.mark.parametrize("option", ["--native", "--headless"])
 def test_hil_requires_live_browser_mode(project_dir, option, capsys):
     from botlab._cli import main
     assert main(["run", str(project_dir), "--hil", "x5", option]) == 2
     assert "standard live browser" in capsys.readouterr().err
 
 
-def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("version", [None, 1, 2.0], ids=["missing-capabilities", "v1", "float"])
+def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, capsys, version):
     from botlab import _cli
+    if version is not None:
+        (tmp_path / "botlab-capabilities.json").write_text(json.dumps({"hilProtocol": version}))
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     assert _cli.main(["run", str(project_dir), "--hil", "x5"]) == 2
     assert "does not support HIL v2" in capsys.readouterr().err
@@ -96,7 +99,7 @@ def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatc
     def serve(*args, **kwargs):
         state = kwargs["hil"].state()
         calls.append(state)
-        assert args[2] == "127.0.0.1"
+        assert args[1] == "127.0.0.1"
         assert state["selectedTarget"] == "command-line"
         assert not state["connected"] and state["session"] is None
         kwargs["hil"].close()

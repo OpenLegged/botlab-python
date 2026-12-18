@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import sys
+import warnings
 from pathlib import Path
 
 from ._project import evict_project_modules
@@ -58,6 +59,8 @@ class HeadlessRun:
         self.session = session
         self._step_index = 0
         self._last_action = None
+        # The ControllerOutput of the last step (None before the first).
+        self.last_output = None
         self._closed = False
         self._reset_done = False
         # The assembly chdir'd into the project; close() returns the caller to
@@ -87,6 +90,15 @@ class HeadlessRun:
     def completed(self) -> bool:
         """Whether the declared end condition was reached (cleared by reset)."""
         return self.session.completed
+
+    def latest_rgb_preview(self, sensor_id):
+        """Last frame a controller passed to ``Sensor.preview_rgb`` as float32 (H, W, 3).
+
+        None when nothing is overriding the camera's own frame (never submitted,
+        cleared with ``None``, or reset). Kept in memory only; nothing is rendered
+        or written to disk.
+        """
+        return self.session.latest_rgb_preview(sensor_id)
 
     def set_parameter(self, name, value) -> None:
         """Override a declared parameter from the next control step on."""
@@ -133,15 +145,16 @@ class HeadlessRun:
         clear_injected_commands(node_id)
 
     def _command_node(self, node_id) -> dict:
-        """Validate one mapped commands node from the live plan and describe it."""
-        if self.session._executor is None:
+        """Validate one mapped commands node from the live plans and describe it."""
+        plans = self.session.compiled_plans()
+        if not plans:
             raise RuntimeError(
                 "[botlab] command injection needs a compiled policy plan; this "
                 "project runs a custom controller"
             )
         node_id = str(node_id)
         known = []
-        for binding in self.session._executor.observation_bindings:
+        for binding in self.session.observation_bindings():
             data = binding.get("data") or {}
             if binding["type"] != "obs-commands" or data.get("commandEncoding") != "mapped":
                 continue
@@ -188,25 +201,30 @@ class HeadlessRun:
         if not self._reset_done:
             self.reset()
         session = self.session
-        if session._executor is not None:
+        if session.compiled_plans():
             import numpy as np
 
-            frame, action, ctrl, substep_pd = session.plan_step(
-                self._step_index, self._last_action
-            )
-            self._last_action = action
-            control = None if ctrl is None else np.array(ctrl, dtype=np.float32)
+            # One plan or a controller group: the action is an array, or one
+            # array per robot for a group.
+            result = session.step_native(self._step_index, self._last_action)
+            self._last_action = result.action
+            control = None if result.control is None else np.array(result.control, dtype=np.float32)
             self._step_index += 1
-            return StepRecord(frame, action, control, substep_pd)
-
-        if session._step_callback is None:
+            record = StepRecord(result.frame, result.action, control, result.substep_pd)
+        elif session._step_callback is not None:
+            frame = session.custom_step(self._step_index)
+            self._step_index += 1
+            record = StepRecord(frame, None, None, None)
+        else:
             raise RuntimeError(
                 "headless run has no controller; the project's main.py never called "
                 "Simulation.run()"
             )
-        frame = session.custom_step(self._step_index)
-        self._step_index += 1
-        return StepRecord(frame, None, None, None)
+        # The same step as ControllerOutput (telemetry, scene events, the
+        # buffers as the physics owner applied them); its buffers are the
+        # live ones of the step just run.
+        self.last_output = session.last_output
+        return record
 
     def steps(self, count, on_step=None) -> list[StepRecord]:
         """Run up to ``count`` control steps, stopping on completion or if physics asks."""
@@ -249,8 +267,11 @@ class HeadlessRun:
                 from botlab._runtime._processors._model import shared_session_pool
 
                 shared_session_pool().clear()
-            except Exception:
-                pass  # teardown must never fail on pool cleanup
+            except Exception as error:
+                # Teardown must still evict modules and restore cwd/sys.path,
+                # so report the failure instead of raising from `finally`
+                # (which would also mask a session.close() error).
+                warnings.warn(f"botlab: ONNX session pool cleanup failed: {error!r}", stacklevel=2)
             # Evict the project's modules so the next open_headless (another
             # project, or this one again) re-imports controller.py and its
             # declarations run against the fresh session.
@@ -287,16 +308,20 @@ def open_headless(directory) -> HeadlessRun:
         _resolve_source,
     )
 
+    from ._control_plan import load_control_plan
+
     _require_runtime()
     original_directory = os.getcwd()
     original_path = list(sys.path)
     session = None
     try:
-        # Evict cached project modules first: a previous load_project or run in
-        # this process leaves "controller" imported, and re-importing the cache
-        # would declare nothing against the fresh session.
-        evict_project_modules(directory)
-        state = _declare_project(str(directory))
+        plan = load_control_plan(directory)
+        if plan is None:
+            # A previous source project may have cached a controller import.
+            evict_project_modules(directory)
+            state = _declare_project(str(directory))
+        else:
+            state = botlab_host.project_state()
         manifest = state.manifest()
 
         def resolve(item):
@@ -313,9 +338,12 @@ def open_headless(directory) -> HeadlessRun:
         )
         botlab_host.set_runtime_session(session)
 
-        import runpy
+        if plan is None:
+            import runpy
 
-        runpy.run_path(str(directory / "main.py"), run_name="__main__")
+            runpy.run_path(str(directory / "main.py"), run_name="__main__")
+        else:
+            session.registerPolicyController(plan)
         return HeadlessRun(
             directory, manifest, physics, session,
             original_directory=original_directory, original_path=original_path,
@@ -325,8 +353,12 @@ def open_headless(directory) -> HeadlessRun:
             botlab_host.set_runtime_session(None)
             try:
                 session.close()
-            except Exception:
-                pass
+            except Exception as cleanup_error:
+                # The original error keeps propagating; surface the cleanup one.
+                warnings.warn(
+                    f"botlab: session cleanup after failed open_headless also failed: {cleanup_error!r}",
+                    stacklevel=2,
+                )
         os.chdir(original_directory)
         sys.path[:] = original_path
         raise
@@ -344,11 +376,11 @@ def load_motion(source, project=None) -> dict:
     """
     from botlab._runtime._motion import (
         MOTION_REQUIRED_FILES,
-        load_motion_folder,
+        load_motion_directory,
         load_motion_npz,
     )
 
-    from ._host import BotLabError
+    from ._errors import BotLabError
 
     raw = Path(source)
     if raw.is_absolute():
@@ -373,8 +405,7 @@ def load_motion(source, project=None) -> dict:
                 "archive (source ending in .npz) or as a folder with the "
                 f"required .bin files ({', '.join(MOTION_REQUIRED_FILES)})."
             )
-        files = {name: (path / name).read_bytes() for name in MOTION_REQUIRED_FILES}
-        return load_motion_folder(files, str(path))
+        return load_motion_directory(path, str(path))
     if path.suffix.lower() == ".npz":
         return load_motion_npz(path.read_bytes(), str(path))
     raise BotLabError(

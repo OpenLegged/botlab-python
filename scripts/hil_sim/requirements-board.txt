@@ -1,9 +1,6 @@
-# Board stand-in dependencies for scripts/hil_sim: the agent's [target] extras
-# plus the gateway's websockets, and the package's base dependencies because
-# `botlab/__init__` imports them even on the gateway/agent path. Pinned to the
-# versions the baseline was measured with; bump deliberately and re-run.
+# Keep these pins aligned with uv.lock for the Dockerfile's CPython 3.11.
 numpy==2.4.6
-onnxruntime==1.32.0
-websockets==17.4
-PyYAML==6.0.5
+onnxruntime==1.30.0
+websockets==17.1
+PyYAML==6.0.3
 rfc8785==0.1.4

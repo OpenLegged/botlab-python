@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -19,7 +20,14 @@ from botlab._project import (
     python_release_project_digest,
     validate_compiled_plan,
 )
-from botlab._release import create_release_package
+from botlab._release import (
+    COMPILED_PLAN_ENTRY,
+    WORKSPACE_ARCHIVE_MANIFEST,
+    create_project_archive,
+    create_release_zip,
+)
+from botlab._site import read_project_archive
+from tests.conftest import unpack_project_archive
 
 # Packaging validates model bytes when the optional `onnx` dependency is
 # installed, so fixtures must be a real (minimal) model, not placeholder bytes.
@@ -155,35 +163,75 @@ def test_digest_matches_js_stringify():
     assert digest == hashlib.sha256(expected_js.encode("utf-8")).hexdigest()
 
 
-def test_create_release_package_roundtrip(project_dir: Path):
+def test_create_project_archive_roundtrip(project_dir: Path):
     project = load_project(project_dir)
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    names = archive.namelist()
-    assert "release.json" in names
-    assert "project/main.py" in names
-    assert "project/controller.py" in names
-    assert "project/robot.preset.yaml" in names
-    assert "assets/models/policy.onnx" in names if False else True
-    config = json.loads(archive.read("release.json"))
-    assert config["format"] == "botlab-release"
-    assert config["version"] == 3
-    assert config["runtime"] == "python"
-    assert config["project"]["assetBase"] == "project"
-    assert "assets/robot/scene.xml" in config["project"]["assetPaths"]
-    compiled = config["project"]["compiledController"]
-    assert compiled["kind"] == "policy-controller-plan"
-    assert compiled["runtime"]["abi"] == 1
-    # the ONNX model travels in assets/
-    assert any(a["name"] == "policy.onnx" for a in config["assets"])
-    # the robot XML stays project-relative (resolved via /project/)
-    robot = next(r for r in config["project"]["manifest"]["resources"] if r["kind"] == "robot")
-    assert robot["source"] == "assets/robot/scene.xml"
-    # every packaged asset entry is present in the archive with a good digest
-    for asset in config["assets"]:
-        data = archive.read(asset["path"])
-        assert hashlib.sha256(data).hexdigest() == asset["integrity"]["digest"]
-        assert asset["integrity"]["byteLength"] == len(data)
+    package = create_project_archive(project)
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        # The container manifest first, then the sorted sources, then the sorted assets.
+        assert archive.namelist() == [
+            WORKSPACE_ARCHIVE_MANIFEST,
+            *sorted(project.files),
+            "assets/models/policy.onnx",
+            "assets/robot/scene.xml",
+        ]
+        assert archive.testzip() is None
+    release = unpack_project_archive(package)
+    assert release["compiled"] is None
+
+    # botlab-project v1 (the editor's own container): text entries are exactly the
+    # project's text files; assets/ holds the declared resources at their
+    # project-relative paths, source === path, each listed once under its resource.
+    workspace = release["workspace"]
+    assert (workspace["format"], workspace["version"]) == ("botlab-project", 1)
+    assert set(workspace) == {"format", "version", "files", "assets", "assetBase", "assetPaths"}
+    entries = release["entries"]
+    assert set(entries) == {WORKSPACE_ARCHIVE_MANIFEST, *project.files, "assets/robot/scene.xml", "assets/models/policy.onnx"}
+    for path, text in project.files.items():
+        assert entries[path].decode("utf-8") == text
+    assert entries["assets/models/policy.onnx"] == IDENTITY_ONNX
+    assert {asset["path"] for asset in workspace["assets"]} == {"assets/robot/scene.xml", "assets/models/policy.onnx"}
+    model = next(asset for asset in workspace["assets"] if asset["role"] == "model")
+    assert model == {
+        "resourceId": "assets/models/policy.onnx",
+        "source": "assets/models/policy.onnx",
+        "path": "assets/models/policy.onnx",
+        "name": "policy.onnx",
+        "mimeType": "application/octet-stream",
+        "role": "model",
+    }
+    # The package alone is not a release: the site's reader wants the plan too.
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
+
+
+def test_create_release_zip_roundtrip(project_dir: Path):
+    """release.zip = the project archive + its compiled.json: the plan and the
+    manifest it was compiled from, pinned to those sources by projectDigest. No
+    revision: an archive cannot carry its own digest."""
+    project = load_project(project_dir)
+    release = create_release_zip(load_project(project_dir))
+    with zipfile.ZipFile(io.BytesIO(release)) as archive:
+        # compiled.json sits right after the container manifest, before the sorted sources.
+        assert archive.namelist()[:2] == [WORKSPACE_ARCHIVE_MANIFEST, COMPILED_PLAN_ENTRY]
+        assert archive.testzip() is None
+    shipped = unpack_project_archive(release)
+    package = unpack_project_archive(create_project_archive(project))
+    assert {name: data for name, data in shipped["entries"].items() if name != COMPILED_PLAN_ENTRY} == (
+        package["entries"]
+    )
+
+    compiled = shipped["compiled"]
+    assert set(compiled) == {"manifest", "compiledController"}
+    assert compiled["manifest"] == project.manifest
+    controller = compiled["compiledController"]
+    assert set(controller) == {"kind", "version", "runtime", "projectDigest", "plan"}
+    assert controller["kind"] == "policy-controller-plan"
+    assert controller["version"] == 1
+    assert controller["runtime"]["abi"] == 1
+    assert controller["projectDigest"] == project.project_digest
+    assert controller["plan"] == project.compiled_plan
+    # The same bytes pass the standalone site's reader.
+    assert read_project_archive(release)["config"]["project"]["compiledController"] == controller
 
 
 def test_validate_compiled_plan_rejects_unknown_nodes():
@@ -216,40 +264,61 @@ def test_validate_compiled_plan_requires_single_action_hook():
         validate_compiled_plan(plan, manifest)
 
 
-def test_modify_hook_project_travels_as_sources(tmp_path: Path):
-    """modify=... projects ship without compiledController (Pyodide runtime)."""
-    (tmp_path / "controller.py").write_text(
-        CONTROLLER.replace(
-            "action = actor(observation).action()",
-            "def soften(action, frame):\n"
-            "        return [value * 0.5 for value in action]\n"
-            "    action = actor(observation).action(modify=soften)",
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "main.py").write_text(MAIN, encoding="utf-8")
-    (tmp_path / "robot.preset.yaml").write_text(PRESET, encoding="utf-8")
-    robot_dir = tmp_path / "assets" / "robot"
-    robot_dir.mkdir(parents=True)
-    (robot_dir / "scene.xml").write_text("<mujoco/>", encoding="utf-8")
-    model_dir = tmp_path / "assets" / "models"
-    model_dir.mkdir(parents=True)
-    (model_dir / "policy.onnx").write_bytes(IDENTITY_ONNX)
-
-    project = load_project(tmp_path)
+def test_modify_hook_project_archives_without_a_compiled_plan(modify_project_dir: Path):
+    """modify=... keeps the project in Python (the editor runs it in Pyodide,
+    `botlab run --native` locally). Publishing must not depend on compiling:
+    the archive is written for workspace import without compiled.json, and the
+    standalone site reader refuses it by name."""
+    project = load_project(modify_project_dir)
     assert project.plan_has_modifier is True
     assert project.compiled_plan is None
-    # manifest + sources still travel (the embed runtime runs main.py itself)
     assert project.manifest["project"]["name"] == "Test Duck"
     assert "controller.py" in project.files
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    config = json.loads(archive.read("release.json"))
-    assert "compiledController" not in config["project"]
-    assert "project/controller.py" in archive.namelist()
-    # digest still covers manifest + sources
-    assert config["project"]["projectDigest"] == project.project_digest
+    package = create_project_archive(project)
+    assert package == create_project_archive(project)
+    release = unpack_project_archive(package)
+    assert release["compiled"] is None
+    assert COMPILED_PLAN_ENTRY not in release["entries"]
+    assert "modify=soften" in release["entries"]["controller.py"].decode("utf-8")
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
+
+
+def test_root_compiled_json_is_not_a_source_file(project_dir: Path):
+    """``compiled.json`` is the release.zip's root entry, not source: unpacking a
+    site's release.zip into the project and building again must yield the same
+    files, digest and package."""
+    before = load_project(project_dir)
+    (project_dir / "compiled.json").write_text('{"manifest": {}, "compiledController": {}}', encoding="utf-8")
+    (project_dir / "project.botlab.zip").write_bytes(b"stale archive")
+    (project_dir / "release.zip").write_bytes(b"stale site")
+    after = load_project(project_dir)
+    assert "compiled.json" not in after.files
+    assert after.files == before.files
+    assert after.project_digest == before.project_digest
+    assert create_project_archive(after) == create_project_archive(before)
+    assert create_release_zip(after) == create_release_zip(before)
+
+
+def test_custom_controller_project_archives_without_a_compiled_plan(custom_controller_project_dir: Path):
+    """A custom Controller runs entirely in Python (editor Pyodide, `botlab run
+    --native` / `--headless` locally). Loading does not refuse it: like modify=...,
+    the archive is written for workspace import without compiled.json, and the
+    standalone site reader refuses it by name."""
+    project = load_project(custom_controller_project_dir)
+    assert project.has_custom_controller is True
+    assert project.plan_has_modifier is False
+    assert project.compiled_plan is None
+    assert project.manifest["project"]["name"] == "Test Duck"
+
+    package = create_project_archive(project)
+    release = unpack_project_archive(package)
+    assert release["compiled"] is None
+    assert COMPILED_PLAN_ENTRY not in release["entries"]
+    assert "class Hold(Controller)" in release["entries"]["controller.py"].decode("utf-8")
+    with pytest.raises(BotLabError, match="carries no compiled plan"):
+        read_project_archive(package)
 
 
 def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
@@ -262,7 +331,7 @@ def test_named_robot_sensor_identity_is_not_an_asset_path(project_dir):
     assert loaded.compiled_plan['robot'] == 'G1'
     assert 'G1' not in loaded.asset_paths
     assert 'assets/robot/scene.xml' in loaded.asset_paths
-    create_release_package(loaded)
+    create_project_archive(loaded)
 
 
 def test_sensor_requires_robot_reference(project_dir):
@@ -384,11 +453,10 @@ def test_nested_config_project_reads_yaml_declarations(nested_config_project: Pa
     }
     assert "assets/robot/scene.xml" in project.asset_paths
 
-    package = create_release_package(project)
-    archive = zipfile.ZipFile(io.BytesIO(package))
-    names = archive.namelist()
-    assert "project/config/runtime.yaml" in names
-    assert "project/config/parameters.yaml" in names
+    # config/*.yaml travel as text entries under their own project path
+    release = unpack_project_archive(create_project_archive(project))
+    assert release["entries"]["config/runtime.yaml"] == RUNTIME_YAML.encode("utf-8")
+    assert release["entries"]["config/parameters.yaml"] == PARAMETERS_YAML.encode("utf-8")
 
 
 def test_nested_python_package_is_collected_and_evicted(tmp_path: Path):
@@ -424,18 +492,93 @@ def test_nested_python_package_is_collected_and_evicted(tmp_path: Path):
     assert "helpers.math" not in sys.modules
 
 
-def test_walk_skips_dot_entries_written_between_builds(nested_config_project: Path):
+def test_walk_skips_entries_written_between_builds(nested_config_project: Path):
     first = load_project(nested_config_project)
-    # the CLI writes .botlab/project.json (project identity) into a project
-    # after the first build, and macOS drops .DS_Store anywhere — neither may
-    # change the collected file set or the digest
-    identity = nested_config_project / ".botlab"
-    identity.mkdir()
-    (identity / "project.json").write_text('{"id": "abc"}\n', encoding="utf-8")
+    # older CLI versions left .botlab/project.json in a project, a built folder
+    # carries project.botlab.zip / an unpacked botlab.project.json, macOS
+    # drops .DS_Store anywhere, and a native run leaves MuJoCo's own log in the
+    # project directory — none of them may change the collected file set
+    # or the digest
+    legacy_identity = nested_config_project / ".botlab"
+    legacy_identity.mkdir()
+    (legacy_identity / "project.json").write_text('{"id": "abc"}\n', encoding="utf-8")
     (nested_config_project / ".DS_Store").write_bytes(b"\x00\x01")
+    (nested_config_project / "project.botlab.zip").write_bytes(b"PK\x05\x06")
+    (nested_config_project / "botlab.project.json").write_text('{"format": "botlab-project"}\n', encoding="utf-8")
+    (nested_config_project / "MUJOCO_LOG.TXT").write_text("WARNING: Nan in QACC\n", encoding="utf-8")
     second = load_project(nested_config_project)
     assert second.files == first.files
     assert second.project_digest == first.project_digest
+
+
+def test_walk_skips_ignored_directories_at_any_depth_and_the_template_manifest(
+    nested_config_project: Path,
+):
+    # The editor's ignoredDirectories, mirrored: wherever they appear in the
+    # tree these directories are not project content (editor workspaceFiles.ts);
+    # the template registry's root manifest.json is platform metadata. Other
+    # dot-leading directories (.github/) are project content like any other.
+    for relative in ("tmp/notes.md", "config/node_modules/x/README.md", "config/.svn/entries.txt"):
+        path = nested_config_project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("scratch\n", encoding="utf-8")
+    (nested_config_project / ".venv/bin").mkdir(parents=True)
+    (nested_config_project / ".venv/bin/python").write_bytes(b"\x00binary")
+    (nested_config_project / "manifest.json").write_text('{"id": "template"}\n', encoding="utf-8")
+    (nested_config_project / "config/manifest.json").write_text('{"kept": true}\n', encoding="utf-8")
+    loaded = load_project(nested_config_project)
+    assert "config/manifest.json" in loaded.files
+    assert not {"tmp/notes.md", "config/node_modules/x/README.md", "config/.svn/entries.txt", "manifest.json"} & set(loaded.files)
+
+
+def test_walk_refuses_files_outside_assets_that_are_not_project_text(nested_config_project: Path):
+    # The package is the project's file tree: a binary outside assets/ cannot
+    # travel (the archive classifies by prefix) and is refused, as the editor
+    # refuses it when a folder is opened — never dropped silently.
+    (nested_config_project / "docs").mkdir()
+    (nested_config_project / "docs/figure.png").write_bytes(b"\x89PNG")
+    with pytest.raises(BotLabError, match=r"Unsupported project files outside assets/: docs/figure.png"):
+        load_project(nested_config_project)
+
+
+def test_project_identity_is_minted_once_in_the_editor_file_format(nested_config_project: Path):
+    from botlab._project import (
+        PROJECT_IDENTITY_FILE,
+        ensure_project_identity,
+        read_project_identity,
+    )
+
+    assert read_project_identity(nested_config_project) is None
+    identity = ensure_project_identity(nested_config_project)
+    assert re.fullmatch(r"[0-9a-f-]{36}", identity)
+    assert (nested_config_project / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8") == (
+        '{\n  "id": "' + identity + '"\n}\n'
+    )
+    assert ensure_project_identity(nested_config_project) == identity
+    # The identity file is project text: it travels in files like the editor's.
+    assert load_project(nested_config_project).files[PROJECT_IDENTITY_FILE] == json.dumps({"id": identity}, indent=2) + "\n"
+    (nested_config_project / PROJECT_IDENTITY_FILE).write_text('{"id": "not an id"}\n', encoding="utf-8")
+    with pytest.raises(BotLabError, match="preserve or repair the project identity"):
+        read_project_identity(nested_config_project)
+
+
+def test_walk_keeps_dot_leading_project_text_and_skips_os_junk_by_name(nested_config_project: Path):
+    # .gitignore / .env are project text and travel in files; OS junk is skipped by
+    # explicit name, not by a dot-prefix guess; only the ignoredDirectories
+    # (.git/, .botlab/, …) stay out of a release — .github/ is project content.
+    (nested_config_project / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (nested_config_project / ".env").write_text("API_KEY=\n", encoding="utf-8")
+    (nested_config_project / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
+    (nested_config_project / "desktop.ini").write_text("[.ShellClassInfo]\n", encoding="utf-8")
+    (nested_config_project / "._main.py").write_bytes(b"\x00\x05\x16\x07")
+    workflows = nested_config_project / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+    loaded = load_project(nested_config_project)
+    assert loaded.files[".gitignore"] == "node_modules/\n"
+    assert loaded.files[".env"] == "API_KEY=\n"
+    assert loaded.files[".github/workflows/ci.yml"] == "name: ci\n"
+    assert not {"Thumbs.db", "desktop.ini", "._main.py"} & set(loaded.files)
 
 
 def test_is_project_text_file_mirrors_editor_paths():
@@ -453,6 +596,17 @@ def test_is_project_text_file_mirrors_editor_paths():
         "notes/说明.md",
         # 根级 scene.xml 在编辑器侧也是文本文件（xml 在扩展名白名单里）
         "scene.xml",
+        # 无扩展名的惯用文本：名字放行，内容在读取处判定（read_project_text）。
+        "LICENSE",
+        "NOTICE",
+        "docs/AUTHORS",
+        "Makefile",
+        # 前导点是装饰：.gitignore、.env 是带点的无扩展名，与编辑器 TEXT_FILE_NAME 的 \.? 同款。
+        ".gitignore",
+        ".env",
+        "docs/.editorconfig",
+        ".pre-commit-config.yaml",
+        "config/.runtime.yaml",
     ):
         assert is_project_text_file(relative), relative
     for relative in (
@@ -460,16 +614,70 @@ def test_is_project_text_file_mirrors_editor_paths():
         "assets/notes.md",
         "botlab/config.yaml",
         "pkg/botlab/helpers.py",
-        ".DS_Store",
-        "config/.hidden.yaml",
         "scene notes/x.md",
         "config/x.MD",
         "botlab.project.json",
         "/etc/passwd",
         "a/../b.yaml",
         "policy.onnx",
+        "README.v2",
+        "LICENSE.",
+        "..gitignore",
+        ".env.local",
+        # 系统垃圾按名字拒，不看扩展名（.ini 本来在名单里）。
+        ".DS_Store",
+        "config/.DS_Store",
+        "._main.py",
+        "Thumbs.db",
+        "desktop.ini",
     ):
         assert not is_project_text_file(relative), relative
+
+
+def test_is_project_junk_file_mirrors_editor_names():
+    from botlab._project import is_extensionless_text_file, is_project_junk_file
+
+    for relative in (
+        ".DS_Store",
+        "assets/.DS_Store",
+        "assets/._robot.stl",
+        "__MACOSX/._main.py",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert is_project_junk_file(relative), relative
+    # Dot-leading project text and dot-leading assets are not junk.
+    for relative in (".gitignore", ".env", "LICENSE", ".agents/commands/test.md", "assets/.hidden.png", "_notes.md"):
+        assert not is_project_junk_file(relative), relative
+    # Editor isExtensionlessTextPath, mirrored: the leading dot is decoration.
+    assert is_extensionless_text_file(".gitignore")
+    assert is_extensionless_text_file(".env")
+    assert not is_extensionless_text_file(".env.local")
+    assert not is_extensionless_text_file(".pre-commit-config.yaml")
+
+
+def test_read_project_text_decides_extensionless_files_by_content(tmp_path):
+    # Editor decodeExtensionlessProjectText, mirrored: NUL-free UTF-8 passes,
+    # UTF-16 (every byte valid UTF-8, NUL gives it away) and binary fail, empty is fine.
+    from botlab._project import read_project_text
+
+    def write(name: str, data: bytes) -> Path:
+        path = tmp_path / name
+        path.write_bytes(data)
+        return path
+
+    assert read_project_text("LICENSE", write("LICENSE", b"MIT License\n")) == "MIT License\n"
+    assert read_project_text("NOTICE", write("NOTICE", b"")) == ""
+    with pytest.raises(BotLabError, match="NOTICE.*no file extension"):
+        read_project_text("NOTICE", write("NOTICE", "MIT\n".encode("utf-16-le")))
+    with pytest.raises(BotLabError, match="LICENSE.*not UTF-8 text"):
+        read_project_text("LICENSE", write("LICENSE", b"\x89PNG\r\n\x1a\n"))
+    # Dot-leading names are extensionless with decoration: same content rule.
+    assert read_project_text(".gitignore", write(".gitignore", b"node_modules/\n")) == "node_modules/\n"
+    with pytest.raises(BotLabError, match="\\.env.*no file extension"):
+        read_project_text(".env", write(".env", "KEY=\n".encode("utf-16-le")))
+    # Names with an extension keep their existing behavior: UTF-8 is enforced, NUL is not re-checked.
+    assert read_project_text("README.md", write("README.md", b"a\0b")) == "a\0b"
 
 
 def test_project_digest_pinned_with_browser_publisher():
@@ -491,6 +699,22 @@ def test_project_digest_pinned_with_browser_publisher():
         "config/parameters.yaml": PARAMETERS_YAML,
     }
     assert python_release_project_digest(manifest, files) == PINNED_DIGEST_HEX
+
+
+def test_project_digest_matches_the_shared_vectors():
+    """The vectors BotLab's build-embed.test.mjs and pythonRelease.test.ts
+    replay (mirrored by scripts/sync_botlab_data.py): all three digest copies must
+    answer alike."""
+    vectors = json.loads(
+        (Path(__file__).resolve().parent / "fixtures" / "project-digest-vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(vectors["cases"]) >= 2
+    for vector in vectors["cases"]:
+        digest = python_release_project_digest(vector["manifest"], vector["files"])
+        assert digest == vector["digest"], vector["name"]
+    assert vectors["cases"][0]["digest"] == PINNED_DIGEST_HEX
 
 
 @pytest.mark.parametrize("path", [
@@ -526,11 +750,9 @@ def test_runtime_results_do_not_change_release_sources_or_digest(project_dir):
         assert loaded.files == original.files
         assert loaded.project_digest == original.project_digest
         assert loaded.compiled_plan == original.compiled_plan
-        with zipfile.ZipFile(io.BytesIO(create_release_package(loaded))) as archive:
-            assert not any(name.startswith("project/results/") for name in archive.namelist())
-            config = json.loads(archive.read("release.json"))
-            assert config["project"]["projectDigest"] == original.project_digest
-            assert config["project"]["compiledController"]["projectDigest"] == original.project_digest
+        release = unpack_project_archive(create_release_zip(loaded))
+        assert not any(name.startswith("results/") for name in release["entries"])
+        assert release["compiled"]["compiledController"]["projectDigest"] == original.project_digest
 
 
 @pytest.mark.parametrize(("path", "content"), [
@@ -551,8 +773,8 @@ def test_ordinary_or_invalid_result_json_remains_release_input(project_dir, path
     target.write_text(content)
     loaded = load_project(project_dir)
     assert loaded.files[path] == content
-    with zipfile.ZipFile(io.BytesIO(create_release_package(loaded))) as archive:
-        assert archive.read(f"project/{path}").decode() == content
+    release = unpack_project_archive(create_project_archive(loaded))
+    assert release["entries"][path] == content.encode("utf-8")
     target.write_text(content + "\n")
     assert load_project(project_dir).project_digest != loaded.project_digest
 

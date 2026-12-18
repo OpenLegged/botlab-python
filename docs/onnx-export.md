@@ -79,7 +79,7 @@
 
 ## 打包期校验
 
-`create_release_package`(即 `botlab build` / `botlab run`)在装了 `onnx` 包时对每个
+`create_project_archive`(即 `botlab build` / `botlab run`)在装了 `onnx` 包时对每个
 model 资产做三项检查,报错带修复建议:
 
 | 检查 | 报错关键词 |

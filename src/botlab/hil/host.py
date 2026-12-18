@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .._compat import zip
 from .protocol import (
     SHA256,
     UPGRADE_HINT,
@@ -939,3 +940,8 @@ class HilHost:
             self._drop()
             self.credentials.clear()
             self.credential_targets.clear()
+
+
+__all__ = [
+    "HilHost",
+]

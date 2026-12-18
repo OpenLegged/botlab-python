@@ -330,6 +330,10 @@ class DescriptorEngine:
             "policy": {"code": state.get("policy_state_code"), "name": state.get("policy_state"),
                        "steps": state.get("policy_state_steps")},
             "effective_parameters": dict(state.get("effective_parameters", {})),
+            # Declared scene bodies' world truth (declare_observation). The paired
+            # browser computes it and publishes it to privileged observers only;
+            # every other observer gets null, so null here means "not published".
+            "world_bodies": state.get("world_bodies"),
         }
 
 

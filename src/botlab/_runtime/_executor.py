@@ -11,9 +11,36 @@ the explicit error shapes. Differences are deliberate and documented:
 - processors are duck-typed (output_buffers / init / compute / reset? /
   dispose?) exactly like INodeProcessor;
 - stdlib only: buffers are opaque to the scheduler (processors own numpy).
+
+The schedule is bound once at compile: every step keeps its processor and the
+``(source processor, source slot, target slot)`` links to read inputs from.
+A processor may replace its output buffers, so each step still reads the
+current source slot instead of caching the buffer object.
+
+Plan execution kernels
+----------------------
+
+A kernel is an alternative executor of the built-in node types (typically
+native). Register one with :func:`register_plan_kernel`; every plan compiled
+afterwards is described (:mod:`botlab._runtime._plan_description`) and handed
+to it. A kernel that takes the plan returns a runner that ``step`` uses; one
+that declines — returns ``None`` or raises :class:`PlanKernelUnsupported` —
+leaves the plan to Python, and ``PlanExecutor.kernel`` says so with the
+reason. Nothing declines silently: a caller that needs a kernel reads
+``executor.kernel.accelerated`` and fails when it is False.
 """
 
 import re
+from contextlib import contextmanager
+from dataclasses import replace
+
+from .._compat import zip
+from ._plan_description import (
+    PLAN_DESCRIPTION_VERSION,
+    PlanDescription,
+    PlanLink,
+    describe_step,
+)
 
 SIGNAL_SEND_NODE_TYPE = "proc-signal-send"
 SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
@@ -91,7 +118,10 @@ def build_signal_label_virtual_edges(nodes, source):
     return virtual_edges
 
 
-def select_runtime_nodes(nodes, edges):
+def select_runtime_nodes(nodes, edges, observed_node_ids=()):
+    """Sinks and their upstream, plus every observed node (controller
+    ``metrics=`` reads): an observed node stays in the plan even when no sink
+    consumes it, like the browser engine's ``observedNodeIds``."""
     node_by_id = {node["id"]: node for node in nodes}
     incoming_sources = {}
     for edge in edges:
@@ -115,6 +145,10 @@ def select_runtime_nodes(nodes, edges):
     for node in nodes:
         if node["type"] in SINK_NODE_TYPES:
             visit(node["id"])
+    for node_id in observed_node_ids:
+        if node_id not in node_by_id:
+            raise ValueError(f'[SimulationEngine] Observed node "{node_id}" does not exist')
+        visit(node_id)
 
     return [node for node in nodes if node["id"] in active_ids]
 
@@ -157,16 +191,106 @@ def _output_execution_key(node_id, slot):
     return node_id if slot == 0 else f"{node_id}_out-{slot}"
 
 
+class PlanKernelUnsupported(Exception):
+    """A registered plan kernel cannot execute the description it was given.
+
+    ``reason`` is reported to the caller through ``PlanExecutor.kernel``:
+    an unsupported description version, an operation the kernel does not
+    implement, a parameter outside what it can take over."""
+
+
+class PlanKernel:
+    """The protocol of a plan execution kernel (duck-typed; not imported).
+
+    ``name`` identifies it in reports. ``compile(description)`` receives the
+    :class:`botlab._runtime._plan_description.PlanDescription` of a compiled
+    plan and returns a *runner* — an object whose ``run(frame,
+    execution_data)`` has the contract of ``PlanExecutor.step`` and whose
+    optional ``dispose()`` is called with the executor — or ``None`` to leave
+    this plan to Python. It raises :class:`PlanKernelUnsupported` to decline
+    with a reason. The kernel checks ``description.version`` first.
+
+    A runner reads inputs through the steps' ``links`` (the current source
+    buffers, every step) and writes through the processors' own output
+    buffers, so the rest of the runtime — observations filled into them,
+    outputs read from them, ``execution_data`` keys, ``reset()`` — sees the
+    same state as the Python executor. Before it relies on a step's
+    ``operation`` it rechecks ``step.still_described()`` and falls back to
+    ``step.run(inputs, frame)`` for a step that changed.
+    """
+
+
+_KERNEL = None
+
+
+def register_plan_kernel(kernel):
+    """Install the process-wide plan execution kernel (``None`` removes it).
+
+    Plans compiled from now on are handed to it; plans compiled before keep
+    running the way they were built. The kernel is checked: it must be
+    named and callable-compiling, so a broken registration fails here rather
+    than leaving every plan on Python without a word.
+    """
+    global _KERNEL
+    if kernel is not None:
+        if not isinstance(getattr(kernel, "name", None), str) or not kernel.name:
+            raise TypeError("[botlab] a plan kernel needs a non-empty 'name'")
+        if not callable(getattr(kernel, "compile", None)):
+            raise TypeError("[botlab] a plan kernel needs a callable 'compile(description)'")
+    _KERNEL = kernel
+
+
+def registered_plan_kernel():
+    """The kernel registered with :func:`register_plan_kernel`, or None."""
+    return _KERNEL
+
+
+class KernelBinding:
+    """How a plan is executed: by the registered kernel, or by Python with
+    the reason the kernel did not take it."""
+
+    def __init__(self, accelerated, reason, description, kernel=None):
+        self.accelerated = accelerated
+        self.reason = reason
+        self.description = description
+        self.kernel = kernel
+
+    def __repr__(self):
+        state = "kernel" if self.accelerated else "python"
+        return f"<KernelBinding {state} reason={self.reason!r}>"
+
+
+def _describe_schedule(steps):
+    """Describe ``(node_id, kind, processor, links, inputs)`` steps, links
+    pointing at the description of the step they read from."""
+    described = [
+        describe_step(index, node_id, kind, processor, (), len(inputs))
+        for index, (node_id, kind, processor, _links, inputs) in enumerate(steps)
+    ]
+    by_processor = {id(step.processor): step for step in described}
+    return tuple(
+        replace(step, links=tuple(
+            PlanLink(by_processor[id(source)], source_slot, target_slot)
+            for source, source_slot, target_slot in links
+        ))
+        for step, (_node_id, _kind, _processor, links, _inputs) in zip(described, steps, strict=True)
+    )
+
+
 class PlanExecutor:
     """Compiles a plan once and executes it across control steps."""
 
     def __init__(self, registry):
         self._registry = registry
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        # ``(node_id, kind, processor, links, inputs)`` in execution order;
+        # ``links`` are ``(source processor, source slot, target slot)``.
+        self._steps = ()
+        # The description of every step, made once at compile.
+        self._descriptions = ()
+        self._kernel_plan = None
+        self._kernel_binding = KernelBinding(False, "plan not compiled yet", None)
         self._id_to_index = {}
-        self._frame = None
         self._observation_bindings = []
 
     @property
@@ -174,9 +298,51 @@ class PlanExecutor:
         """Mirror of the engine's observation bindings (fill each step)."""
         return self._observation_bindings
 
-    def compile(self, nodes, edges):
+    @property
+    def kernel(self):
+        """The :class:`KernelBinding` of this plan: whether the registered
+        kernel executes it, and if not, why."""
+        return self._kernel_binding
+
+    @property
+    def description(self):
+        """The :class:`PlanDescription` of the schedule that runs now (the
+        whole plan, or the reduced one inside ``available_metrics``)."""
+        if not self._descriptions:
+            return PlanDescription(PLAN_DESCRIPTION_VERSION, ())
+        described = {id(step.processor): step for step in self._descriptions}
+        return PlanDescription(
+            PLAN_DESCRIPTION_VERSION,
+            tuple(described[id(step[2])] for step in self._steps),
+        )
+
+    def _bind_kernel(self):
+        """Hand the schedule that runs now to the registered kernel."""
+        kernel = registered_plan_kernel()
+        self._kernel_plan = None
+        if kernel is None:
+            self._kernel_binding = KernelBinding(False, "no plan kernel registered", None)
+            return
+        description = self.description
+        try:
+            runner = kernel.compile(description)
+        except PlanKernelUnsupported as error:
+            self._kernel_binding = KernelBinding(False, f"{kernel.name}: {error}", description)
+            return
+        if runner is None:
+            self._kernel_binding = KernelBinding(False, f"{kernel.name} declined the plan", description)
+            return
+        if not callable(getattr(runner, "run", None)):
+            raise TypeError(
+                f"[botlab] plan kernel {kernel.name!r} returned a runner without a callable run()"
+            )
+        self._kernel_plan = runner
+        self._kernel_binding = KernelBinding(True, None, description, kernel.name)
+
+    def compile(self, nodes, edges, observed_node_ids=()):
+        steps = []
         runtime_edges = edges + build_signal_label_virtual_edges(nodes, "runtime plan")
-        active_nodes = select_runtime_nodes(nodes, runtime_edges)
+        active_nodes = select_runtime_nodes(nodes, runtime_edges, observed_node_ids)
         active_ids = {node["id"] for node in active_nodes}
         active_edges = [
             edge
@@ -248,7 +414,9 @@ class PlanExecutor:
                         input_segments[target_slot] = segments[source_slot]
                     else:
                         input_segments[target_slot] = [len(source_output)]
-                    node_links.append((source_index, source_slot, target_slot))
+                    # Links keep the processor itself, so a replaced output
+                    # buffer list is read from the current source slot.
+                    node_links.append((source_processor, source_slot, target_slot))
 
                 processor = processor_class()
                 self._compiled_nodes.append(
@@ -278,8 +446,13 @@ class PlanExecutor:
                         }
                     )
 
-                self._links.append(node_links)
-                self._step_input_buffers.append([None] * (max_target_slot + 1))
+                steps.append((node_id, node["type"], processor, tuple(node_links),
+                              [None] * (max_target_slot + 1)))
+            # An in-flight call owns this schedule even if a callback disposes
+            # the executor. Only the input lists and processor state can change.
+            self._steps = tuple(steps)
+            self._descriptions = _describe_schedule(self._steps)
+            self._bind_kernel()
         except Exception:
             try:
                 self.dispose()
@@ -296,6 +469,50 @@ class PlanExecutor:
             return None
         return self._compiled_nodes[index]["processor"]
 
+    @contextmanager
+    def available_metrics(self, unavailable, metrics):
+        """Omit optional branches that depend on unavailable observations.
+
+        An external driver that cannot supply every observation source
+        (``unavailable``: the node ids it lacks) still runs the plan: a metric
+        whose input is missing, or downstream of something missing, is left
+        out, while every sink and the feedback action stay. ``metrics`` are the
+        processors the controller's ``metrics=`` read; the context yields the
+        ids of the processors that remain in the schedule, so the caller keeps
+        exactly those metric bindings. Nothing else changes: step() runs the
+        reduced schedule and the observation bindings shrink to match.
+        """
+        # Links contain processor references, including virtual signal edges.
+        # Walk downstream once to identify metrics with unavailable inputs.
+        blocked = set()
+        for node_id, _kind, processor, links, _inputs in self._steps:
+            if node_id in unavailable or any(id(source) in blocked for source, _, _ in links):
+                blocked.add(id(processor))
+        needed = {id(processor) for processor in metrics} - blocked
+        # Retain exactly the upstream closure of the remaining roots.
+        for _node_id, kind, processor, links, _inputs in reversed(self._steps):
+            if kind in SINK_NODE_TYPES or kind == "proc-action-hook" or id(processor) in needed:
+                needed.add(id(processor))
+                needed.update(id(source) for source, _, _ in links)
+        if len(needed) == len(self._steps):
+            yield needed
+            return
+
+        saved = (self._steps, self._observation_bindings,
+                 self._kernel_plan, self._kernel_binding)
+        self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
+        self._observation_bindings = [
+            b for b in self._observation_bindings if id(b["processor"]) in needed
+        ]
+        try:
+            # The reduced schedule is described and bound again: a kernel's
+            # plan covers exactly the steps that run.
+            self._bind_kernel()
+            yield needed
+        finally:
+            (self._steps, self._observation_bindings,
+             self._kernel_plan, self._kernel_binding) = saved
+
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.
 
@@ -303,45 +520,28 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
-        self._frame = frame
-        for index, compiled in enumerate(self._compiled_nodes):
-            node_links = self._links[index]
-            inputs = self._step_input_buffers[index]
-
-            if node_links:
-                for source_index, source_slot, target_slot in node_links:
-                    source_buffer = self._compiled_nodes[source_index]["processor"].output_buffers[
-                        source_slot
-                    ]
-                    inputs[target_slot] = source_buffer
-                    if execution_data is not None:
-                        node_id = compiled["id"]
-                        execution_data[f"{node_id}_in-{target_slot}"] = source_buffer
-                        if target_slot == 0:
-                            execution_data[f"{node_id}_in"] = source_buffer
-                self._compute(compiled, inputs)
-            else:
-                self._compute(compiled, [])
-
+        if self._kernel_plan is not None:
+            return self._kernel_plan.run(frame, execution_data)
+        for node_id, kind, processor, links, inputs in self._steps:
+            if not links:
+                inputs = []
+            for source, source_slot, target_slot in links:
+                buffer = source.output_buffers[source_slot]
+                inputs[target_slot] = buffer
+                if execution_data is not None:
+                    execution_data[f"{node_id}_in-{target_slot}"] = buffer
+                    if target_slot == 0:
+                        execution_data[f"{node_id}_in"] = buffer
+            try:
+                if frame is not None and getattr(processor, "uses_frame", False):
+                    processor.compute(inputs, frame)
+                else:
+                    processor.compute(inputs)
+            except Exception as error:
+                raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
             if execution_data is not None:
-                outputs = compiled["processor"].output_buffers
-                for slot in range(len(outputs)):
-                    execution_data[
-                        _output_execution_key(compiled["id"], slot)
-                    ] = outputs[slot]
-        self._frame = None
-
-    def _compute(self, compiled, inputs):
-        processor = compiled["processor"]
-        try:
-            if self._frame is not None and getattr(processor, "uses_frame", False):
-                processor.compute(inputs, self._frame)
-            else:
-                processor.compute(inputs)
-        except Exception as error:
-            raise ValueError(
-                f"Node {compiled['id']} ({compiled['type']}) compute failed: {error}"
-            ) from error
+                for slot, output in enumerate(processor.output_buffers):
+                    execution_data[_output_execution_key(node_id, slot)] = output
 
     def reset(self):
         for compiled in self._compiled_nodes:
@@ -359,9 +559,18 @@ class PlanExecutor:
                 except Exception as error:
                     errors.append(error)
 
+        runner, self._kernel_plan = self._kernel_plan, None
+        if runner is not None:
+            dispose = getattr(runner, "dispose", None)
+            if dispose is not None:
+                try:
+                    dispose()
+                except Exception as error:
+                    errors.append(error)
         self._compiled_nodes = []
-        self._links = []
-        self._step_input_buffers = []
+        self._steps = ()
+        self._descriptions = ()
+        self._kernel_binding = KernelBinding(False, "plan disposed", None)
         self._id_to_index = {}
         self._observation_bindings = []
 

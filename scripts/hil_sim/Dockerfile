@@ -6,8 +6,9 @@
 # approximation (see README.md).
 FROM python:3.11-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server iproute2 iputils-ping procps \
+    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iputils-ping procps libgomp1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
     && mkdir -p /run/sshd
 COPY requirements-board.txt /tmp/hil-sim-requirements.txt
 RUN pip install --no-cache-dir -r /tmp/hil-sim-requirements.txt

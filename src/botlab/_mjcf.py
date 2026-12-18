@@ -2,14 +2,41 @@
 from __future__ import annotations
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ._host import BotLabError
+from ._compat import is_relative_to
+from ._errors import BotLabError
+
+_COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
+
+
+def _parse_mjcf(text, path):
+    """ElementTree parse with MuJoCo's one known leniency around comments.
+
+    XML 1.0 forbids ``--`` inside a comment; MuJoCo's parser accepts it, so a
+    strict parse rejects assets MuJoCo loads (a shipped scene's comment ends in
+    ``--``). Only that case is retried, with the double hyphens inside comments
+    spaced apart. Any other malformed document still fails with ElementTree's
+    error, and nothing downstream reads comment text.
+    """
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError as error:
+        relaxed = _COMMENT.sub(
+            lambda match: "<!--" + match.group(1).replace("--", "- -") + "-->", text
+        )
+        try:
+            if relaxed == text:
+                raise ValueError("no comment to relax")
+            return ET.fromstring(relaxed)
+        except (ET.ParseError, ValueError):
+            raise BotLabError(f'Invalid MJCF XML "{path}": {error}') from error
 
 
 def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
-                      entry_transform=None, _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
+                      entry_transform=None, model_transform=None, _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
     """Collect includes and file assets without walking unrelated directories.
 
     Include lookup follows MuJoCo: main XML directory first, then the including
@@ -27,8 +54,8 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
 
     def checked(path: Path) -> Path:
         path = Path(os.path.abspath(path))
-        if root is not None and (not path.is_relative_to(root.resolve())
-                                 or not path.resolve().is_relative_to(root.resolve())):
+        if root is not None and (not is_relative_to(path, root.resolve())
+                                 or not is_relative_to(path.resolve(), root.resolve())):
             raise BotLabError(f'MJCF dependency escapes the project: "{path}"')
         if not path.is_file():
             raise BotLabError(f'MJCF dependency does not exist: "{path}"')
@@ -45,10 +72,7 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
             text = transform(text)
         if path == source and entry_transform is not None:
             text = entry_transform(text)
-        try:
-            document = ET.fromstring(text)
-        except ET.ParseError as error:
-            raise BotLabError(f'Invalid MJCF XML "{path}": {error}') from error
+        document = _parse_mjcf(text, path)
         documents[path] = document
         for element in document.iter():
             if element.tag == "include":
@@ -70,6 +94,9 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
                 elements.append(element)
 
     visit(source, ())
+    if model_transform is not None:
+        # Includes share a model's namespace. Attached models have their own.
+        model_transform(documents.values())
     for element in elements:
         if element.tag not in {"mesh", "texture", "hfield", "skin", "model", "flexcomp"}:
             continue
@@ -93,7 +120,7 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
             if element.tag == "model":
                 # Attached MJCF models have their own compiler/include scope.
                 nested, nested_assets = mjcf_dependencies(
-                    candidate, root=root, transform=transform,
+                    candidate, root=root, transform=transform, model_transform=model_transform,
                     _model_stack=(*_model_stack, source.resolve()),
                 )
                 documents.update(nested)

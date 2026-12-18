@@ -2,7 +2,7 @@
 import re
 
 _TELEMETRY_KEYS = ("baseSpeed", "targetSpeed", "roll", "pitch", "yaw", "torquePeak", "freqHz", "realtimeFactor", "distance", "trackingError")
-_RUNTIME_KEYS = ("controlFrequency", "physicsFrequency", "realtimeFactor", "controlP95", "deadlineMiss", "fps", "gpuFrameLoadPct")
+_RUNTIME_KEYS = ("controlFrequency", "physicsFrequency", "realtimeFactor", "controlP95", "deadlineMiss", "loopDeadlineMiss", "fps", "gpuFrameLoadPct", "targetControlHz", "computeMs", "loopMs", "inferenceCalls", "inferenceMs", "receiptMs", "overheadMs")
 _TILE_IDS = ("view:attitude", "view:actuatorForces", "status:inferenceProvider")
 _ARRAY_SOURCES = ("qpos", "qvel", "ctrl", "sensordata", "refq", "errq")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")

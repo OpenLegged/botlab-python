@@ -6,11 +6,15 @@ scene-robot / scene-terrain / out-scope / out-logger / proc-pd /
 proc-motion-reference / proc-motion-sample.
 """
 
+import math
 import unittest
 
 import numpy as np  # noqa: E402
 
-from botlab._runtime._processors import _output  # noqa: E402
+from botlab._runtime._processors import (
+    _motion_reference,  # noqa: E402
+    _output,  # noqa: E402
+)
 
 TOLERANCE = {"rtol": 1e-6, "atol": 1e-6}
 
@@ -569,6 +573,63 @@ class PDProcessorPositionTest(unittest.TestCase):
         self.assertIn("Missing required inputs for position PD", str(ctx.exception))
 
 
+class DynamicPdProcessorTest(unittest.TestCase):
+    """``kpsInputSlot`` / ``kdsInputSlot``: gains that arrive as inputs each step
+    (PolicyController(robot, kp=Signal, kd=Signal)), ported from BotLab's
+    runtime_tests/test_dynamic_pd.py."""
+
+    def setUp(self):
+        self.config = dict(pdType="position", kps=[10, 20], kds=[1, 2],
+                           effortLimit=[100, 100], kpsInputSlot=3, kdsInputSlot=4)
+        self.processor = _output.PDProcessor()
+        self.processor.init(self.config, [2, 2, 2, 2, 2])
+        self.inputs = [f32([1, 2]), f32([0, 0]), f32([1, 1]), f32([30, 40]), f32([3, 4])]
+
+    def test_updates_native_torque_and_owned_substep_gain_views(self):
+        before = self.processor.get_substep_pd()
+        self.processor.compute(self.inputs)
+        np.testing.assert_array_equal(self.processor.output_buffers[0], [27, 76])
+        first = self.processor.get_substep_pd()
+        self.assertIs(before["kps"], first["kps"])
+        self.assertIs(before["kds"], first["kds"])
+        self.assertIsNot(first["kps"], self.inputs[3])
+        self.inputs[3][:] = 0
+        self.inputs[4][:] = 1
+        np.testing.assert_array_equal(first["kps"], [30, 40])
+        self.processor.compute(self.inputs)
+        np.testing.assert_array_equal(self.processor.output_buffers[0], [-1, -1])
+        self.assertIs(first["kps"], self.processor.get_substep_pd()["kps"])
+        np.testing.assert_array_equal(first["kps"], [0, 0])
+
+    def test_invalid_gain_is_rejected_before_either_gain_changes(self):
+        for bad in [-1, np.nan, np.inf]:
+            with self.subTest(bad=bad):
+                self.inputs[4][1] = bad
+                with self.assertRaisesRegex(ValueError, r"kds input\[1\] must be finite and >= 0"):
+                    self.processor.compute(self.inputs)
+                np.testing.assert_array_equal(self.processor.get_substep_pd()["kps"], [10, 20])
+                np.testing.assert_array_equal(self.processor.get_substep_pd()["kds"], [1, 2])
+
+    def test_rejects_disconnected_or_wrong_dimension_gain_inputs(self):
+        for slot in [None, 0, 2, 3.5, "3", 6]:
+            with self.subTest(slot=slot):
+                with self.assertRaisesRegex(ValueError, "kpsInputSlot"):
+                    _output.PDProcessor().init(
+                        dict(self.config, kpsInputSlot=slot), [2, 2, 2, 2, 2]
+                    )
+        with self.assertRaisesRegex(ValueError, "exactly 2"):
+            _output.PDProcessor().init(self.config, [2, 2, 2, 1, 2])
+        with self.assertRaisesRegex(ValueError, "Missing kds input"):
+            self.processor.compute(self.inputs[:4])
+        self.inputs[3] = f32([1])
+        with self.assertRaisesRegex(ValueError, "kps input must contain exactly 2"):
+            self.processor.compute(self.inputs)
+        with self.assertRaisesRegex(ValueError, "must be distinct"):
+            _output.PDProcessor().init(
+                dict(self.config, kdsInputSlot=3), [2, 2, 2, 2, 2]
+            )
+
+
 class PDProcessorValidationTest(unittest.TestCase):
     def dims(self):
         return [1, 1, 1]
@@ -746,7 +807,7 @@ class MotionReferenceProcessorTest(unittest.TestCase):
 
         processor.compute([])
         output = processor.output_buffers[0]
-        self.assertEqual(len(output), _output.MOTION_REFERENCE_DIM)
+        self.assertEqual(len(output), _motion_reference.MOTION_REFERENCE_DIM)
         np.testing.assert_allclose(
             output[0:29], 100.0 + np.arange(29), **TOLERANCE
         )
@@ -1007,6 +1068,113 @@ class MotionSampleProcessorTest(unittest.TestCase):
         self.assertIn(
             "body quaternion 0 must have a non-zero finite norm", str(ctx.exception)
         )
+
+    @staticmethod
+    def _frames_at(data, loop, time_value):
+        """``(first, second, blend, nearest)`` frame indexes for one sample."""
+        fps, frames = data["fps"], data["frame_count"]
+        if loop:
+            period = frames / fps
+            coordinate = ((time_value % period) + period) % period * fps
+        else:
+            coordinate = min(max(time_value * fps, 0.0), frames - 1)
+        first = math.floor(coordinate)
+        nearest = math.floor(coordinate + 0.5)
+        return (
+            first,
+            (first + 1) % frames if loop else min(first + 1, frames - 1),
+            coordinate - first,
+            nearest % frames if loop else min(nearest, frames - 1),
+        )
+
+    @classmethod
+    def _rows(cls, data, channel, indices, frame):
+        """One frame's selected rows, indexed the way the processor used to."""
+        width = 4 if channel == "body_quaternion" else 1 if channel.startswith("joint_") else 3
+        count = data["dof_count"] if channel.startswith("joint_") else data["body_count"]
+        flat = data[channel]
+        offsets = frame * count * width + np.asarray(indices, dtype=np.int64) * width
+        return flat[offsets[:, None] + np.arange(width)]
+
+    @staticmethod
+    def _slerp(a, b, blend):
+        a, b = a.astype(np.float64), b.astype(np.float64)
+        a = a / np.linalg.norm(a, axis=1, keepdims=True)
+        b = b / np.linalg.norm(b, axis=1, keepdims=True)
+        dot = np.minimum(np.abs(np.sum(a * b, axis=1)), 1.0)
+        b = np.where((np.sum(a * b, axis=1) < 0)[:, None], -b, b)
+        theta = np.arccos(dot)
+        sin_theta = np.sqrt(np.maximum(1.0 - dot * dot, 0.0))
+        parallel = dot > 0.9995
+        safe = np.where(parallel, 1.0, sin_theta)
+        weight_a = np.where(parallel, 1.0 - blend, np.sin((1.0 - blend) * theta) / safe)
+        weight_b = np.where(parallel, blend, np.sin(blend * theta) / safe)
+        result = weight_a[:, None] * a + weight_b[:, None] * b
+        return (result / np.linalg.norm(result, axis=1, keepdims=True)).reshape(-1)
+
+    def test_frame_view_matches_the_per_tick_indexing_it_replaced(self):
+        rng = np.random.default_rng(11)
+        frames, dofs, bodies = 5, 3, 2
+        quaternions = rng.normal(size=(frames * bodies, 4))
+        quaternions /= np.linalg.norm(quaternions, axis=1, keepdims=True)
+        data = {
+            "frame_count": frames, "body_count": bodies, "dof_count": dofs, "fps": 4.0,
+            "joint_position": rng.normal(size=frames * dofs).astype(np.float32),
+            "joint_velocity": rng.normal(size=frames * dofs).astype(np.float32),
+            "body_position": rng.normal(size=frames * bodies * 3).astype(np.float32),
+            "body_quaternion": quaternions.reshape(-1).astype(np.float32),
+            "body_linear_velocity": rng.normal(size=frames * bodies * 3).astype(np.float32),
+            "body_angular_velocity": rng.normal(size=frames * bodies * 3).astype(np.float32),
+        }
+        # Contiguous, reordered and repeated selections (a slice or a gather),
+        # every channel, both interpolations, clamped and looping clocks.
+        selections = {
+            "joint_position": [0, 1, 2], "body_position": [1, 0, 1], "body_quaternion": [1, 0],
+        }
+        for channel, indices in selections.items():
+            width = 4 if channel == "body_quaternion" else 1 if channel.startswith("joint_") else 3
+            for interpolation in ("linear", "nearest"):
+                for loop in (False, True):
+                    processor = self.processor(
+                        motionData=data, channel=channel, indices=indices,
+                        interpolation=interpolation, loop=loop,
+                    )
+                    # Contiguous selections keep a slice; the rest gather.
+                    selected = processor._columns
+                    self.assertEqual(
+                        selected.stop - selected.start if isinstance(selected, slice)
+                        else len(selected),
+                        len(indices) * width,
+                    )
+                    # Only a strictly ascending run is one memory span.
+                    self.assertEqual(
+                        isinstance(selected, slice),
+                        indices == list(range(indices[0], indices[0] + len(indices))),
+                    )
+                    for time_value in (0.0, 0.1, 0.3, 0.5, 1.1, 2.3, 9.0):
+                        # The processor reads the float32 time the graph carries.
+                        first, second, blend, nearest = self._frames_at(
+                            data, loop, float(np.float32(time_value))
+                        )
+                        if interpolation == "nearest" and channel != "body_quaternion":
+                            expected = self._rows(data, channel, indices, nearest).reshape(-1)
+                        elif channel == "body_quaternion":
+                            # Nearest still normalizes: slerp of one row with itself.
+                            if interpolation == "nearest":
+                                first = second = nearest
+                                blend = 0.0
+                            expected = self._slerp(
+                                self._rows(data, channel, indices, first),
+                                self._rows(data, channel, indices, second), blend,
+                            )
+                        else:
+                            a = self._rows(data, channel, indices, first).astype(np.float64)
+                            b = self._rows(data, channel, indices, second).astype(np.float64)
+                            expected = (a + blend * (b - a)).reshape(-1)
+                        processor.compute([f32([time_value])])
+                        np.testing.assert_array_equal(
+                            processor.output_buffers[0], np.asarray(expected, dtype=np.float32)
+                        )
 
 
 # ---------------------------------------------------------------------------
