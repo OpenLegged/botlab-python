@@ -488,8 +488,10 @@ botlab-agent uninstall [--root ~/botlab]
 - Logs go to the journal: `journalctl --user -u <unit> -f`. Uninstall removes
   the unit and the token file; deployed projects under the root remain.
 
-Rules: gateway listeners and endpoints use loopback `ws://` only. Cross-machine
-traffic passes through SSH local port forwarding. The token is never stored in
+Rules: gateway listeners and endpoints use loopback or private LAN/USB
+`ws://` only — never a public or wildcard address. Cross-machine traffic
+passes through SSH local port forwarding, or goes directly to a board address
+the agent reports (see below). The token is never stored in
 host target settings and never passed as a CLI argument; a
 service install pins it on the machine that runs that service, in a 0600
 EnvironmentFile. Native
@@ -517,6 +519,49 @@ BOTLAB_HIL_TOKEN=<token> botlab target bench desk-x5 \
 which reports RTT percentiles, effective Hz and whether the serial inference
 loop fits the 20 ms budget of a 50 Hz project.
 
+#### The OMO byte pipe
+
+The agent's `hello` offers one byte pipe, `pipes: ["omo"]`: BotLab's OMO
+stream, OMOB v1. A page opens it with `{"op": "pipe.open", "name": "omo"}`;
+from the agent's reply on, the paired link carries nothing but OMOB binary
+messages, each relayed unread and whole — no `permessage-deflate`, up to the
+48 MiB frame budget, with `TCP_NODELAY` on every socket of the loop. The
+board's codec is `botlab.hil.omob` (checked frame for frame against BotLab's
+`golden/omob-v1.json` in `tests/test_omob_pipe.py`); what answers on the pipe
+is `botlab.hil.omo_pipe`:
+
+- **Management** (`MANAGE_REQUEST` → `MANAGE_REPLY`): `status` (the device,
+  its deployed projects and the last run), `projects.list`, `start`, `stop`,
+  `reset` and `log`, in the shape `omoManage.ts` reads; `projects.*` and
+  `blob.*` are the agent's own deployment operations over this wire. Anything
+  else is refused by name.
+- **A run**: `start` makes the board the control host. It restores the robot
+  (`RESET`), then answers each new `STATE` with a `COMMAND`, reads the
+  `RECEIPT`, and keeps the latest `SENSOR` sample per slot — all zero-copy
+  views into the frame. `stop` sends the robot a STOP; `reset` restores it and
+  goes on. A robot that keeps refusing commands, faults, or is detached ends
+  the run, and the page is told (`run.ended`).
+- **The controller**: `AgentState.omo_policy`, or a factory named in
+  `BOTLAB_OMO_POLICY=module:factory` (called with the agent state), or — with
+  neither — `HoldPolicy`, a weak zero-pose PD hold that keeps the loop turning
+  and is safe against any model. A policy is `state, sensors, info -> action`;
+  `ModelPolicy` adapts a model the agent's backend runs. Timings go back as
+  `TELEMETRY`, at most 4 times a second.
+
+A refused `pipe.open` (a name the agent has no pipe for) keeps the link as it
+was: `{ok: false, lease_preserved: true}`.
+
+#### Direct board addresses
+
+When the gateway listens on the board's own private IPv4 address — as
+`botlab-agent up` does by default, or `botlab-hil-gateway --host
+192.168.x.x` — the agent's `hello` reports it as `direct_endpoints`:
+`[{"kind": "usb" | "lan", "url": "ws://<ip>:<port>", "label": "<interface>"}]`.
+A page paired through the SSH tunnel can then offer to dial that address
+directly, without the tunnel's encryption. Only an address the gateway itself
+listens on is offered: a loopback gateway, or one on another machine, reports
+`[]`. Container, bridge and tunnel interfaces are never offered.
+
 Browser runs default to `127.0.0.1`. Explicit `--host 0.0.0.0` serves ordinary
 local simulation on the LAN with HIL disabled. `--hil` requires loopback binding
 and cannot be combined with native/headless/export/custom-adapter modes. The
@@ -539,6 +584,10 @@ local bridge uses a per-process token plus Host/Origin validation.
   dependencies. No arbitrary target-side project Python or `requirements.txt`.
 - No BPU conversion, TensorRT build, full-controller deployment, hardware actuator
   output, synchronized hardware clock or hard real-time deadline guarantee.
+  The `omo` pipe runs a policy the board installs itself or a zero-pose hold;
+  it does not execute deployed controller archives (the store accepts
+  model-service deployments only) and has no real robot, `robot.*` or
+  `inspect` management.
 - Network changes support macOS host services and NetworkManager targets only;
   fresh devices still need a reachable bootstrap channel and valid credentials.
 

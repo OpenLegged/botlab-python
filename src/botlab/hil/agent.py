@@ -9,22 +9,26 @@ import argparse
 import base64
 import getpass
 import hashlib
+import ipaddress
 import os
 import platform
 import socket
 import socketserver
+import struct
 import sys
 import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .artifacts import MODEL_KINDS, UPLOAD_OPS, ProjectStore, dispatch_upload, resources_of
 from .protocol import (
     LEASE_RELEASE_CLOSE_CODE,
     MAX_CHUNK_BYTES,
     MAX_MODEL_BYTES,
+    OMO_PIPE,
     SHA256,
     VERSION,
     HilError,
@@ -36,6 +40,13 @@ from .protocol import (
     receive,
     send,
     tensors,
+)
+
+# Interfaces whose private address is a container's, a bridge's or a tunnel's
+# own — never one a page could dial this board on.
+_VIRTUAL_INTERFACES = (
+    "lo", "dummy", "docker", "br-", "veth", "virbr", "vmnet", "vnet", "cni", "flannel",
+    "tun", "tap", "zt", "tailscale", "lxc", "lxdbr", "kube", "cali",
 )
 
 
@@ -72,7 +83,8 @@ class AgentState:
     lease, like a rejected management op; any other error ends the link.
     """
 
-    def __init__(self, models_dir: Path, backend, *, root: Path | None = None, operations=None):
+    def __init__(self, models_dir: Path, backend, *, root: Path | None = None,
+                 operations=None, gateway: str | None = None):
         """See the class docstring for ``operations``."""
         for name, handler in (operations or {}).items():
             if not isinstance(name, str) or not name or not callable(handler):
@@ -81,6 +93,9 @@ class AgentState:
         self.models_dir = Path(models_dir).expanduser().resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
+        # The gateway this agent dials, as a bare origin: where its hello says a
+        # page may dial the board directly (see direct_endpoints).
+        self.gateway = gateway
         self.lock = threading.RLock()
         self.owner = None
         self.session = None
@@ -90,11 +105,20 @@ class AgentState:
         self.store = ProjectStore(root if root is not None else self.models_dir.parent / "botlab")
         self.loaded = None
         self.project_owner = None
+        # The board's side of the ``omo`` pipe (omo_pipe.py): the controller a
+        # run uses, and the record of the last run — kept for a page that
+        # comes back and asks.
+        self.omo_policy = None
+        self.omo_run = None
+        self.omo_run_seq = 0
+        self.omo_lines: list[list] = []
+        self.omo_printed = 0
 
     def device(self):
         return {"hostname": platform.node(), "machine": platform.machine(),
                 "protocol": VERSION, "calls": self.calls, **self.backend.describe(),
                 "capabilities": {"projects": 1, "deploymentVersions": 1, "stagedDeploy": 1},
+                "pipes": [OMO_PIPE], "direct_endpoints": direct_endpoints(self.gateway),
                 "loaded": self.loaded,
                 "state": "running" if self.session else "loaded" if self.loaded else "idle"}
 
@@ -142,6 +166,18 @@ class AgentState:
             op = request.get("op")
             if op == "hello":
                 return {"device": self.device()}
+            if op == "pipe.open":
+                # From its reply on, the link is the pipe's and is read here no
+                # more. A name this agent has no pipe for is refused with the
+                # lease intact, as a page expects of a refused open.
+                try:
+                    from .omo_pipe import pipe_policy
+                except ImportError as exc:  # the codec needs numpy
+                    raise HilError(f"The omo pipe needs numpy: {exc}") from exc
+                if request.get("name") != OMO_PIPE:
+                    raise HilError(f"Unknown pipe: {request.get('name')}")
+                pipe_policy(self)
+                return {"pipe": OMO_PIPE}
             if op == "projects.list":
                 projects = self.store.list()
                 for project in projects:
@@ -345,6 +381,9 @@ def serve_stream(state: AgentState, stream) -> str | None:
     ``check_lease()``: it runs before every frame is dispatched, so a
     connection whose lease was revoked elsewhere rejects the frames it
     already had queued instead of serving them.
+
+    A ``pipe.open`` the agent confirms ends the loop in the pipe's favour: the
+    stream is handed to the pipe until it closes, and nothing else reads it.
     """
     from .protocol import TIMING
 
@@ -368,6 +407,7 @@ def serve_stream(state: AgentState, stream) -> str | None:
             return
         if check := getattr(stream, "check_lease", None):
             check()
+        op = message.get("op")
         try:
             # Board agents override dispatch(owner, request). The decoded message
             # carries local timings through overrides that delegate to AgentState.
@@ -383,15 +423,23 @@ def serve_stream(state: AgentState, stream) -> str | None:
             # (selection before lease swap, staging before blob writes), so a
             # rejected candidate is recoverable without unloading the current
             # selection or dropping the link. A registered operation's HilError
-            # is one of these. All other execution/contract failures terminate
-            # the lease.
-            preserved = isinstance(message.get("op"), str) and (
-                message["op"].startswith(("projects.", "blob.")) or message["op"] in state.operations
-            ) and isinstance(exc, HilError)
+            # is one of these, as is an unknown pipe.open. All other
+            # execution/contract failures terminate the lease.
+            preserved = isinstance(op, str) and isinstance(exc, HilError) and (
+                op == "pipe.open"
+                or op.startswith(("projects.", "blob."))
+                or op in state.operations
+            )
             send(stream, {"ok": False, "error": str(exc),
                           **({"lease_preserved": True} if preserved else {})})
             if not preserved:
                 return
+            continue
+        if op == "pipe.open":
+            from .omo_pipe import serve_omo_pipe
+
+            serve_omo_pipe(state, stream)
+            return
 
 
 class AgentHandler(socketserver.BaseRequestHandler):
@@ -433,7 +481,8 @@ def _connect(options) -> int:
     root = options.root.expanduser()
     state = AgentState(options.models_dir or root / "cache" / "models",
                        WorkerBackend(options.backend, inference_timeout=options.inference_timeout,
-                                     options=_backend_options(options)), root=root)
+                                     options=_backend_options(options)),
+                       root=root, gateway=options.gateway)
     token = os.environ.get("BOTLAB_HIL_TOKEN") or getpass.getpass("Gateway token: ")
     print(f"BotLab HIL agent: dialing out to {options.gateway} as device {options.device}", flush=True)
     while True:
@@ -531,6 +580,87 @@ def _uninstall(options) -> int:
     return 0
 
 
+def _local_ipv4_addresses() -> list[tuple[str, str | None]]:
+    """This host's private IPv4 addresses with their interfaces: ``(address, interface)``.
+
+    Linux reads each interface by name (``SIOCGIFADDR`` on a datagram socket);
+    elsewhere the hostname's addresses come unnamed. Loopback and virtual
+    interfaces are left out, and so is any address a page could not dial.
+    """
+    found: list[tuple[str, str | None]] = []
+    try:
+        import fcntl
+
+        request = getattr(socket, "SIOCGIFADDR", 0x8915)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for _, name in socket.if_nameindex():
+                try:
+                    packed = fcntl.ioctl(probe.fileno(), request, struct.pack("256s", name[:15].encode()))
+                except OSError:
+                    continue  # the interface carries no IPv4 address
+                found.append((socket.inet_ntoa(packed[20:24]), name))
+    except (ImportError, OSError, ValueError):
+        found = []
+    if not found:
+        try:
+            found = [(info[4][0], None)
+                     for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+        except OSError:
+            pass
+    result = []
+    for address, name in found:
+        try:
+            parsed = ipaddress.IPv4Address(address)
+        except ValueError:
+            continue
+        if (parsed.is_loopback or not _is_dialable(parsed)
+                or name is not None and name.startswith(_VIRTUAL_INTERFACES)):
+            continue
+        if all(address != seen for seen, _ in result):
+            result.append((address, name))
+    return result
+
+
+def _is_dialable(address: ipaddress.IPv4Address) -> bool:
+    """A private or link-local IPv4 as the page's ``validateGatewayEndpoint`` admits one:
+    10/8, 172.16/12, 192.168/16 or 169.254/16 — narrower than Python's ``is_private``."""
+    first, second = (int(part) for part in address.exploded.split(".")[:2])
+    return (first == 10 or (first, second) in ((192, 168), (169, 254))
+            or first == 172 and 16 <= second <= 31)
+
+
+def _interface_kind(name: str | None) -> str:
+    """``usb`` for a USB network interface — a board's gadget, a USB adapter — else ``lan``."""
+    if name and (name.startswith("usb") or name.startswith("enx") or "usb" in name):
+        return "usb"
+    return "lan"
+
+
+def direct_endpoints(gateway: str | None) -> list[dict]:
+    """The addresses a page can dial this board's gateway on without the SSH tunnel.
+
+    Only where the gateway itself listens counts: the origin the agent dials,
+    when its host is one of this machine's own private IPv4 addresses — the USB
+    network a board shows the computer, or its LAN. A loopback gateway (reached
+    through a tunnel) and a gateway on another machine offer nothing. Shaped as
+    ``directEndpoint.ts`` reads ``direct_endpoints``.
+    """
+    try:
+        url = urlsplit(gateway or "")
+        host, port = (url.hostname or "").lower(), url.port
+    except ValueError:
+        return []
+    if not host or not port:
+        return []
+    offered = []
+    for address, name in _local_ipv4_addresses():
+        if address != host:
+            continue
+        endpoint = {"kind": _interface_kind(name), "url": f"ws://{address}:{port}"}
+        if name:
+            endpoint["label"] = name
+        offered.append(endpoint)
+    return offered
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["connect"]:

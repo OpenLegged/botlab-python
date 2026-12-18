@@ -11,6 +11,11 @@ can set arbitrary headers, so both ends of the SSH forward must be trusted.
 An explicit LAN/USB listener only serves its built-in device, with a token
 in the first browser message instead of a tunnel grant.
 
+What the paired link carries after an agent has answered is the agent's own:
+once it confirms a byte pipe (``pipe.open``), every binary WebSocket message
+passes each way as it came — unread, whole, never as text — so a page's OMOB
+frames ride it with no compression and no delay (``TCP_NODELAY``).
+
 Pairing rules:
 - one agent per device ID: a re-registration takes over and closes the old
   agent connection together with its paired coordinator (device restart);
@@ -33,7 +38,13 @@ import threading
 import time
 from pathlib import Path
 
-from .protocol import GATEWAY_LOOPBACK_HOSTS, LEASE_RELEASE_CLOSE_CODE, MAX_FRAME_BYTES, HilError
+from .protocol import (
+    GATEWAY_LOOPBACK_HOSTS,
+    LEASE_RELEASE_CLOSE_CODE,
+    MAX_FRAME_BYTES,
+    HilError,
+    set_nodelay,
+)
 from .wsstream import WebSocketStream
 
 RECV_TIMEOUT = 600
@@ -180,6 +191,9 @@ class Gateway:
     # -- websockets.sync.server plumbing -----------------------------------
 
     def handler(self, websocket):
+        # Small frames — an OMOB STATE, a COMMAND — leave as they are written,
+        # not coalesced behind an acknowledgment. Text frames stay forbidden.
+        set_nodelay(websocket)
         route = _parse_path(websocket.request.path)
         if route is None:
             websocket.close(1008, "unknown gateway path")
@@ -480,6 +494,24 @@ def make_server(gateway: Gateway, host: str, port: int):
 
 
 GATEWAY_UNIT = "botlab-hil-gateway.service"
+PING_INTERVAL = 20
+PING_TIMEOUT = 20
+
+
+def serve_gateway(gateway: Gateway, host: str, port: int):
+    """Listen for agents and coordinators on ``ws://host:port``, relaying for ``gateway``.
+
+    One binary message is one frame and may fill the whole 48 MiB budget — an
+    OMOB camera SENSOR, a tensor section — so none is compressed on the way and
+    nothing is re-encoded or cut; the handler turns Nagle off on each live
+    socket. ``websockets`` is imported here: the module stays importable
+    without the gateway extra.
+    """
+    from websockets.sync.server import serve
+
+    return serve(gateway.handler, host, port,
+                 max_size=MAX_FRAME_BYTES, compression=None,
+                 ping_interval=PING_INTERVAL, ping_timeout=PING_TIMEOUT)
 
 
 def _install(options) -> int:
