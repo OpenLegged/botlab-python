@@ -29,3 +29,9 @@ The ONNX files in `models/` are frozen copies of BotLab's
 `public/templates/go2w-lab2mj/assets/models/vtm_gru_sru/student_memory.onnx`.
 They retain the native inference and recurrent-state tests without requiring a
 BotLab checkout. These are test assets and are excluded from the Python wheel.
+
+`omob-v1.json` is copied byte for byte from BotLab's
+`src/domain/hil/golden/omob-v1.json`, exported by `export-omob-golden.py`: the
+twelve OMOB v1 frames the web codec writes. `tests/test_omob_pipe.py` decodes
+each with the board's `botlab.hil.omob`, encodes it back, and expects the same
+bytes — the cross-language check that the board and the page agree on the wire.

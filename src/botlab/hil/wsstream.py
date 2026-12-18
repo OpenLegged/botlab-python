@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 
-from .protocol import MAX_FRAME_BYTES, HilError, gateway_endpoint
+from .protocol import MAX_FRAME_BYTES, HilError, gateway_endpoint, set_nodelay
 
 GATEWAY_TIMEOUT_HEADER = 5
 
@@ -113,12 +113,15 @@ def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> Web
     # 17.1+ requires legacy=True for a long-lived connection object.
     if "legacy" in parameters:
         options["legacy"] = True
+    # compression=None skips permessage-deflate so tensor & OMOB frames avoid CPU latency.
     try:
         websocket = connect(url, additional_headers=[("Authorization", f"Bearer {token}")],
                             open_timeout=GATEWAY_TIMEOUT_HEADER,
                             max_size=MAX_FRAME_BYTES, compression=None, **options)
     except Exception as exc:
         raise HilError(f"Gateway connection failed: {_describe(exc)}") from exc
+    # Small frames leave as they are written: no Nagle coalescing behind an ACK.
+    set_nodelay(websocket)
     if "ping_interval" not in parameters:
         from .._websocket import start_keepalive
 

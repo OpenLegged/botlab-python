@@ -29,6 +29,9 @@ TIMING = os.environ.get("BOTLAB_HIL_TIMING") == "1"
 MAX_MODEL_BYTES = 32 * 1024 * 1024
 MAX_CHUNK_BYTES = 32 * 1024 * 1024
 MAX_FRAME_BYTES = 48 * 1024 * 1024
+# The one byte pipe a page may open on a paired link (``pipe.open``): BotLab's
+# OMO stream, OMOB v1 frames the gateway carries unread. See omo_pipe.py.
+OMO_PIPE = "omo"
 MAX_TENSOR_ELEMENTS = 1_000_000
 MAX_TENSOR_RANK = 16
 MAX_PORTS = 128
@@ -280,6 +283,37 @@ def tensors(values: object, specs: list[dict]) -> dict:
     if not isinstance(values, dict) or set(values) != {s["name"] for s in specs}:
         raise HilError("Tensor names do not match the model ports")
     return {spec["name"]: tensor(values[spec["name"]], spec) for spec in specs}
+
+
+def _set_quickack(stream) -> None:
+    quickack = getattr(socket, "TCP_QUICKACK", None)
+    if quickack is not None and isinstance(stream, socket.socket):
+        try:
+            stream.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+        except OSError:
+            pass
+
+
+def set_nodelay(connection) -> bool:
+    """Turn Nagle off on the TCP socket behind a WebSocket connection.
+
+    A STATE or a COMMAND is a small frame that must leave at once, not wait
+    behind an acknowledgment for the one before it. ``connection`` is a socket,
+    or a ``websockets`` connection (sync: ``.socket``; asyncio: its transport's
+    ``socket``). Returns whether a socket was tuned: a connection without a
+    live TCP socket — a mock, a Unix socket, a closed one — is left alone.
+    """
+    sock = connection if hasattr(connection, "setsockopt") else getattr(connection, "socket", None)
+    if sock is None:
+        info = getattr(getattr(connection, "transport", None), "get_extra_info", None)
+        sock = info("socket") if callable(info) else None
+    if sock is None or not hasattr(sock, "setsockopt"):
+        return False
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        return False
+    return True
 
 
 def _descriptor(tensor_obj: object, spec: dict | None) -> tuple[str, list[int], int, int]:
