@@ -348,27 +348,48 @@ class LocalRuntimeSession:
         self._step_inference_calls += 1
         self._step_inference_ns = elapsed_ns
 
-    def _observe_model(self, target):
+    def _inference_recorder(self, owner=None):
+        """The run report's I/O recorder for one ONNX caller.
+
+        A controller group compiles every sub-plan with plan-local node ids,
+        so a member's recorder qualifies them with the robot whose controller
+        compiled them (``"<robot>:<id>"``, the id public introspection uses):
+        two robots running the same node id on the same model stay two
+        streams in the report instead of interleaving into one.
+        """
+        if owner is None:
+            return self._record_inference
+
+        def record(node_id, resource_id, feeds, outputs, elapsed_ns=None):
+            self._record_inference(
+                scoped_node_id(owner, node_id), resource_id, feeds, outputs, elapsed_ns
+            )
+
+        return record
+
+    def _observe_model(self, target, owner=None):
         """Hook this session's inference observers to one ONNX caller: the run
-        report's I/O recording first, then the step timing, then the user's."""
+        report's I/O recording first, then the step timing, then the user's.
+        ``owner`` is the robot a controller group member's node belongs to."""
+        recorder = self._inference_recorder(owner)
         if not hasattr(target, "add_inference_observer"):
             # A duck-typed caller that only knows the single-observer attribute.
             if self._report is not None and self._report.records_io:
-                target.inference_observer = self._record_inference
+                target.inference_observer = recorder
             return
         if self._report is not None and self._report.records_io:
-            target.add_inference_observer(self._record_inference)
+            target.add_inference_observer(recorder)
         target.add_inference_observer(self._record_inference_time)
         for observer in self._inference_observers:
             target.add_inference_observer(observer)
 
-    def _observe_plan_models(self, executor, nodes):
+    def _observe_plan_models(self, executor, nodes, owner=None):
         for node in nodes:
             if node.get("type") != "model-onnx":
                 continue
             processor = executor.get_processor(node["id"])
             if processor is not None:
-                self._observe_model(processor)
+                self._observe_model(processor, owner)
 
     def add_inference_observer(self, observer):
         """Observe every ONNX run of this session: plan ``model-onnx`` nodes
@@ -519,6 +540,9 @@ class LocalRuntimeSession:
         self._plan_output = plan.get("output") or {}
         self._plan_robot_id = plan.get("robot")
         self._modifier = modifier
+        # The plan changed: its static key declarations are this session's from
+        # here on, whatever else the registration still does.
+        self._rebuild_declared_user_input_keys()
         if self._plan_output.get("pdNodeId"):
             self._layouts = {self._plan_robot_id: self._physics.robot_layout(self._plan_robot_id)}
         self._machines.clear()
@@ -546,7 +570,6 @@ class LocalRuntimeSession:
             self._attach_action_hook(modifier, executor, nodes)
         self._declare_scans([("", plan.get("robot"), nodes)])
         self._publish_command_nodes()
-        self._rebuild_declared_user_input_keys()
         self._report_controller("policy", [(None, nodes, executor)])
 
     def _declare_sensor_samples_width(self, plans, check_only=False):
@@ -691,10 +714,12 @@ class LocalRuntimeSession:
 
     def _publish_readback(self):
         """The command vector the policies just saw, by parameter name, when it
-        changed (the page's ``reportCommand``). No command node, no frame. An
-        intro frame: the values only change with input, so a page attached
-        while the robot idles would otherwise never learn them."""
-        if self._display is None:
+        changed (the page's ``reportCommand``). No command node, no frame —
+        and no readback call either, the rule the control result's
+        ``readback`` follows. An intro frame: the values only change with
+        input, so a page attached while the robot idles would otherwise never
+        learn them."""
+        if self._display is None or not self._command_node_ids:
             return
         values = self.command_readback()
         if values != self._published_readback:
@@ -738,7 +763,8 @@ class LocalRuntimeSession:
         executor.compile(nodes, edges, observed_node_ids=self._metric_node_ids(metrics))
         try:
             self._bind_plan_metrics(executor, metrics)
-            self._observe_plan_models(executor, nodes)
+            # The report's I/O streams of a group member are the robot's own.
+            self._observe_plan_models(executor, nodes, sub_plan.get("robot"))
         except Exception:
             executor.dispose()
             raise
@@ -882,6 +908,7 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._rebuild_declared_user_input_keys()
         # Every plan's robot is driven through its layout: resolve them once.
         self._layouts = {
             entry["robot_id"]: self._physics.robot_layout(entry["robot_id"]) for entry in groups
@@ -892,7 +919,6 @@ class LocalRuntimeSession:
         self._report_controller("policy")
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
-        self._rebuild_declared_user_input_keys()
 
     def _inject_motion_data(self, nodes, motion_assets):
         """Motion bytes load host-side (browser: asset registry); inject locally.
@@ -2178,14 +2204,33 @@ class LocalRuntimeSession:
         )
 
     def _collect_declared_user_input_keys(self):
-        """Collect the ``obs-user-input`` key codes of the registered plans."""
-        return {
-            str(code)
-            for plan in self.compiled_plans()
-            for node in plan["nodes"]
-            if node.get("type") == "obs-user-input"
-            for code in (node.get("data") or {}).get("keys") or ()
-        }
+        """Collect the ``obs-user-input`` key codes of the registered plans.
+
+        Each code is normalized the way the node reads it and the way a
+        Python controller's ``key_pressed`` code is (``"w"`` and ``"KeyW"``
+        are one key), so a declared key and the same key queried at runtime
+        dedupe into one claimed code and the page is told a real
+        ``KeyboardEvent.code``. A key the node will refuse on its first step
+        (not a string, or not a key code at all) claims nothing: the node's
+        own error names it, at the same moment as before.
+        """
+        from ._command_input import normalize_command_key_code
+
+        codes = set()
+        for plan in self.compiled_plans():
+            for node in plan["nodes"]:
+                if node.get("type") != "obs-user-input":
+                    continue
+                keys = (node.get("data") or {}).get("keys")
+                if not isinstance(keys, list):
+                    continue
+                for key in keys:
+                    if isinstance(key, str):
+                        try:
+                            codes.add(normalize_command_key_code(key, "user_input"))
+                        except ValueError:
+                            pass
+        return codes
 
     def _rebuild_declared_user_input_keys(self):
         """Refresh the session's cached static key codes after plan changes/reset."""
@@ -2256,8 +2301,14 @@ class LocalRuntimeSession:
             reset=None if self.has_custom_controller else self._apply_reset,
         ))
         if (self._report is not None and self._report.records_io
-                and not self.has_custom_controller and not self._groups):
-            self._report.record_action(step_index, result.action)
+                and not self.has_custom_controller):
+            # The policy-order action of the step: the plan's, or each
+            # controller group member's under its robot.
+            if self._groups:
+                for robot_id, action in result.action.items():
+                    self._report.record_action(step_index, action, robot_id=robot_id)
+            else:
+                self._report.record_action(step_index, result.action)
         if result.control is None and result.substep_pd is None:
             self._physics.step_substeps(self.decimation, observer=self._substep_observer)
         else:

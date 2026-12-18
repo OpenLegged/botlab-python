@@ -305,6 +305,100 @@ def test_motion_folder_metadata_is_shared_by_headless_and_physics(tmp_path: Path
             np.testing.assert_array_equal(motion["body_position"], direct["body_position"])
 
 
+def _named_motion_controller(source, channel, name, pick=""):
+    """The pendulum project driven by one motion sample selected by name."""
+    text = CONTROLLER.replace(
+        "from botlab import Model, PolicyController, Robot, concat, project",
+        "from botlab import Motion, PolicyController, Robot, clock, project",
+    ).replace('actor = Model("assets/policy.onnx")', f'clip = Motion("{source}")').replace(
+        "    observation = concat([robot.commands(\"gain\")])\n"
+        "    action = actor(observation).action()\n"
+        "    control = robot.default_angles + robot.action_scale * action[robot.motor_order]\n",
+        f'    time = clock(unit="steps") * 0.02\n'
+        f'    values = clip.sample(time, channel="{channel}", indices=["{name}"])\n'
+        f"    control = values{pick}.action()\n",
+    )
+    assert "clip.sample" in text and "actor(" not in text
+    return text
+
+
+@pytest.mark.parametrize(
+    ("channel", "name", "pick", "flat_index"),
+    [
+        # The third joint, alone.
+        ("joint_position", "ankle", "", lambda step: step * 3 + 2),
+        # The z of the second body, alone (one value for the one actuator).
+        ("body_position", "foot", "[[2]]", lambda step: (step * 2 + 1) * 3 + 2),
+    ],
+    ids=["joint", "body"],
+)
+def test_motion_folder_metadata_resolves_names_inside_a_native_plan(
+    tmp_path: Path, channel, name, pick, flat_index
+):
+    """#55's symptom, end to end: a plan that selects a joint or a body by
+    name from a .bin folder. The web resolves the name from metadata.json;
+    the native runtime must read the same file and agree with an .npz twin
+    that declares the same names."""
+    np = pytest.importorskip("numpy")
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    folder = project / "assets" / "clip"
+    write_motion_folder(folder, frames=4, bodies=2, dofs=3)
+    names = {"joint_names": ["hip", "knee", "ankle"], "body_names": ["pelvis", "foot"]}
+    metadata = folder / "metadata.json"
+    (project / "controller.py").write_text(
+        _named_motion_controller("assets/clip", channel, name, pick), encoding="utf-8"
+    )
+
+    def controls():
+        with open_headless(project) as run:
+            return run.physics.load_motion("assets/clip"), [
+                float(run.step().control[0]) for _ in range(4)
+            ]
+
+    # Only the field the plan uses has to be declared.
+    field = "joint_names" if channel.startswith("joint") else "body_names"
+    metadata.write_text(json.dumps({field: names[field]}), encoding="utf-8")
+    data, from_folder = controls()
+    np.testing.assert_allclose(
+        from_folder, [data[channel][flat_index(step)] for step in range(4)], atol=1e-6
+    )
+
+    # The single-file twin with the same frames and names: the same controls.
+    metadata.write_text(json.dumps(names), encoding="utf-8")
+    twin = load_motion(folder)
+    np.savez(
+        project / "assets" / "clip.npz",
+        joint_pos=twin["joint_position"].reshape(4, 3),
+        joint_vel=twin["joint_velocity"].reshape(4, 3),
+        body_pos_w=twin["body_position"].reshape(4, 2, 3),
+        body_quat_w=twin["body_quaternion"].reshape(4, 2, 4),
+        body_lin_vel_w=twin["body_linear_velocity"].reshape(4, 2, 3),
+        body_ang_vel_w=twin["body_angular_velocity"].reshape(4, 2, 3),
+        fps=np.int64(50),
+        dof_names=np.array(names["joint_names"]),
+        body_names=np.array(names["body_names"]),
+    )
+    (project / "controller.py").write_text(
+        _named_motion_controller("assets/clip.npz", channel, name, pick), encoding="utf-8"
+    )
+    _data, from_npz = controls()
+    np.testing.assert_allclose(from_npz, from_folder, atol=1e-6)
+
+    # Without the metadata a name has nothing to resolve against, and the
+    # error says so when the plan is registered (the seven files alone still
+    # load, by index).
+    (project / "controller.py").write_text(
+        _named_motion_controller("assets/clip", channel, name, pick), encoding="utf-8"
+    )
+    metadata.unlink()
+    assert "joint_names" not in load_motion(folder)
+    with pytest.raises(
+        ValueError, match=f"named {channel} selection requires explicit motion name metadata"
+    ):
+        with open_headless(project):
+            pass
+
+
 def _assert_motions_equal(actual, expected):
     np = pytest.importorskip("numpy")
     assert set(actual) == set(expected)
@@ -350,6 +444,89 @@ def test_motion_load_await_matches_sync_interfaces(tmp_path: Path):
             loaded = asyncio.run(getattr(module, attribute).load())
             for expected in (botlab_sync, headless_sync, physics_sync):
                 _assert_motions_equal(loaded, expected)
+
+
+def test_motion_load_error_surfaces_on_the_coroutines_first_step(tmp_path: Path):
+    """#56: without a runtime session the offline host reports the missing
+    runtime as soon as the coroutine starts — no suspension point before the
+    error, and nothing is left pending."""
+    from botlab import Motion, _host
+
+    _host.set_runtime_session(None)
+    motion = Motion._from_id("assets/clip.npz")
+    pending = motion.load()
+    with pytest.raises(BotLabError, match="Motion.load\\(\\) requires the live simulation runtime"):
+        pending.send(None)
+
+
+def test_controller_loads_a_motion_at_initialization_through_the_sdk(tmp_path: Path):
+    """#56's use case: create_controller (or Controller.reset) loads the clip
+    once through the SDK before the first step, and the data is the sync
+    interfaces'."""
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    write_motion_npz(project / "assets" / "clip.npz")
+    write_motion_folder(project / "assets" / "clip_bin", frames=4, bodies=2, dofs=1)
+    controller = project / "controller.py"
+    controller.write_text(
+        CONTROLLER.replace(
+            "def create_controller(sim):\n",
+            "import asyncio\n"
+            "from botlab import Motion\n"
+            'clip = Motion("assets/clip.npz")\n'
+            'folder = Motion("assets/clip_bin")\n'
+            "\n"
+            "def create_controller(sim):\n"
+            "    loaded = asyncio.run(clip.load())\n"
+            "    from_folder = asyncio.run(folder.load())\n"
+            "    assert loaded[\"joint_names\"] == [\"joint_0\", \"joint_1\", \"joint_2\"]\n"
+            "    assert \"joint_names\" not in from_folder\n"
+            "    global LOADED\n"
+            "    LOADED = (loaded, from_folder)\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with open_headless(project) as run:
+        import importlib
+
+        assert len(run.steps(2)) == 2
+        loaded, from_folder = importlib.import_module("controller").LOADED
+        _assert_motions_equal(loaded, load_motion("assets/clip.npz", project=project))
+        _assert_motions_equal(from_folder, run.load_motion("assets/clip_bin"))
+
+
+def test_await_motion_load_inside_an_async_step_runs_on_the_session_loop(tmp_path: Path):
+    """The other way #56 bites: a custom controller's async step awaits the
+    load on the session's own event loop, once per step."""
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    write_motion_folder(project / "assets" / "clip_bin", dofs=1)
+    path = project / "controller.py"
+    declarations = path.read_text(encoding="utf-8").partition("def create_controller(sim):")[0]
+    path.write_text(
+        declarations.replace(
+            "from botlab import Model, PolicyController, Robot, concat, project",
+            "from botlab import Controller, Motion, Robot, project",
+        ).replace('actor = Model("assets/policy.onnx")', 'clip = Motion("assets/clip_bin")')
+        + "class Load(Controller):\n"
+        "    loads = []\n"
+        "\n"
+        "    async def step(self, observation, frame):\n"
+        "        data = await clip.load()\n"
+        "        self.loads.append((data['frame_count'], data['fps'], len(data['joint_position'])))\n"
+        "        return [0.0]\n"
+        "\n"
+        "def create_controller(sim):\n"
+        "    return Load(robot)\n",
+        encoding="utf-8",
+    )
+    with open_headless(project) as run:
+        assert len(run.steps(3)) == 3
+        import importlib
+
+        loads = importlib.import_module("controller").Load.loads
+        # One completed load per step, the whole clip each time.
+        assert loads == [(4, 50.0, 4)] * 3
+        assert run.physics.data.time == pytest.approx(3 * 0.02)
 
 
 def test_motion_load_without_session_and_corrupt_resource_keep_errors(tmp_path: Path):

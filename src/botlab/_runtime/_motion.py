@@ -202,17 +202,20 @@ def load_motion_folder(files, source="inline:motion"):
                 )
             seen = set()
             for index, name in enumerate(names):
+                # The same rule as applyMotionMetadata: a name must be a
+                # non-blank string and unique. Surrounding whitespace is part
+                # of the name, as on the web (the lookup is exact).
                 if not isinstance(name, str):
                     raise ValueError(
                         f"[motionReference] metadata.json field {key} must contain "
                         f"{count} unique non-empty names; name at index {index} "
                         "must be a string"
                     )
-                if not name.strip() or name != name.strip():
+                if not name.strip():
                     raise ValueError(
                         f"[motionReference] metadata.json field {key} must contain "
                         f"{count} unique non-empty names; name at index {index} "
-                        "must be a non-empty string without surrounding whitespace"
+                        "must be a non-empty string"
                     )
                 if name in seen:
                     raise ValueError(

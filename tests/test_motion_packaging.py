@@ -166,6 +166,81 @@ def test_bin_folder_metadata_survives_packaging_and_loading(tmp_path: Path):
         assert packaged[key].tolist() == original[key].tolist()
 
 
+def _unpack(release: dict, root: Path) -> Path:
+    for path, data in release["entries"].items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return root
+
+
+def _physics_reading(tmp_path, metadata: bytes | None):
+    """A .bin motion folder (with the given metadata.json, if any) packaged,
+    unpacked, and read the way a native run reads it: through the physics
+    adapter resolving the resource source. Returns ``(real, unpacked)``."""
+    mujoco = pytest.importorskip("mujoco")
+    from botlab._runtime._physics import MujocoPhysics
+
+    project = tmp_path / "project"
+    project.mkdir()
+    _motion_project(project, "assets/motions/demos")
+    folder = project / "assets" / "motions" / "demos"
+    write_motion_folder(folder, frames=4, bodies=2, dofs=3)
+    if metadata is not None:
+        (folder / "metadata.json").write_bytes(metadata)
+    release = unpack_project_archive(create_project_archive(load_project(project)))
+    unpacked = _unpack(release, tmp_path / "unpacked")
+    assert ("assets/motions/demos/metadata.json" in release["entries"]) is (metadata is not None)
+
+    model = mujoco.MjModel.from_xml_string("<mujoco/>")
+
+    def physics(root):
+        return MujocoPhysics(
+            model, mujoco.MjData(model), mujoco,
+            path_resolver=lambda source: str(root / source),
+        )
+
+    return physics(project), physics(unpacked)
+
+
+NAMES = {"joint_names": ["hip", "knee", "ankle"], "body_names": ["pelvis", "foot"]}
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_packaged_motion_folder_loads_through_the_physics_runtime(tmp_path, with_metadata):
+    """#55: from the real folder and from the unpacked tree alike, the native
+    runtime's own loader keeps the names of a .bin folder — and the
+    seven-file layout without them loads exactly as before."""
+    np = pytest.importorskip("numpy")
+    metadata = json.dumps(NAMES).encode("utf-8") if with_metadata else None
+    real, unpacked = _physics_reading(tmp_path, metadata)
+    source = "assets/motions/demos"
+    expected = load_motion(tmp_path / "project" / source)
+    for motion in (real.load_motion(source), unpacked.load_motion(source),
+                   load_motion(tmp_path / "unpacked" / source)):
+        assert set(motion) == set(expected)
+        assert (motion["frame_count"], motion["body_count"], motion["dof_count"]) == (4, 2, 3)
+        assert motion["fps"] == 50.0
+        for key in ("joint_names", "body_names"):
+            assert motion.get(key) == (NAMES[key] if with_metadata else None)
+        for key in (
+            "body_position", "body_quaternion", "joint_position", "joint_velocity",
+            "body_linear_velocity", "body_angular_velocity",
+        ):
+            assert motion[key].dtype == np.dtype(np.float32)
+            assert motion[key].tolist() == expected[key].tolist()
+
+
+def test_packaged_broken_metadata_names_its_field_when_loaded(tmp_path):
+    """A bad metadata.json travels with the package like a good one; loading
+    it (real or unpacked) fails naming the field, as the web does."""
+    broken = json.dumps({"joint_names": ["hip", "knee"], "body_names": ["pelvis", "foot"]}).encode()
+    real, unpacked = _physics_reading(tmp_path, broken)
+    for physics in (real, unpacked):
+        with pytest.raises(ValueError, match=r"metadata.json field joint_names must contain 3"):
+            physics.load_motion("assets/motions/demos")
+
+
 @pytest.mark.parametrize(
     ("source", "expected"),
     [

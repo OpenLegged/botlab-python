@@ -169,6 +169,75 @@ def test_cli_headless_runs_custom_controller_without_viewer(tmp_path: Path):
     assert not (tmp_path / "browser-cache").exists()
 
 
+def _cli_headless(project: Path, *arguments: str, cwd: Path, **env_overrides: str):
+    """`botlab run --headless` as a subprocess, from ``cwd``, without a report
+    request inherited from the caller's environment unless overridden."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("BOTLAB_REPORT", "BOTLAB_REPORT_IO")
+    }
+    env.update({
+        "BOTLAB_STEPS": "3",
+        "BOTLAB_DISPLAY": "0",
+        "BOTLAB_RUNTIME_CACHE_DIR": str(cwd / "browser-cache"),
+        **env_overrides,
+    })
+    return subprocess.run(
+        [sys.executable, "-m", "botlab._cli", "run", str(project), "--headless", *arguments],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_cli_headless_report_flag_wins_over_the_environment_and_resolves_from_the_caller(tmp_path: Path):
+    """`botlab run --headless --report PATH` reaches the runner, beats
+    BOTLAB_REPORT, and a relative path is the caller's directory — not the
+    project's, which the runner enters."""
+    import json
+
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    _pendulum_project(project)
+    result = _cli_headless(project, "--report", "flag.json", cwd=caller, BOTLAB_REPORT="env.json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "completed 3 control steps" in result.stderr
+    assert "report written" in result.stderr
+    assert (caller / "flag.json").is_file()
+    assert not (caller / "env.json").exists()
+    assert not (project / "flag.json").exists()
+    report = json.loads((caller / "flag.json").read_text(encoding="utf-8"))
+    assert (report["format"], report["version"]) == ("botlab-run-report", 1)
+    assert (report["run"]["outcome"], report["run"]["steps_completed"]) == ("completed", 3)
+    assert report["io"] is None  # I/O stays opt-in
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_cli_headless_report_configuration_error_exits_2_before_running(tmp_path: Path):
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    _pendulum_project(project)
+    result = _cli_headless(project, "--report", "missing/r.json", cwd=caller)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "[botlab.run] --report directory does not exist" in result.stderr
+    assert "completed" not in result.stderr  # refused before anything ran
+    assert not (caller / "missing").exists()
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("mujoco") is None,
     reason="runtime extras not installed",
@@ -235,6 +304,55 @@ def test_cli_native_runs_custom_controller_through_the_editor_path(tmp_path, mon
     assert "embed.html" not in captured.out
     assert "completed 3 control steps" in captured.err
     assert not (scratch / "browser-cache").exists()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None,
+    reason="runtime extras not installed",
+)
+def test_cli_native_report_flag_reaches_the_runner_and_wins_over_the_environment(tmp_path, monkeypatch, capsys):
+    """Under --native the runner is a child process: --report travels to it as
+    BOTLAB_REPORT, overrides the variable the caller already had, and resolves
+    against the caller's directory (the child inherits it, not the project)."""
+    import json
+
+    from botlab import _native
+    from botlab._cli import main
+
+    scratch = tmp_path / "scratch"
+    ui_dir = scratch / "ui"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setenv("BOTLAB_STEPS", "3")
+    monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(scratch / "browser-cache"))
+    monkeypatch.setenv("BOTLAB_REPORT", str(tmp_path / "from-env.json"))
+    monkeypatch.delenv("BOTLAB_REPORT_IO", raising=False)
+    project = tmp_path / "project"
+    (project / "assets").mkdir(parents=True)
+    (project / "assets" / "robot.xml").write_text(PENDULUM_MJCF, encoding="utf-8")
+    (project / "controller.py").write_text(
+        PENDULUM_CONTROLLER.replace('"robot.xml"', '"assets/robot.xml"'), encoding="utf-8"
+    )
+    (project / "main.py").write_text(STANDARD_MAIN, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    arguments = ["run", str(project), "--native", "--no-browser",
+                 "--host", "127.0.0.1", "--port", "0"]
+
+    assert main([*arguments, "--report", "from-flag.json"]) == 0
+    assert "completed 3 control steps" in capsys.readouterr().err
+    assert (tmp_path / "from-flag.json").is_file()
+    assert not (tmp_path / "from-env.json").exists()
+    assert not (project / "from-flag.json").exists()
+    report = json.loads((tmp_path / "from-flag.json").read_text(encoding="utf-8"))
+    assert (report["run"]["outcome"], report["run"]["steps_completed"]) == ("completed", 3)
+
+    # An empty --report is no request (the runner's own rule): it leaves the
+    # environment's report in place instead of blanking it.
+    assert main([*arguments, "--report", ""]) == 0
+    assert "completed 3 control steps" in capsys.readouterr().err
+    assert (tmp_path / "from-env.json").is_file()
+    assert json.loads((tmp_path / "from-env.json").read_text(encoding="utf-8"))["version"] == 1
 
 
 def test_native_refuses_a_non_loopback_host(project_dir, capsys):

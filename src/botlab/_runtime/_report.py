@@ -10,10 +10,14 @@ statistics of the recorded values.
 
 The schema is the ``botlab-run-report`` version 1 document of BotLab's
 ``docs/local-python-runtime.md``; ``VERSION`` changes whenever it does. This
-repository adds one field for the multi-robot projects only it can run:
+repository adds fields for the multi-robot projects only it can run:
 ``robots`` carries every declared robot's floating-base section in the same
-shape as ``base``, which stays the primary robot's. A single-robot report has
-no ``robots`` key and is byte-for-byte the documented layout.
+shape as ``base``, which stays the primary robot's, and an I/O sidecar
+(``BOTLAB_REPORT_IO=1``) of a controller group keeps every member apart —
+``io.robots`` holds each robot's policy-order action (``io.action`` is null:
+a group has no single one) and ``io.models`` names a member's node
+``"<robot>:<id>"``. A single-robot report has neither key and is
+byte-for-byte the documented layout.
 
 This module is stdlib-only so a run that fails before the runtime extras
 load still gets its report; NumPy is imported only to write the I/O sidecar,
@@ -105,6 +109,9 @@ class RunReport:
         self._metrics = {}
         self._models = {}
         self._actions = []
+        # robot id -> [(step, action)]: the members of a controller group, each
+        # its own policy-action stream.
+        self._robot_actions = {}
 
     @property
     def records_io(self):
@@ -186,8 +193,13 @@ class RunReport:
             for name, value in values.items():
                 columns[name].append(np.array(value))  # a copy: feeds alias live buffers
 
-    def record_action(self, step, action):
-        self._actions.append((step, action))
+    def record_action(self, step, action, robot_id=None):
+        """The policy-order action of control step ``step``: the single
+        plan's, or — with ``robot_id`` — one controller group member's."""
+        if robot_id is None:
+            self._actions.append((step, action))
+        else:
+            self._robot_actions.setdefault(robot_id, []).append((step, action))
 
     # -- output -------------------------------------------------------------------
 
@@ -259,27 +271,27 @@ class RunReport:
                     })
             models.append(entry)
 
-        action = None
-        if self._actions:
-            arrays["action.step"] = np.asarray(
-                [step for step, _ in self._actions], dtype=np.int64
+        action = _write_action(arrays, "action", self._actions, "policy action")
+        # A controller group has no single policy-order action: every member's
+        # is its own stream, named by its robot like the ``robots`` base
+        # sections. A single-plan report has no ``robots`` here.
+        robots = {}
+        for index, (robot_id, actions) in enumerate(self._robot_actions.items()):
+            entry = _write_action(
+                arrays, f"robot{index}.action", actions, f"{robot_id} policy action"
             )
-            arrays["action.value"] = _stack(
-                [values for _, values in self._actions], "policy action"
-            )
-            action = {
-                "order": "policy",
-                "step": "action.step",
-                "value": "action.value",
-                "shape": list(arrays["action.value"].shape),
-            }
+            if entry is not None:
+                robots[robot_id] = entry
 
         _replace_atomically(self.io_path, lambda handle: np.savez(handle, **arrays))
-        return {
+        document = {
             "file": os.path.basename(self.io_path),
             "action": action,
             "models": models,
         }
+        if robots:
+            document["robots"] = robots
+        return document
 
     def _error_record(self, error, step):
         frame = _project_frame(error, self._directory)
@@ -341,6 +353,25 @@ def _stack(values, label):
             f"[botlab.report] {label} changed shape during the run: {sorted(shapes)}"
         )
     return np.stack(values)
+
+
+def _write_action(arrays, prefix, actions, label):
+    """One policy-action stream as ``<prefix>.step`` / ``<prefix>.value``
+    arrays and the ``io`` entry naming them; None when nothing was recorded."""
+    import numpy as np
+
+    if not actions:
+        return None
+    arrays[f"{prefix}.step"] = np.asarray(
+        [step for step, _ in actions], dtype=np.int64
+    )
+    arrays[f"{prefix}.value"] = _stack([values for _, values in actions], label)
+    return {
+        "order": "policy",
+        "step": f"{prefix}.step",
+        "value": f"{prefix}.value",
+        "shape": list(arrays[f"{prefix}.value"].shape),
+    }
 
 
 def _type_name(error):
