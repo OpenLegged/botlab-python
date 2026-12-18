@@ -38,6 +38,7 @@ from typing import Any
 
 import numpy as np
 
+from .._compat import SLOTS, zip
 from .protocol import MAX_FRAME_BYTES
 
 # ---------------------------------------------------------------------------
@@ -386,7 +387,7 @@ def _pack_into_f32_scalar(value: float) -> memoryview:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoWireHeader:
     type: int
     flags: int
@@ -397,7 +398,7 @@ class OmoWireHeader:
     meta_size: int
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoSection:
     name: str
     dtype: int
@@ -406,7 +407,7 @@ class OmoSection:
     byte_length: int
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoFrame:
     header: OmoWireHeader
     bytes: memoryview
@@ -415,13 +416,13 @@ class OmoFrame:
     document: dict[str, Any] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoInputStatus:
     name: str
     valid: bool
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoStateView:
     target_id: str
     generation: int
@@ -441,7 +442,7 @@ class OmoStateView:
     controls: list[dict[str, Any]] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoCommandOutput:
     kind: int
     nu: int
@@ -450,7 +451,7 @@ class OmoCommandOutput:
     substep_pd: dict[str, Any] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoCommand:
     target_id: str | None
     generation: int
@@ -469,7 +470,7 @@ class OmoCommand:
     step_substeps: int | None = None
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoReceipt:
     accepted: bool
     sequence: int | None
@@ -481,7 +482,7 @@ class OmoReceipt:
     kind: str | None = None
 
 
-@dataclass(slots=True)
+@dataclass(**SLOTS)
 class OmoSensorEntry:
     id: str
     kind: str
