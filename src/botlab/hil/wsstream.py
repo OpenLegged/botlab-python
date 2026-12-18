@@ -94,10 +94,12 @@ def gateway_url(endpoint: str, channel: str, device: str) -> str:
 
 
 def connect_gateway(endpoint: str, channel: str, device: str, token: str) -> WebSocketStream:
-    """Dial a loopback WS gateway with bearer authentication.
+    """Dial a WS gateway with bearer authentication.
 
-    Cross-machine connections use SSH forwarding. Exactly one dial is attempted;
-    the agent or coordinator owns reconnection after a failed attempt.
+    The origin must be loopback or a private LAN/USB address (see
+    ``protocol.gateway_endpoint``); anything else needs SSH forwarding. Exactly
+    one dial is attempted; the agent or coordinator owns reconnection after a
+    failed attempt.
     """
     endpoint = gateway_endpoint(endpoint)
     try:

@@ -5,7 +5,8 @@ the agent and SSH topology on a private Docker bridge. It does not operate a
 robot or exercise the OMO controller pipe.
 
 - The board container runs sshd, a loopback HIL gateway, a resident agent and
-  its inference worker.
+  its inference backend: in-process, the agent's default, or a killable worker
+  subprocess with `--agent-arg=--worker-mode=process`.
 - The laptop container forwards the gateway with SSH and runs a Python client
   that models BotLab's HIL v2 binary tensor codec. It sends random inputs to
   actual ONNX models in template order. It does not simulate browser rendering,
