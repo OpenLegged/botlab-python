@@ -858,7 +858,7 @@ class MujocoPhysics:
         return np.asarray(values, dtype=np.float64).tolist()
 
     def load_motion(self, motion_id):
-        from ._motion import MOTION_REQUIRED_FILES, load_motion_folder, load_motion_npz
+        from ._motion import load_motion_directory, load_motion_npz
 
         resource = self._resources.get(str(motion_id))
         if resource is not None:
@@ -876,16 +876,7 @@ class MujocoPhysics:
             )
         path = self._path_resolver(source) if self._path_resolver is not None else source
         if os.path.isdir(path):
-            files = {}
-            for name in MOTION_REQUIRED_FILES:
-                file_path = os.path.join(path, name)
-                if not os.path.isfile(file_path):
-                    raise ValueError(
-                        f"[motionReference] {path} is missing required file {name}"
-                    )
-                with open(file_path, "rb") as handle:
-                    files[name] = handle.read()
-            return load_motion_folder(files, path)
+            return load_motion_directory(path)
         if not os.path.isfile(path):
             raise ValueError(f'[botlab] motion source "{source}" was not found')
         if not path.lower().endswith(".npz"):

@@ -323,6 +323,9 @@ class LocalRuntimeSession:
         self._command_plans = []
         self._published_readback = None
         self._queried_keys = set()
+        # Static obs-user-input key codes of the registered plans, collected
+        # once per session at registration/reset rather than per control step.
+        self._declared_user_input_key_codes = frozenset()
         self._published_claimed = None
         # Ray scans and physics-step sensor samples (``obs-ray-scan`` /
         # ``obs-sensor-samples``): the physics steps of a control step the
@@ -543,6 +546,7 @@ class LocalRuntimeSession:
             self._attach_action_hook(modifier, executor, nodes)
         self._declare_scans([("", plan.get("robot"), nodes)])
         self._publish_command_nodes()
+        self._rebuild_declared_user_input_keys()
         self._report_controller("policy", [(None, nodes, executor)])
 
     def _declare_sensor_samples_width(self, plans, check_only=False):
@@ -713,7 +717,9 @@ class LocalRuntimeSession:
             return
         from ._command_input import queried_key_codes
 
-        codes = sorted(self._queried_keys | queried_key_codes())
+        codes = sorted(
+            self._queried_keys | self._declared_user_input_key_codes | queried_key_codes()
+        )
         if codes and codes != self._published_claimed:
             self._published_claimed = codes
             self._display.publish_intro({"type": "claimedKeys", "codes": codes})
@@ -886,6 +892,7 @@ class LocalRuntimeSession:
         self._report_controller("policy")
         self._declare_scans(scan_plans)
         self._publish_command_nodes()
+        self._rebuild_declared_user_input_keys()
 
     def _inject_motion_data(self, nodes, motion_assets):
         """Motion bytes load host-side (browser: asset registry); inject locally.
@@ -1331,7 +1338,7 @@ class LocalRuntimeSession:
     def readMujoco(self, robot_id, query, target=None, start=None, length=None):
         return self._physics.read_mujoco(robot_id, query, target, start, length)
 
-    def loadMotion(self, motion_id):
+    async def loadMotion(self, motion_id):
         return self._physics.load_motion(motion_id)
 
     def updateHeightfield(self, terrain_id, heights):
@@ -1620,6 +1627,7 @@ class LocalRuntimeSession:
         reset_camera_observation_state()
         for entry in self._groups:
             entry["executor"].reset()
+        self._rebuild_declared_user_input_keys()
         self._physics.reset(placement)
 
     def _broadcast_reset_pose(self):
@@ -1997,6 +2005,7 @@ class LocalRuntimeSession:
         reset_camera_observation_state()
         for plan in self.compiled_plans():
             plan["executor"].reset()
+        self._rebuild_declared_user_input_keys()
         if reset_physics:
             self._physics.reset(placement)
 
@@ -2117,6 +2126,7 @@ class LocalRuntimeSession:
                 set_input_snapshot(self._step_samples)
             for plan in plans:
                 plan["executor"].reset()
+            self._rebuild_declared_user_input_keys()
             for binding in self._custom_bindings:
                 binding["processor"].reset()
             if self._reset_callback is not None:
@@ -2161,15 +2171,14 @@ class LocalRuntimeSession:
             completed=self.completed, metrics=dict(self._metrics),
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
-            readback=self.command_readback(),
-            claimed_keys=sorted(self._queried_keys | self._declared_user_input_keys()),
+            readback=self.command_readback() if self._command_node_ids else {},
+            claimed_keys=sorted(
+                self._queried_keys | self._declared_user_input_key_codes
+            ),
         )
 
-    def _declared_user_input_keys(self):
-        """The key codes this session's ``obs-user-input`` nodes declare: the
-        page claims them (preventDefault) and forwards them, like the keys a
-        Python controller asks ``key_pressed`` about. Read off the registered
-        plans, so another session's nodes in the same process do not count."""
+    def _collect_declared_user_input_keys(self):
+        """Collect the ``obs-user-input`` key codes of the registered plans."""
         return {
             str(code)
             for plan in self.compiled_plans()
@@ -2177,6 +2186,20 @@ class LocalRuntimeSession:
             if node.get("type") == "obs-user-input"
             for code in (node.get("data") or {}).get("keys") or ()
         }
+
+    def _rebuild_declared_user_input_keys(self):
+        """Refresh the session's cached static key codes after plan changes/reset."""
+        self._declared_user_input_key_codes = frozenset(
+            self._collect_declared_user_input_keys()
+        )
+
+    def _declared_user_input_keys(self):
+        """The key codes this session's ``obs-user-input`` nodes declare: the
+        page claims them (preventDefault) and forwards them, like the keys a
+        Python controller asks ``key_pressed`` about. The set is cached at
+        registration/reset so another session's nodes in the same process do
+        not count and steady-state steps never walk the plan nodes."""
+        return set(self._declared_user_input_key_codes)
 
     def _compute_custom(self, frame, data):
         """A custom controller's step against one frozen snapshot."""

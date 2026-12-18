@@ -634,3 +634,288 @@ def create_controller(sim):
             "ctrl_indices", "qpos_indices", "qvel_indices",
         }
         assert list(substep_pd["kps"]) == [5.0]
+
+
+# ---------------------------------------------------------------------------
+# per-session static key declarations and command readback fast paths
+# ---------------------------------------------------------------------------
+
+
+class _UserInputSource:
+    is_observation = True
+
+    def __init__(self):
+        self.output_buffers = [[0.0]]
+
+    def init(self, config, input_dims):
+        self.output_buffers = [[0.0] * int(config.get("dim", 1))]
+
+    def compute(self, inputs):
+        pass
+
+
+def _key_plan(keys=None, node_id="ui", values=(1.0, 2.0)):
+    from tests.runtime.test_host_runtime import simple_plan
+
+    plan = simple_plan()
+    plan["nodes"][0]["data"]["values"] = list(values)
+    if keys is not None:
+        plan["nodes"].insert(0, {
+            "id": node_id, "type": "obs-user-input",
+            "data": {"keys": list(keys), "dim": len(keys) + 84},
+        })
+        plan["edges"].append({
+            "id": "e-ui", "source": node_id, "target": "sink",
+            "sourcePort": "out-0", "targetPort": "in-1",
+        })
+    return plan
+
+
+def _key_session():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import FAKE_REGISTRY, SpyPhysics
+
+    return LocalRuntimeSession(
+        SpyPhysics(),
+        registry={**FAKE_REGISTRY, "obs-user-input": _UserInputSource},
+    )
+
+
+def _step_plan(session, index=0, last_action=None, fill=None):
+    return session.compute_control(ControllerInput(
+        index=index,
+        fill_observations=fill or (lambda *_: None),
+        last_action=last_action,
+    ))
+
+
+def test_plan_without_user_input_keeps_empty_claimed_keys():
+    session = _key_session()
+    try:
+        session.registerPolicyController(_key_plan(None))
+        assert session._declared_user_input_keys() == set()
+        result = _step_plan(session)
+        assert result.claimed_keys == []
+    finally:
+        session.close()
+
+
+def test_static_and_dynamic_keys_are_merged_deduped_and_sorted():
+    session = _key_session()
+    try:
+        session.registerPolicyController(_key_plan(["KeyW", "Space", "KeyW"]))
+        assert session._declared_user_input_keys() == {"KeyW", "Space"}
+        assert session.key_pressed("w") is False  # normalized to KeyW, overlaps static
+        assert session.key_pressed("KeyA") is False
+        result = _step_plan(session)
+        # Static and dynamically queried keys dedupe and sort together.
+        assert result.claimed_keys == ["KeyA", "KeyW", "Space"]
+        # Steady-state steps do not walk the plan nodes to extract declarations.
+        touched = []
+
+        class CountingNodes(list):
+            def __iter__(self):
+                touched.append(1)
+                return super().__iter__()
+
+        session._plan_nodes = CountingNodes(session._plan_nodes)
+        for index in range(1, 4):
+            step = _step_plan(session, index)
+            assert step.claimed_keys == ["KeyA", "KeyW", "Space"]
+        assert touched == []
+    finally:
+        session.close()
+
+
+def test_group_claimed_keys_union_and_sessions_stay_isolated():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import (
+        FAKE_REGISTRY,
+        GROUP_LAYOUTS,
+        GroupSpyPhysics,
+        _declare_two_robots,
+    )
+
+    _declare_two_robots()
+    first = LocalRuntimeSession(
+        GroupSpyPhysics(GROUP_LAYOUTS),
+        registry={**FAKE_REGISTRY, "obs-user-input": _UserInputSource},
+    )
+    second = _key_session()
+    try:
+        controllers = []
+        for robot_id, keys in (("first", ["KeyB"]), ("second", ["KeyA", "KeyB"])):
+            plan = _key_plan(keys)
+            plan["robot"] = robot_id
+            controllers.append(plan)
+        first.registerPolicyController({"version": 1, "controllers": controllers})
+        assert first._declared_user_input_keys() == {"KeyA", "KeyB"}
+        assert first.key_pressed("KeyC") is False
+        result = _step_plan(first)
+        assert result.claimed_keys == ["KeyA", "KeyB", "KeyC"]
+
+        second.registerPolicyController(_key_plan(["KeyD"]))
+        assert second.key_pressed("KeyC") is False
+        other = _step_plan(second)
+        assert other.claimed_keys == ["KeyC", "KeyD"]
+    finally:
+        second.close()
+        first.close()
+
+
+def test_reset_and_plan_replacement_refresh_static_keys():
+    session = _key_session()
+    try:
+        session.registerPolicyController(_key_plan(["KeyA", "KeyB"]))
+        assert _step_plan(session).claimed_keys == ["KeyA", "KeyB"]
+
+        session.reset_for_run(reset_physics=False)
+        assert session._declared_user_input_keys() == {"KeyA", "KeyB"}
+        assert _step_plan(session).claimed_keys == ["KeyA", "KeyB"]
+
+        session.registerPolicyController(_key_plan(None))
+        assert session._declared_user_input_keys() == set()
+        assert _step_plan(session).claimed_keys == []
+
+        session.registerPolicyController(_key_plan(["KeyC"]))
+        assert session._declared_user_input_keys() == {"KeyC"}
+        assert _step_plan(session).claimed_keys == ["KeyC"]
+    finally:
+        session.close()
+
+
+class _CommandSource:
+    is_observation = True
+
+    def __init__(self):
+        self.output_buffers = [[0.0]]
+
+    def init(self, config, input_dims):
+        values = config.get("values", [0.0] * int(config.get("dim", 1)))
+        self.output_buffers = [list(values)]
+
+    def compute(self, inputs):
+        pass
+
+
+def _command_plan(command_id="cmd", parameter="x"):
+    from tests.runtime.test_host_runtime import simple_plan
+
+    plan = simple_plan()
+    plan["nodes"].insert(0, {
+        "id": command_id, "type": "obs-commands",
+        "data": {
+            "dim": 1, "values": [0.0], "commandMode": "keyboard",
+            "parameterNames": [parameter],
+        },
+    })
+    plan["edges"].append({
+        "id": "e-cmd", "source": command_id, "target": "sink",
+        "sourcePort": "out-0", "targetPort": "in-1",
+    })
+    return plan
+
+
+def _command_session():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import FAKE_REGISTRY, SpyPhysics
+
+    return LocalRuntimeSession(
+        SpyPhysics(),
+        registry={**FAKE_REGISTRY, "obs-commands": _CommandSource},
+    )
+
+
+def test_plan_without_commands_returns_fresh_empty_readback_without_calls():
+    session = _command_session()
+    try:
+        session.registerPolicyController(_key_plan(None))
+        assert session._command_node_ids == ()
+        original = session.command_readback
+        calls = []
+
+        def counting_readback():
+            calls.append(1)
+            return original()
+
+        session.command_readback = counting_readback
+        first = _step_plan(session, 0)
+        second = _step_plan(session, 1)
+        assert calls == []
+        assert first.readback == {} and second.readback == {}
+        assert first.readback is not second.readback
+        first.readback["x"] = 1.0
+        third = _step_plan(session, 2)
+        assert third.readback == {}
+        assert second.readback == {}
+    finally:
+        session.close()
+
+
+def test_command_readback_retains_last_values_and_isolates_sessions():
+    from botlab._runtime import _command_input
+
+    first = _command_session()
+    second = _command_session()
+    try:
+        first.registerPolicyController(_command_plan("cmd-a", "x"))
+        second.registerPolicyController(_command_plan("cmd-b", "y"))
+        assert first._command_node_ids == ("cmd-a",)
+        assert second._command_node_ids == ("cmd-b",)
+        _command_input.report_command_readback(
+            "cmd-a", {"parameterNames": ["x"]}, [0.25]
+        )
+        _command_input.report_command_readback(
+            "cmd-b", {"parameterNames": ["y"]}, [0.75]
+        )
+        first_result = _step_plan(first, 0)
+        assert first_result.readback == {"x": 0.25}
+        # No new input keeps the last value, and sessions never see each other.
+        again = _step_plan(first, 1)
+        assert again.readback == {"x": 0.25}
+        second_result = _step_plan(second, 0)
+        assert second_result.readback == {"y": 0.75}
+        first_result.readback["x"] = 9.0
+        assert _step_plan(first, 2).readback == {"x": 0.25}
+        # The underlying API keeps None (all nodes) distinct from () (none).
+        assert _command_input.command_readback(None) == {"x": 0.25, "y": 0.75}
+        assert _command_input.command_readback(()) == {}
+    finally:
+        second.close()
+        first.close()
+
+
+def test_group_command_readback_merges_owner_scoped_nodes():
+    from botlab._runtime import _command_input
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import (
+        FAKE_REGISTRY,
+        GROUP_LAYOUTS,
+        GroupSpyPhysics,
+        _declare_two_robots,
+    )
+
+    _declare_two_robots()
+    session = LocalRuntimeSession(
+        GroupSpyPhysics(GROUP_LAYOUTS),
+        registry={**FAKE_REGISTRY, "obs-commands": _CommandSource},
+    )
+    try:
+        controllers = []
+        for robot_id, parameter in (("first", "x"), ("second", "y")):
+            plan = _command_plan("commands", parameter)
+            plan["robot"] = robot_id
+            controllers.append(plan)
+        session.registerPolicyController({"version": 1, "controllers": controllers})
+        assert session._command_node_ids == ("first:commands", "second:commands")
+        _command_input.report_command_readback(
+            "first:commands", {"parameterNames": ["x"]}, [0.5]
+        )
+        _command_input.report_command_readback(
+            "second:commands", {"parameterNames": ["y"]}, [1.5]
+        )
+        result = _step_plan(session, 0)
+        assert result.readback == {"x": 0.5, "y": 1.5}
+    finally:
+        session.close()
+        _command_input.release_all_command_nodes()

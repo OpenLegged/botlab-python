@@ -10,6 +10,9 @@ with parameter overrides that take effect mid-rollout.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import sys
 from pathlib import Path
 
@@ -244,6 +247,147 @@ def test_load_motion_reads_both_layouts(tmp_path: Path):
     assert folder["frame_count"] == npz["frame_count"]
     assert folder["dof_count"] == npz["dof_count"]
     assert folder["fps"] == npz["fps"] == 50.0
+    assert "joint_names" not in folder and "body_names" not in folder
+
+
+def test_load_motion_folder_keeps_metadata_names(tmp_path: Path):
+    folder = tmp_path / "clip"
+    write_motion_folder(folder, frames=4, bodies=2, dofs=3)
+    metadata = {
+        "joint_names": ["hip", "knee", "ankle"],
+        "body_names": ["pelvis", "foot"],
+    }
+    (folder / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    motion = load_motion(folder)
+    assert motion["joint_names"] == metadata["joint_names"]
+    assert motion["body_names"] == metadata["body_names"]
+    assert motion["frame_count"] == 4
+    np = pytest.importorskip("numpy")
+    assert motion["joint_position"].dtype == np.dtype(np.float32)
+    assert motion["joint_position"].shape == (4 * 3,)
+
+    # A single declared name field is allowed; the other stays absent.
+    (folder / "metadata.json").write_text(
+        json.dumps({"joint_names": metadata["joint_names"]}), encoding="utf-8"
+    )
+    motion = load_motion(folder)
+    assert motion["joint_names"] == metadata["joint_names"]
+    assert "body_names" not in motion
+
+    (folder / "metadata.json").write_text(
+        json.dumps({"body_names": metadata["body_names"]}), encoding="utf-8"
+    )
+    motion = load_motion(folder)
+    assert motion["body_names"] == metadata["body_names"]
+    assert "joint_names" not in motion
+
+
+def test_motion_folder_metadata_is_shared_by_headless_and_physics(tmp_path: Path):
+    np = pytest.importorskip("numpy")
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    folder = project / "assets" / "clip"
+    write_motion_folder(folder, frames=4, bodies=2, dofs=3)
+    metadata = {
+        "joint_names": ["hip", "knee", "ankle"],
+        "body_names": ["pelvis", "foot"],
+    }
+    (folder / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    with open_headless(project) as run:
+        direct = load_motion(folder)
+        via_run = run.load_motion("assets/clip")
+        via_physics = run.physics.load_motion(str(folder))
+        for motion in (direct, via_run, via_physics):
+            assert motion["joint_names"] == metadata["joint_names"]
+            assert motion["body_names"] == metadata["body_names"]
+            assert motion["frame_count"] == 4
+            np.testing.assert_array_equal(motion["joint_position"], direct["joint_position"])
+            np.testing.assert_array_equal(motion["body_position"], direct["body_position"])
+
+
+def _assert_motions_equal(actual, expected):
+    np = pytest.importorskip("numpy")
+    assert set(actual) == set(expected)
+    for key in ("frame_count", "body_count", "dof_count", "fps"):
+        assert actual[key] == expected[key], key
+    for key in (
+        "joint_position", "joint_velocity", "body_position",
+        "body_quaternion", "body_linear_velocity", "body_angular_velocity",
+    ):
+        assert actual[key].dtype == expected[key].dtype == np.dtype(np.float32)
+        assert actual[key].ndim == 1
+        np.testing.assert_array_equal(actual[key], expected[key], key)
+
+
+def test_motion_load_await_matches_sync_interfaces(tmp_path: Path):
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    write_motion_npz(project / "assets" / "clip.npz")
+    write_motion_folder(project / "assets" / "clip_bin")
+    controller = project / "controller.py"
+    controller.write_text(
+        controller.read_text(encoding="utf-8")
+        + '\nfrom botlab import Motion\n'
+        + 'clip_npz = Motion("assets/clip.npz")\n'
+        + 'clip_bin = Motion("assets/clip_bin")\n',
+        encoding="utf-8",
+    )
+    with open_headless(project) as run:
+        import importlib
+
+        module = importlib.import_module("controller")
+        assert inspect.iscoroutinefunction(run.session.loadMotion)
+        assert not inspect.iscoroutinefunction(run.physics.load_motion)
+        for attribute, source in (
+            ("clip_npz", "assets/clip.npz"),
+            ("clip_bin", "assets/clip_bin"),
+        ):
+            botlab_sync = load_motion(source, project=project)
+            headless_sync = run.load_motion(source)
+            physics_sync = run.physics.load_motion(str(project / source))
+            assert not inspect.isawaitable(botlab_sync)
+            assert not inspect.isawaitable(headless_sync)
+            assert not inspect.isawaitable(physics_sync)
+            loaded = asyncio.run(getattr(module, attribute).load())
+            for expected in (botlab_sync, headless_sync, physics_sync):
+                _assert_motions_equal(loaded, expected)
+
+
+def test_motion_load_without_session_and_corrupt_resource_keep_errors(tmp_path: Path):
+    from botlab import Motion, _host
+
+    _host.set_runtime_session(None)
+    motion = Motion._from_id("assets/clip.npz")
+    with pytest.raises(BotLabError, match="requires the live simulation runtime"):
+        asyncio.run(motion.load())
+
+    project = _pendulum_project(tmp_path / "proj", IDENTITY_ONNX)
+    clip = project / "assets" / "clip.npz"
+    write_motion_npz(clip)
+    folder = project / "assets" / "clip_bin"
+    write_motion_folder(folder)
+    controller = project / "controller.py"
+    controller.write_text(
+        controller.read_text(encoding="utf-8")
+        + '\nfrom botlab import Motion\n'
+        + 'clip_npz = Motion("assets/clip.npz")\n'
+        + 'clip_bin = Motion("assets/clip_bin")\n',
+        encoding="utf-8",
+    )
+    with open_headless(project) as run:
+        import importlib
+
+        module = importlib.import_module("controller")
+        clip.write_bytes(b"not an npz archive")
+        with pytest.raises(ValueError, match="not a valid NPZ archive"):
+            run.load_motion("assets/clip.npz")
+        with pytest.raises(ValueError, match="not a valid NPZ archive"):
+            asyncio.run(module.clip_npz.load())
+
+        (folder / "joint_pos.bin").write_bytes(b"not-a-valid-motion-bin" + b"\x00" * 8)
+        with pytest.raises(ValueError, match="invalid NPZ magic"):
+            run.load_motion("assets/clip_bin")
+        with pytest.raises(ValueError, match="invalid NPZ magic"):
+            asyncio.run(module.clip_bin.load())
 
 
 def test_close_evicts_cached_model_sessions(tmp_path: Path):
