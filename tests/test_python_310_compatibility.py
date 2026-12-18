@@ -3,7 +3,8 @@
 The CI matrix runs the whole suite on 3.10, which catches the code paths the
 tests reach. This guard is the second net: it parses every packaged module and
 script with the 3.8 grammar (newer syntax fails on any interpreter) and flags
-stdlib names that only exist on 3.11+ where they are used unguarded.
+stdlib names that only exist on 3.11+ where they are used unguarded, and the
+3.10-only keyword arguments that fail only where they run.
 """
 
 from __future__ import annotations
@@ -32,6 +33,13 @@ GUARDED_CALLS = {
 }
 # modules only imported with a fallback import next to them
 GUARDED_IMPORTS = {"tomllib": "tomli"}
+# keyword arguments that only exist from 3.10, and what to write instead
+NEWER_KEYWORDS = {
+    "zip": ("strict", "import `zip` from botlab._compat in this module"),
+    "dataclass": ("slots", "import `SLOTS` from botlab._compat and write `@dataclass(**SLOTS)`"),
+}
+# where the compat layer is imported from: botlab._compat, or its public face botlab.compat
+COMPAT_MODULES = {"_compat", "compat"}
 
 
 def _sources():
@@ -103,6 +111,36 @@ def test_sources_avoid_unguarded_3_11_plus_stdlib_names():
                 problems.append(
                     f"{path.relative_to(REPO_ROOT)}: imports {module} (3.11+) without the "
                     f"`{fallback}` fallback"
+                )
+    assert not problems, "\n".join(problems)
+
+
+def test_sources_take_the_3_10_only_keywords_from_the_compat_layer():
+    """``slots`` and ``strict`` raise TypeError on 3.8 and 3.9, and only where they run: as a
+    module imports, or when a loop is first reached. ``botlab._compat`` has a ``zip`` for every
+    supported interpreter and a ``SLOTS`` that is empty before 3.10."""
+    problems = []
+    for path in _sources():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        shimmed = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[-1] in COMPAT_MODULES:
+                    shimmed.update(alias.name for alias in node.names)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            called = _module_name(node.func)
+            for owner, (keyword, advice) in NEWER_KEYWORDS.items():
+                if called not in (owner, f"builtins.{owner}", f"dataclasses.{owner}"):
+                    continue
+                if not any(argument.arg == keyword for argument in node.keywords):
+                    continue
+                if called == owner and owner in shimmed:
+                    continue  # the bare name is bound to the compat layer's
+                problems.append(
+                    f"{path.relative_to(REPO_ROOT)}:{node.lineno}: {owner}({keyword}=...) is "
+                    f"3.10+; {advice}"
                 )
     assert not problems, "\n".join(problems)
 
