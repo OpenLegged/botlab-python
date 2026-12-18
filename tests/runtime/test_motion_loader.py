@@ -266,11 +266,6 @@ class LoadMotionFolderTest(unittest.TestCase):
                 "non-empty string",
             ),
             (
-                {"body_names": [" pelvis"]},
-                "body_names",
-                "surrounding whitespace",
-            ),
-            (
                 {"body_names": [123]},
                 "body_names",
                 "must be a string",
@@ -278,6 +273,11 @@ class LoadMotionFolderTest(unittest.TestCase):
             (
                 {"joint_names": "joints"},
                 "joint_names",
+                "must be a list",
+            ),
+            (
+                {"body_names": None},
+                "body_names",
                 "must be a list",
             ),
         ]
@@ -290,6 +290,24 @@ class LoadMotionFolderTest(unittest.TestCase):
                 message = str(ctx.exception)
                 self.assertIn(field, message)
                 self.assertIn(reason, message)
+
+    def test_metadata_name_rule_matches_the_web(self):
+        """applyMotionMetadata (motionReference.ts) is the single source of
+        truth: a name must be a non-blank string and unique — whitespace
+        around it is part of the name, exactly as the browser resolves it."""
+        files = golden_motion_files()
+        files["metadata.json"] = json.dumps({"body_names": [" pelvis"]}).encode()
+        motion = _motion.load_motion_folder(files)
+        self.assertEqual(motion["body_names"], [" pelvis"])
+        files["metadata.json"] = json.dumps({"body_names": ["pelvis\t"]}).encode()
+        self.assertEqual(_motion.load_motion_folder(files)["body_names"], ["pelvis\t"])
+        # Blank (empty or whitespace-only) names stay errors on both sides.
+        for blank in ("", " ", "\t\n"):
+            files["metadata.json"] = json.dumps({"body_names": [blank]}).encode()
+            with self.subTest(blank=blank), self.assertRaisesRegex(
+                ValueError, "body_names.*non-empty string"
+            ):
+                _motion.load_motion_folder(files)
 
     def test_directory_reader_includes_optional_metadata(self):
         import os

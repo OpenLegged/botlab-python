@@ -311,7 +311,9 @@ def run_native(
     report_path: str | None = None,
 ) -> int:
     """Serve the editor and drive the native runner until it exits."""
-    env = {} if report_path is None else {"BOTLAB_REPORT": report_path}
+    # An empty --report is no request (the runner's own rule): it leaves
+    # BOTLAB_REPORT alone instead of blanking it, like --headless does.
+    env = {} if not report_path else {"BOTLAB_REPORT": report_path}
     runner = NativeRunner(project_dir, env=env)
     httpd, base_url = start_project_server(
         project_dir, host, port, ui_dir=ensure_browser_runtime(), native_runner=runner

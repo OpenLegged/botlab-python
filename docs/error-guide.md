@@ -82,6 +82,8 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 | `[mujocoWorker] ray scan needs mj_multiRay, which this MuJoCo build does not provide` | 安装的 MuJoCo 里没有 `mj_multiRay`（低于项目支持的 3.2） | 升级 `mujoco` 到 3.2 或更高；3.2 起的所有版本都能给出与浏览器相同的测距，只是投射方式由 runner 在首次投射时实测选定 |
 | `[SampleHoldProcessor] every must be a positive integer` / `[SignalDropoutProcessor] probability must be a finite number in [0, 1]` / `seed must be a uint32 integer` / `fill must …` / `input dimensions changed after init` | `sample_hold` / `dropout` 的配置或输入宽度不对；这些配置不做字符串、布尔转换 | `every` 正整数；`probability` 0–1 的数；`seed` 显式 uint32；`fill` 一个数或与信号等宽的数列 |
 | `[SampleHoldProcessor] input[i] must be finite` / `[SignalDropoutProcessor] input[i] must be finite` | 上游信号出现非有限值；保持期间同样报错，不被保持掩盖 | 检查上游观测 |
+| `[motionReference] metadata.json field joint_names must contain N unique non-empty names…`（或 `body_names`） | 七文件 `.bin` 动作目录的可选 `metadata.json` 里名称数量与关节数 / 刚体数不符、空白、重复或不是字符串；报错指出字段与下标 | 名称数 = `joint_pos.bin` 的列数 / `body_pos_w.bin` 的刚体数，逐个非空且唯一；只声明 `joint_names`、`body_names` 其中一项也可以，规则与网页端相同 |
+| `[MotionSampleProcessor] named … selection requires explicit motion name metadata` / `… name "…" is not present in motion metadata` | 计划按名称选关节 / 刚体，但动作没有名称元数据，或名字不在其中 | `.npz` 里放 `dof_names` / `body_names`；`.bin` 目录放 `metadata.json`（原生运行时与 `botlab.load_motion()` 都读它）；或改用下标 |
 
 ## 原生运行时注册期 / 运行期（相机：语义、热成像、投影、云台）
 

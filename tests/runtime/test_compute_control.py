@@ -919,3 +919,365 @@ def test_group_command_readback_merges_owner_scoped_nodes():
     finally:
         session.close()
         _command_input.release_all_command_nodes()
+
+
+# ---------------------------------------------------------------------------
+# the two per-step fast paths of #51 / #52, pinned by call counts
+# ---------------------------------------------------------------------------
+
+
+def _key_registry():
+    from tests.runtime.test_host_runtime import FAKE_REGISTRY
+
+    return {**FAKE_REGISTRY, "obs-user-input": _UserInputSource}
+
+
+def _command_registry():
+    from tests.runtime.test_host_runtime import FAKE_REGISTRY
+
+    return {**FAKE_REGISTRY, "obs-commands": _CommandSource}
+
+
+def _spy_key_collection(session):
+    """Count the declared-key collections of ``session`` (``"collect"``) and
+    make every registered plan's node list report being walked (``"walk"``)."""
+    calls = []
+    original = session._collect_declared_user_input_keys
+
+    def counted():
+        calls.append("collect")
+        return original()
+
+    session._collect_declared_user_input_keys = counted
+
+    class Walking(list):
+        def __iter__(self):
+            calls.append("walk")
+            return super().__iter__()
+
+    if isinstance(session._plan_nodes, list):
+        session._plan_nodes = Walking(session._plan_nodes)
+    for entry in session._groups:
+        if isinstance(entry["nodes"], list):
+            entry["nodes"] = Walking(entry["nodes"])
+    return calls
+
+
+def _two_robot_key_group():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import (
+        GROUP_LAYOUTS,
+        GroupSpyPhysics,
+        _declare_two_robots,
+    )
+
+    _declare_two_robots()
+    controllers = []
+    for robot_id, keys in (("first", ["w", "KeyS"]), ("second", ["KeyD"])):
+        plan = _key_plan(keys)
+        plan["robot"] = robot_id
+        controllers.append(plan)
+    session = LocalRuntimeSession(GroupSpyPhysics(GROUP_LAYOUTS), registry=_key_registry())
+    return session, {"version": 1, "controllers": controllers}
+
+
+def test_steady_steps_neither_collect_keys_nor_walk_plan_nodes():
+    """#51: one collection per registration and per reset; a steady-state
+    step neither calls the collection nor walks a node list."""
+    session = _key_session()
+    try:
+        session.registerPolicyController(_key_plan(["KeyA"]))
+        calls = _spy_key_collection(session)
+        for index in range(50):
+            assert _step_plan(session, index).claimed_keys == ["KeyA"]
+        assert calls == []
+
+        session.reset_for_run(reset_physics=False)
+        # The reset rebuilt the set from the registered plan, exactly once.
+        assert calls == ["collect", "walk"]
+        for index in range(50, 70):
+            assert _step_plan(session, index).claimed_keys == ["KeyA"]
+        assert calls == ["collect", "walk"]
+    finally:
+        session.close()
+
+
+def test_steady_group_steps_neither_collect_keys_nor_walk_member_plans():
+    session, group = _two_robot_key_group()
+    try:
+        session.registerPolicyController(group)
+        assert session._declared_user_input_keys() == {"KeyW", "KeyS", "KeyD"}
+        calls = _spy_key_collection(session)
+        for index in range(50):
+            assert _step_plan(session, index).claimed_keys == ["KeyD", "KeyS", "KeyW"]
+        assert calls == []
+
+        session.reset_for_run(reset_physics=False)
+        # Both member plans are read, once, and then never again.
+        assert calls == ["collect", "walk", "walk"]
+        for index in range(50, 70):
+            _step_plan(session, index)
+        assert calls == ["collect", "walk", "walk"]
+    finally:
+        session.close()
+
+
+def test_in_step_reset_rebuilds_the_declared_keys_once():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from botlab._runtime._processors._output import ActionHookProcessor
+    from tests.runtime.test_host_runtime import FAKE_REGISTRY, SpyPhysics
+
+    session = LocalRuntimeSession(
+        SpyPhysics(stop_after=10**9),
+        registry={
+            **FAKE_REGISTRY, "obs-user-input": _UserInputSource,
+            "proc-action-hook": ActionHookProcessor,
+        },
+    )
+    try:
+        plan = _key_plan(["KeyA"])
+        plan["nodes"].insert(2, {"id": "hook", "type": "proc-action-hook", "data": {}})
+        plan["edges"] = [
+            # The user-input node keeps its edge to the sink; the constant
+            # now reaches it through the hook the modifier hangs on.
+            edge for edge in plan["edges"] if edge["source"] != "c"
+        ] + [
+            {"id": "e-c", "source": "c", "target": "hook"},
+            {"id": "e-hook", "source": "hook", "target": "sink"},
+        ]
+        plan["output"] = {
+            "policyActionNodeId": "hook", "kind": "raw",
+            "controlNodeId": "hook", "controlOutputSlot": 0,
+        }
+
+        def modify(action, frame):
+            if frame.index == 2:
+                session.requestReset("probe")
+            return action
+
+        session.registerPolicyController(plan, modifier=modify)
+        calls = _spy_key_collection(session)
+        resets = []
+        for index in range(4):
+            result = session.compute_control(ControllerInput(
+                index=index,
+                fill_observations=lambda *_: None,
+                reset=lambda reason, spec: resets.append(reason) or 0.0,
+            ))
+            assert result.claimed_keys == ["KeyA"]
+        # One request: at plan frame 2 (the plan's clock restarts at the reset,
+        # so control step 3 is plan frame 1).
+        assert resets == ["probe"]
+        # The reset rebuilt that step's action from the reset state and
+        # collected the declarations once more for it; every other step none.
+        assert calls == ["collect", "walk"]
+    finally:
+        session.close()
+
+
+def test_declared_keys_are_normalized_like_queried_keys():
+    """A plan may declare ``"w"``: the node reads it as ``KeyW``, so the page
+    must be told ``KeyW``. Static and dynamic keys share one namespace."""
+    from botlab._runtime._observations import user_input_vector
+
+    session = _key_session()
+    try:
+        session.registerPolicyController(_key_plan(["w", "space", "KeyW", "shift"]))
+        assert session._declared_user_input_keys() == {"KeyW", "Space", "ShiftLeft"}
+        assert session.key_pressed("KeyW") is False  # the same key, queried
+        assert _step_plan(session).claimed_keys == ["KeyW", "ShiftLeft", "Space"]
+        # A key the node refuses claims nothing; the node's own error names it
+        # when the plan first runs, as before.
+        session.registerPolicyController(_key_plan(["not a key", "1"]))
+        assert session._declared_user_input_keys() == {"Digit1"}
+    finally:
+        session.close()
+    with pytest.raises(ValueError, match="user_input must be a KeyboardEvent.code"):
+        user_input_vector({"keys": ["not a key"], "dim": 85})
+
+
+def test_display_is_told_the_declared_keys_once_and_the_growing_union():
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import FakeDisplay, SpyPhysics
+
+    display = FakeDisplay()
+    session = LocalRuntimeSession(
+        SpyPhysics(stop_after=10**9), display=display, registry=_key_registry()
+    )
+    try:
+        session.registerPolicyController(_key_plan(["w", "KeyS"]))
+        session._publish_claimed_keys()
+        session._publish_claimed_keys()  # unchanged: not resent
+        claimed = [message for message in display.intro if message["type"] == "claimedKeys"]
+        assert claimed == [{"type": "claimedKeys", "codes": ["KeyS", "KeyW"]}]
+        assert session.key_pressed("a") is False
+        session._publish_claimed_keys()
+        claimed = [message for message in display.intro if message["type"] == "claimedKeys"]
+        assert claimed[-1] == {"type": "claimedKeys", "codes": ["KeyA", "KeyS", "KeyW"]}
+        assert len(claimed) == 2
+    finally:
+        session.close()
+
+
+def test_no_command_plan_never_reaches_the_underlying_readback(monkeypatch):
+    """#52: with no obs-commands node the per-step result skips the session's
+    readback entirely (the underlying API is not called); a plan that owns a
+    command node is still read back once per step."""
+    from botlab._runtime import _command_input
+
+    original = _command_input.command_readback
+    calls = []
+
+    def counting(node_ids=None):
+        calls.append(node_ids)
+        return original(node_ids)
+
+    monkeypatch.setattr(_command_input, "command_readback", counting)
+    plain = _command_session()
+    commanded = _command_session()
+    try:
+        plain.registerPolicyController(_key_plan(None))
+        commanded.registerPolicyController(_command_plan("cmd", "x"))
+        outputs = []
+        for index in range(20):
+            outputs.append(_step_plan(plain, index))
+            assert _step_plan(commanded, index).readback == {}
+        # The control output is computed as usual; the readback is empty.
+        assert all(output.control is not None for output in outputs)
+        assert [output.readback for output in outputs] == [{}] * 20
+        assert calls == [("cmd",)] * 20
+        assert all(output.claimed_keys == [] for output in outputs)
+    finally:
+        commanded.close()
+        plain.close()
+
+
+def test_interactive_readback_is_skipped_without_command_nodes(monkeypatch):
+    """The display's per-step readback follows the same rule: no command
+    node, no readback call."""
+    from botlab._runtime import _command_input
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import FakeDisplay, SpyPhysics
+
+    original = _command_input.command_readback
+    calls = []
+
+    def counting(node_ids=None):
+        calls.append(node_ids)
+        return original(node_ids)
+
+    monkeypatch.setattr(_command_input, "command_readback", counting)
+    display = FakeDisplay()
+    session = LocalRuntimeSession(
+        SpyPhysics(stop_after=10**9), display=display, registry=_command_registry()
+    )
+    try:
+        session.registerPolicyController(_key_plan(None))
+
+        def readbacks():
+            return [m for m in display.intro if m["type"] == "readback"]
+
+        for index in range(5):
+            _step_plan(session, index)
+            session._publish_readback()
+        assert calls == []
+        assert readbacks() == []
+
+        session.registerPolicyController(_command_plan("cmd", "x"))
+        _command_input.report_command_readback("cmd", {"parameterNames": ["x"]}, [0.5])
+        assert _step_plan(session, 0).readback == {"x": 0.5}
+        session._publish_readback()
+        assert calls == [("cmd",), ("cmd",)]  # the step's read, the page's read
+        assert readbacks() == [{"type": "readback", "values": {"x": 0.5}}]
+        # Unchanged values are not resent (the page's reportCommand contract).
+        _step_plan(session, 1)
+        session._publish_readback()
+        assert len(readbacks()) == 1
+    finally:
+        session.close()
+
+
+def test_failed_reregistration_leaves_no_stale_declarations():
+    """#51: the cached set describes the registered plans at every moment. A
+    registration that fails after the plan was swapped in must not leave the
+    previous plan's keys behind."""
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import SpyPhysics
+
+    class FailingScans(SpyPhysics):
+        def declare_scans(self, plans, substeps):
+            raise RuntimeError("scan body not in the model")
+
+    session = LocalRuntimeSession(
+        FailingScans(stop_after=10**9),
+        registry={**_key_registry(), "obs-ray-scan": _UserInputSource},
+    )
+    try:
+        session.registerPolicyController(_key_plan(["KeyA"]))
+        assert session._declared_user_input_keys() == {"KeyA"}
+
+        broken = _key_plan(["KeyB"])
+        broken["nodes"].append({"id": "scan", "type": "obs-ray-scan", "data": {"dim": 1}})
+        broken["edges"].append({
+            "id": "e-scan", "source": "scan", "target": "sink",
+            "sourcePort": "out-0", "targetPort": "in-2",
+        })
+        with pytest.raises(RuntimeError, match="scan body not in the model"):
+            session.registerPolicyController(broken)
+        # The plan was swapped in before the failure: so were its keys.
+        assert session._declared_user_input_keys() == {"KeyB"}
+        assert [node["id"] for node in session.compiled_plans()[0]["nodes"][-1:]] == ["scan"]
+        # The next registration starts from its own plan, not from either.
+        session.registerPolicyController(_key_plan(["KeyC"]))
+        assert session._declared_user_input_keys() == {"KeyC"}
+        assert _step_plan(session).claimed_keys == ["KeyC"]
+    finally:
+        session.close()
+
+
+def test_group_without_command_nodes_skips_the_readback_too(monkeypatch):
+    """#52 for a controller group: no member owns a command node, so no step
+    reads anything back — the result is a fresh empty dict, as for one plan."""
+    from botlab._runtime import _command_input
+    from botlab._runtime._host_runtime import LocalRuntimeSession
+    from tests.runtime.test_host_runtime import (
+        GROUP_LAYOUTS,
+        GroupSpyPhysics,
+        _declare_two_robots,
+    )
+
+    original = _command_input.command_readback
+    calls = []
+
+    def counting(node_ids=None):
+        calls.append(node_ids)
+        return original(node_ids)
+
+    monkeypatch.setattr(_command_input, "command_readback", counting)
+    _declare_two_robots()
+    session = LocalRuntimeSession(GroupSpyPhysics(GROUP_LAYOUTS), registry=_command_registry())
+    try:
+        controllers = []
+        for robot_id in ("first", "second"):
+            plan = _key_plan(None)
+            plan["robot"] = robot_id
+            controllers.append(plan)
+        session.registerPolicyController({"version": 1, "controllers": controllers})
+        assert session._command_node_ids == ()
+        outputs = [_step_plan(session, index) for index in range(10)]
+        assert calls == []
+        assert [output.readback for output in outputs] == [{}] * 10
+        assert len({id(output.readback) for output in outputs}) == 10  # one dict per step
+        # Another session's command node in the same process stays invisible.
+        other = _command_session()
+        try:
+            other.registerPolicyController(_command_plan("cmd", "x"))
+            _command_input.report_command_readback("cmd", {"parameterNames": ["x"]}, [0.75])
+            assert _step_plan(other, 0).readback == {"x": 0.75}
+            assert _step_plan(session, 10).readback == {}
+        finally:
+            other.close()
+        assert calls == [("cmd",)]
+    finally:
+        session.close()
+        _command_input.release_all_command_nodes()

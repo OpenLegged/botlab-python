@@ -118,9 +118,15 @@ class ControllerOutput:
     ``metrics`` is what the controller published most recently with
     ``sim.metrics.update()`` (it persists across steps until a reset),
     ``decisions`` the state of every ``state_machine`` node after the step,
-    ``scene_events`` what the step emitted with ``sim.emit_scene()`` and
-    ``readback`` the command values the policies just saw. ``calls`` and
-    ``inference_ms`` count this step's ONNX runs and time the last one.
+    and ``scene_events`` what the step emitted with ``sim.emit_scene()``.
+    ``readback`` is the command values the policies just saw, by parameter
+    name: a dict of this step alone, empty when the registered plans own no
+    command node. ``claimed_keys`` are the sorted ``KeyboardEvent.code``
+    values the page must claim and forward — the keys the plans'
+    ``user_input()`` nodes declare (normalized like ``key_pressed()`` codes)
+    plus the keys a Python controller asked ``key_pressed()`` about.
+    ``calls`` and ``inference_ms`` count this step's ONNX runs and time the
+    last one.
     """
 
     frame: Frame

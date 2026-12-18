@@ -12,6 +12,7 @@ project directory as an argument.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +31,7 @@ import numpy as np
 import pytest
 
 from botlab._runtime import _host_runtime, _report
+from botlab._runtime._processors._model import InferenceObservable
 from botlab._runtime._processors._output import ActionHookProcessor
 
 pytestmark = pytest.mark.skipif(
@@ -83,6 +86,63 @@ class Sink:
 
     def compute(self, inputs):
         pass
+
+
+class ObservableDoubler(InferenceObservable):
+    """model-onnx with the real observer surface: several observers, each told
+    with the wall time of the run, doubling its input like ``Doubler``."""
+
+    def __init__(self):
+        self.output_buffers = []
+        self.inference_observers = []
+
+    def init(self, config, input_dims):
+        self.node_id = config["nodeId"]
+        self.output_buffers = [np.zeros(input_dims[0], dtype=np.float32)]
+
+    def compute(self, inputs):
+        feed = np.asarray(inputs[0], dtype=np.float32).reshape(1, -1)
+        result = feed * 2
+        started = time.perf_counter_ns()
+        self._notify_inference(
+            self.node_id, "policy.onnx", {"obs": feed}, {"act": result},
+            time.perf_counter_ns() - started,
+        )
+        self.output_buffers[0] = result.ravel()
+
+
+class Observer:
+    """A user's inference observer (``add_inference_observer``): records every call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        self.calls.append((node_id, resource_id, elapsed_ns))
+
+
+def group_session(test, report):
+    """A controller group of two robots whose sub-plans share every node id
+    and the model resource — the case one merged I/O stream would confuse.
+    Returns ``(controllers, session)``; the caller registers and closes."""
+    from tests.runtime.test_host_runtime import (
+        GROUP_LAYOUTS,
+        GroupSpyPhysics,
+        _declare_two_robots,
+    )
+
+    _declare_two_robots()
+    test.addCleanup(botlab_host.project_state().reset)
+    controllers = []
+    for robot_id, scale in (("first", 1.0), ("second", 100.0)):
+        plan = copy.deepcopy(PLAN)
+        plan["robot"] = robot_id
+        plan["nodes"][0]["data"]["values"] = [scale, 2.0 * scale]
+        controllers.append(plan)
+    session = _host_runtime.LocalRuntimeSession(
+        GroupSpyPhysics(GROUP_LAYOUTS, stop_after=10**9), registry=REGISTRY, report=report
+    )
+    return controllers, session
 
 
 REGISTRY = {
@@ -261,6 +321,8 @@ class SessionRecordingTest(unittest.TestCase):
         self.assertEqual(io["action"]["order"], "policy")
         np.testing.assert_array_equal(arrays[io["action"]["step"]], [0, 1, 2, 3])
         np.testing.assert_array_equal(arrays[io["action"]["value"]], [[2.0, 4.0]] * 4)
+        # The documented io layout of a single plan, nothing added.
+        self.assertEqual(list(io), ["file", "action", "models"])
 
     def test_model_predict_calls_record_feeds_and_every_output(self):
         class Tensor:
@@ -331,6 +393,129 @@ class SessionRecordingTest(unittest.TestCase):
         self.assertEqual((session._step_inference_calls, session._step_inference_ns), (0, 0))
         self.assertEqual(session.steps_completed, 2)
         self.assertIsNone(session.current_step)
+
+    def test_report_without_io_hooks_no_recorder_and_copies_nothing(self):
+        """A report alone (no BOTLAB_REPORT_IO) records no inference data: the
+        step timer and the user's observers are the only ones, nothing is
+        told to the report, and monitoring stays as it was."""
+        path = os.path.join(self.directory, "run.json")
+        report = _report.RunReport(path, self.directory, record_io=False)
+        models = _host_runtime.PooledModelRuntime(pool=object())
+        session = _host_runtime.LocalRuntimeSession(
+            SinkingFreeBody(), models=models,
+            registry={**REGISTRY, "model-onnx": ObservableDoubler}, report=report,
+        )
+        self.addCleanup(session.close)
+        user = Observer()
+        session.add_inference_observer(user)
+        with mock.patch.object(report, "record_inference") as record_inference, \
+                mock.patch.object(report, "record_action") as record_action:
+            session.registerPolicyController(PLAN)
+            with mock.patch("sys.stderr"):
+                session.run(4)
+            inside = (session._step_inference_calls, session._step_inference_ns)
+        record_inference.assert_not_called()
+        record_action.assert_not_called()
+        self.assertEqual((report._models, report._actions, report._robot_actions), ({}, [], {}))
+        # I/O recording is not hooked; the existing timer and the user's
+        # observer are, in that order, on the pool and on the node.
+        timer_and_user = [session._record_inference_time, user]
+        self.assertEqual(models.inference_observers, timer_and_user)
+        self.assertEqual(session._executor.get_processor("actor").inference_observers, timer_and_user)
+        # The monitoring of a default run is untouched: one timed inference
+        # per step, seen by the user's observer.
+        self.assertEqual((inside[0], inside[1] >= 0), (1, True))
+        self.assertEqual([call[0] for call in user.calls], ["actor"] * 4)
+        report.write(outcome="completed", steps_requested=4, steps_completed=4)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        self.assertIsNone(document["io"])
+        self.assertFalse(os.path.exists(_report.io_sidecar_path(path)))
+
+    def test_io_recording_keeps_the_timing_observer_and_the_step_telemetry(self):
+        """BOTLAB_REPORT_IO=1 adds its recorder in front of the step timer; it
+        replaces nothing. Calls and inference time stay exact, and a user
+        observer registered before the plan is kept after both."""
+        path = os.path.join(self.directory, "run.json")
+        report = _report.RunReport(path, self.directory, record_io=True)
+        models = _host_runtime.PooledModelRuntime(pool=object())
+        session = _host_runtime.LocalRuntimeSession(
+            SinkingFreeBody(), models=models,
+            registry={**REGISTRY, "model-onnx": ObservableDoubler}, report=report,
+        )
+        self.addCleanup(session.close)
+        user = Observer()
+        session.add_inference_observer(user)
+        session.registerPolicyController(PLAN)
+        expected = [session._record_inference, session._record_inference_time, user]
+        actor = session._executor.get_processor("actor")
+        self.assertEqual(actor.inference_observers, expected)
+        self.assertEqual(models.inference_observers, expected)
+        outputs = [session.step_native(index) for index in range(4)]
+        # One inference per step, timed; the recorder's copy is not an inference.
+        self.assertEqual([output.calls for output in outputs], [1] * 4)
+        self.assertTrue(all(output.inference_ms >= 0 for output in outputs))
+        self.assertEqual(len(user.calls), 4)
+        self.assertTrue(all(isinstance(call[2], int) and call[2] >= 0 for call in user.calls))
+        report.write(outcome="completed", steps_requested=4, steps_completed=4)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        (model,) = document["io"]["models"]
+        self.assertEqual((model["node"], model["resource"], model["calls"]), ("actor", "policy.onnx", 4))
+        arrays = np.load(os.path.join(self.directory, "run.io.npz"))
+        np.testing.assert_array_equal(arrays[model["step"]], [0, 1, 2, 3])
+        np.testing.assert_array_equal(
+            arrays[model["inputs"][0]["array"]], [[[1.0, 2.0]]] * 4
+        )
+        np.testing.assert_array_equal(
+            arrays[model["outputs"][0]["array"]], [[[2.0, 4.0]]] * 4
+        )
+        # A single plan has the documented io layout: no per-robot section.
+        self.assertEqual(list(document["io"]), ["file", "action", "models"])
+
+    def test_group_io_keeps_the_robots_apart(self):
+        """Two robots whose sub-plans share their node ids and their model:
+        the I/O report must not merge them into one interleaved stream, and
+        each robot's policy-order action is recorded under its robot."""
+        path = os.path.join(self.directory, "group.json")
+        report = _report.RunReport(path, self.directory, record_io=True)
+        controllers, session = group_session(self, report=report)
+        session.registerPolicyController({"version": 1, "controllers": controllers}, modifier=[
+            lambda action, frame: [value * 10 for value in action],
+            lambda action, frame: [value * 0.5 for value in action],
+        ])
+        self.addCleanup(session.close)
+        self.assertEqual(session.run(4), 4)
+        report.write(outcome="completed", steps_requested=4, steps_completed=4)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        io = document["io"]
+        # A group has no single policy-order action: io.action stays null.
+        self.assertIsNone(io["action"])
+        models = {entry["node"]: entry for entry in io["models"]}
+        self.assertEqual(set(models), {"first:actor", "second:actor"})
+        arrays = np.load(os.path.join(self.directory, "group.io.npz"))
+        for node, scale in (("first:actor", 1.0), ("second:actor", 100.0)):
+            entry = models[node]
+            self.assertEqual((entry["resource"], entry["calls"]), ("policy.onnx", 4))
+            np.testing.assert_array_equal(arrays[entry["step"]], [0, 1, 2, 3])
+            np.testing.assert_array_equal(
+                arrays[entry["inputs"][0]["array"]], [[[scale, 2.0 * scale]]] * 4
+            )
+            np.testing.assert_array_equal(
+                arrays[entry["outputs"][0]["array"]], [[[2.0 * scale, 4.0 * scale]]] * 4
+            )
+        # After the members' own modify hooks: first doubles then x10 its
+        # [1, 2] observation, second doubles then halves its [100, 200] one.
+        robots = io["robots"]
+        self.assertEqual(list(robots), ["first", "second"])
+        for robot_id, action in (("first", [20.0, 40.0]), ("second", [100.0, 200.0])):
+            entry = robots[robot_id]
+            self.assertEqual((entry["order"], entry["shape"]), ("policy", [4, 2]))
+            np.testing.assert_array_equal(arrays[entry["step"]], [0, 1, 2, 3])
+            np.testing.assert_array_equal(arrays[entry["value"]], [action] * 4)
+        # The documented keys keep their order; the group's extra field is last.
+        self.assertEqual(list(io), ["file", "action", "models", "robots"])
 
 
 class ReportConfigurationTest(unittest.TestCase):
@@ -548,6 +733,33 @@ STANDARD_MAIN = (
     "sim.run(create_controller(sim))\n"
 )
 
+# The same pendulum driven by a compiled plan whose one model node is the
+# identity: the policy action is the gain the policy observed.
+POLICY_CONTROLLER = textwrap.dedent('''\
+    from botlab import Model, PolicyController, Robot, project
+
+    project("Falling Pendulum", control_hz=50, physics_hz=200,
+            parameters={"gain": {"default": 0.5, "range": [0.0, 1.0]}})
+    robot = Robot(
+        "robot.xml",
+        config={
+            "actionDimension": 1,
+            "jointQposOffset": 7,
+            "jointQvelOffset": 6,
+            "policyJointOrder": [0],
+            "motorJointOrder": [0],
+            "defaultJointPositions": [0.0],
+            "actionScale": 1.0,
+        },
+    )
+    actor = Model("policy.onnx")
+
+    def create_controller(sim):
+        action = actor(robot.commands("gain")).action()
+        control = robot.default_angles + robot.action_scale * action[robot.motor_order]
+        return PolicyController(robot, control=control)
+''')
+
 
 class RunnerReportTest(unittest.TestCase):
     def setUp(self):
@@ -692,6 +904,102 @@ class RunnerReportTest(unittest.TestCase):
         self.assertIsNone(report["run"]["steps_requested"])
         self.assertIsNone(report["run"]["error"])
         self.assertEqual(report["base"]["series"]["step"], list(range(6)))
+
+    def test_main_failure_after_the_session_exists_reports_no_step(self):
+        """Initialization can fail after the declarations and the physics: the
+        report then has the project and an empty base, no step taken."""
+        with open(os.path.join(self.project, "main.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "from botlab import Simulation\n"
+                "from controller import create_controller\n"
+                "\n"
+                "sim = Simulation.from_project()\n"
+                "sim.run(object())\n"
+            )
+        result = self.run_runner(BOTLAB_STEPS="5", BOTLAB_REPORT=self.report_path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Simulation.run(controller) requires", result.stderr)
+        report = self.read_report()
+        self.assertEqual(report["project"]["name"], "Falling Pendulum")
+        run = report["run"]
+        self.assertEqual(
+            (run["outcome"], run["steps_requested"], run["steps_completed"]),
+            ("error", 5, 0),
+        )
+        self.assertIsNone(run["loop_wall_time_s"])
+        error = run["error"]
+        self.assertEqual((error["type"], error["step"]), ("TypeError", None))
+        self.assertEqual(error["project_frame"]["file"], os.path.join(self.project, "main.py"))
+        self.assertEqual(error["project_frame"]["function"], "<module>")
+        self.assertIn("sim.run(object())", error["project_frame"]["code"])
+        self.assertEqual(report["resets"], [])
+        self.assertEqual(report["metrics"], {})
+        # The base was resolved from the built physics, but nothing ran.
+        self.assertEqual(report["base"]["body"], "base")
+        self.assertIsNone(report["base"]["summary"])
+        self.assertEqual(report["base"]["series"]["step"], [])
+
+    def test_report_io_is_opt_in(self):
+        """Only an explicit BOTLAB_REPORT_IO=1 writes the sidecar; a report on
+        its own, or with BOTLAB_REPORT_IO=0, records no inference data."""
+        sidecar = os.path.join(self.root, "report.io.npz")
+        for value, recorded in ((None, False), ("0", False), ("1", True)):
+            with self.subTest(BOTLAB_REPORT_IO=value):
+                env = {"BOTLAB_STEPS": "2", "BOTLAB_REPORT": self.report_path}
+                if value is not None:
+                    env["BOTLAB_REPORT_IO"] = value
+                result = self.run_runner(**env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = self.read_report()
+                if recorded:
+                    self.assertEqual(report["io"]["file"], "report.io.npz")
+                    self.assertTrue(os.path.exists(sidecar))
+                else:
+                    self.assertIsNone(report["io"])
+                    self.assertFalse(os.path.exists(sidecar))
+
+    def test_policy_model_io_records_the_real_onnx_node_and_the_action(self):
+        """A real ``model-onnx`` node under BOTLAB_REPORT_IO=1: the sidecar
+        holds the exact feeds and outputs of every ONNX run (the observer
+        path with several observers), and the policy-order action is the
+        model's output, step for step."""
+        shutil.copy(
+            Path(__file__).resolve().parents[1] / "assets" / "identity.onnx",
+            os.path.join(self.project, "policy.onnx"),
+        )
+        with open(os.path.join(self.project, "controller.py"), "w", encoding="utf-8") as handle:
+            handle.write(POLICY_CONTROLLER)
+        result = self.run_runner(
+            BOTLAB_STEPS="4", BOTLAB_REPORT=self.report_path, BOTLAB_REPORT_IO="1"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("report written:", result.stderr)
+        report = self.read_report()
+        self.assertEqual(report["project"]["controller"], "policy")
+        self.assertEqual(report["run"]["steps_completed"], 4)
+        io = report["io"]
+        self.assertEqual(list(io), ["file", "action", "models"])
+        arrays = np.load(os.path.join(self.root, io["file"]))
+        (model,) = io["models"]
+        self.assertEqual(
+            (model["node"], model["resource"], model["calls"]),
+            ("policy.onnx", "policy.onnx", 4),
+        )
+        np.testing.assert_array_equal(arrays[model["step"]], [0, 1, 2, 3])
+        (feed,) = model["inputs"]
+        (output,) = model["outputs"]
+        # The commands observation: the declared gain, 1 x 1 every step.
+        self.assertEqual((feed["name"], feed["shape"]), ("obs", [4, 1, 1]))
+        self.assertEqual(arrays[feed["array"]].dtype, np.float32)
+        np.testing.assert_array_equal(arrays[feed["array"]], [[[0.5]]] * 4)
+        self.assertEqual((output["name"], output["shape"]), ("action", [4, 1, 1]))
+        np.testing.assert_array_equal(arrays[output["array"]], arrays[feed["array"]])
+        action = io["action"]
+        self.assertEqual((action["order"], action["shape"]), ("policy", [4, 1]))
+        np.testing.assert_array_equal(arrays[action["step"]], [0, 1, 2, 3])
+        np.testing.assert_array_equal(
+            arrays[action["value"]], arrays[output["array"]].reshape(4, 1)
+        )
 
     def run_in_project(self, args, **env):
         return subprocess.run(
