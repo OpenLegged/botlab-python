@@ -78,7 +78,10 @@ with open_headless(project_dir) as run:            # 装配与 botlab-run 相同
     `{robot_id: array}`；自定义控制器为 `None`。
   - `metrics`（最近一次 `sim.metrics.update()` 的值，reset 前保留）、`decisions`
     （每个 `state_machine` 节点后的状态）、`scene_events`（本步 `sim.emit_scene()`）、
-    `readback`（策略刚看到的命令值）、`claimed_keys`、`calls` / `inference_ms`
+    `readback`（策略刚看到的命令值，按参数名；本步独立的字典，已注册计划没有命令节点时
+    为空字典且不做回读）、`claimed_keys`（页面需要 claim 并转发的键码，去重排序：
+    计划里 `user_input()` 声明的键——与 `key_pressed()` 的键码同样归一，`"w"` 即 `KeyW`——
+    并上 Python 控制器用 `key_pressed()` 查询过的键）、`calls` / `inference_ms`
     （本步的 ONNX 调用次数与最近一次耗时）。
   - `action_buffers()`——控制量的 JSON 形式：`{"ctrl": [...]}` 和/或
     `{"substepPd": {...}}`（列名见 `botlab.PD_COLUMNS`）；被动步仍返回
@@ -107,6 +110,13 @@ with open_headless(project_dir) as run:            # 装配与 botlab-run 相同
 | `session.command_readback()` | `{name: value}` | 只读**本会话**命令节点的回读（同进程多个会话互不串扰） |
 | `session.available_metrics(unavailable)` | 上下文管理器，产出缩减后的绑定列表 | 某些观测源给不出时，丢掉依赖它们的可选 metrics 分支，保留全部 sink 与反馈动作；调用方只填产出的绑定 |
 | `session.reset_for_run(placement, *, reset_physics=True)` | — | 每次 rollout 前的 reset 前奏；`reset_physics=False` 只重置会话这一半（回调、输入斜坡、执行器、计数器、场景事件、metrics） |
+
+> 驱动方自己的逐帧代码守同一条原则——编译期、初始化期能定的信息不在每个控制周期重算：
+> `compiled_plans()`、`observation_bindings()`、`command_plans()` 与首步前的
+> `control_payload()` 每个 rollout 问一次并保存（注册或更换控制器之后重新问），循环里
+> 每帧只做 `fill_observations` 与 `compute_control()`；`available_metrics` 产出的缩减
+> 绑定列表就是循环里该填的那一份。原则、判断表与前后对照见
+> [runtime-design.md](runtime-design.md)。
 
 ## 输入快照、reset 与 `reset_for_run(reset_physics=False)`
 

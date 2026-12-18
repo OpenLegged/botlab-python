@@ -409,7 +409,11 @@ The schema is the contract in BotLab's `docs/local-python-runtime.md`
 (§运行报告). This repository also runs multi-robot projects, so their reports
 carry one extra field: `robots`, a floating-base section per declared robot in
 the same shape as `base` (which stays the primary robot's). A single-robot
-report has no `robots` key and is exactly the documented layout.
+report has no `robots` key and is exactly the documented layout. The same
+holds for the I/O sidecar of a controller group: `io.robots` holds each
+robot's policy-order action (`io.action` is `null` — a group has no single
+one) and `io.models` names a member's node `<robot>:<id>`, so two robots
+running the same plan node on the same model stay two streams.
 
 ## Documentation
 
@@ -430,6 +434,12 @@ report has no `robots` key and is exactly the documented layout.
   session introspection, scene-event receivers, inference observers, the
   substep executor limiter, the versioned plan description and the plan-kernel
   injection point, passive robots, and the HIL store/gateway extension points.
+- [Runtime design principles](https://github.com/OpenLegged/botlab-python/blob/main/docs/runtime-design.md)
+  (Chinese) — the per-frame rule of the native runtime: information fixed at
+  compile or initialization time is computed there and rebuilt only when the
+  plan or the session binding changes, never re-derived in every control step;
+  with the #51 / #52 before-and-after and the review checklist for per-frame
+  changes.
 - [ONNX export guide](https://github.com/OpenLegged/botlab-python/blob/main/docs/onnx-export.md)
   — exporting policy networks to the single-file ONNX the browser runtime loads.
 - The same documents ship inside the wheel as `botlab/docs/`, so local AI
@@ -609,6 +619,19 @@ this repository under `src/botlab/_runtime/` and `tests/`. `_host.py` is the
 CPython counterpart of the browser's JavaScript bridge; the native runtime
 installs its session into it via `set_runtime_session` before a project's
 `main.py` runs.
+
+Changes to the per-frame runtime path (`LocalRuntimeSession.compute_control()`,
+`PlanExecutor.step()`, observation filling, the physics substeps) follow one
+rule: information that is fixed at compile or initialization time is computed
+there and rebuilt only when the plan or the session binding changes — never
+re-derived in every control step; inputs that may change every frame are read,
+checked and handled in the step. Authors and reviews of such changes apply the
+checklist in [docs/runtime-design.md](https://github.com/OpenLegged/botlab-python/blob/main/docs/runtime-design.md)
+(Chinese): which real-time input each new per-frame traversal, lookup or
+temporary object depends on; the owner, lifetime and rebuild points of
+anything precomputed; and, for performance-sensitive changes, a same-input
+before/after that reports initialization cost and steady-state per-frame time
+separately.
 
 Data flows the other way: `python scripts/sync_botlab_data.py --botlab
 <BotLab checkout>` mirrors what BotLab's own tests generate into

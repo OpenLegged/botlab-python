@@ -59,6 +59,10 @@
 - **每帧变且是分支/循环** → 控制流组件（state_machine / mode_select / where / phase_clock）。
 - **每帧变且白名单拼不出来** → 逃生口（见下），但要接受其限制。
 
+运行时自己也守同一条原则——编译期、初始化期能定的信息不在每个控制周期重算。那是 SDK
+维护者视角的同一张判断表，连同逐帧改动的评审清单见
+[runtime-design.md](runtime-design.md)。
+
 ## 逃生口与限制（CLI 语境）
 
 | 逃生口 | 能力 | `botlab run` | `botlab run --native` | `botlab build` |
