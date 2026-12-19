@@ -221,3 +221,236 @@ def test_ui_reads_checkout_from_env(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("botlab._cli.export_browser_runtime", fake_export)
     assert main(["ui", "export", "--out", str(tmp_path / "a.zip")]) == 0
     assert seen["checkout"] == (tmp_path / "missing").resolve()
+
+
+# ---- where the editor comes from: the BotLab web page, or the cached runtime ----
+# `botlab run` opens the BotLab web page bridged to the local server — by
+# default, cached runtime or not; the cache is not even consulted. `--web`
+# spells the default out, `--web-url` and `BOTLAB_WEB_URL` name another page.
+# `--local-ui` (and `--hil`) serve the cached runtime instead and never bridge.
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """A standard `run` that stops where the server would start, recording how
+    the server was asked to serve (the editor flags end up here)."""
+    from botlab import _cli
+
+    calls = []
+
+    def serve(project_dir, host, port, **kwargs):
+        calls.append({"host": host, "port": port, **kwargs})
+        return "http://127.0.0.1:0/"
+
+    monkeypatch.setattr(_cli, "serve_project", serve)
+    monkeypatch.delenv("BOTLAB_WEB_URL", raising=False)
+    return calls
+
+
+@pytest.fixture
+def runtime_installed(tmp_path, monkeypatch):
+    """A cached browser runtime at `tmp_path`; HIL stubbed like `editor_run` does."""
+    from botlab import _cli, hil
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
+    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
+
+
+@pytest.fixture
+def runtime_missing(monkeypatch):
+    """No cached browser runtime and no download source: a fresh install."""
+    from botlab import _cli
+
+    def missing():
+        raise BotLabError("Browser runtime vX is not installed and no download source is configured.")
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", missing)
+
+
+@pytest.fixture
+def native_run(monkeypatch):
+    """`--native` stopped where the runner flow would start."""
+    from botlab import _cli
+
+    calls = []
+    monkeypatch.setattr(_cli, "require_native_runtime", lambda: None)
+    monkeypatch.setattr(_cli, "run_native", lambda project, project_dir, **kwargs: calls.append(kwargs) or 0)
+    return calls
+
+
+def test_run_editor_flags_parse():
+    from botlab._cli import build_parser
+
+    args = build_parser().parse_args(["run", "."])
+    assert (args.web, args.web_url, args.local_ui) == (False, None, False)
+    assert build_parser().parse_args(["run", ".", "--web"]).web is True
+    assert build_parser().parse_args(["run", ".", "--local-ui"]).local_ui is True
+    assert build_parser().parse_args(["run", ".", "--web-url", "http://localhost:5173"]).web_url == (
+        "http://localhost:5173"
+    )
+
+
+@pytest.mark.parametrize("flag", ["--web", "--web-url http://localhost:5173"])
+def test_run_refuses_local_ui_together_with_a_web_page(project_dir, capsys, flag):
+    assert main(["run", str(project_dir), "--local-ui", *flag.split()]) == 2
+    assert "--local-ui cannot be combined with --web or --web-url" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--web", "--web-url http://localhost:5173", "--local-ui"])
+def test_run_refuses_editor_flags_with_headless(project_dir, capsys, flag):
+    assert main(["run", str(project_dir), "--headless", *flag.split()]) == 2
+    assert "--headless opens no editor" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--web", "--web-url http://localhost:5173"])
+def test_run_hil_needs_the_local_editor_ui(project_dir, monkeypatch, capsys, flag):
+    """HIL runs on the local UI: a flag asking for the web page contradicts it
+    (BOTLAB_WEB_URL alone does not — `--hil` just ignores it, see test_hil_http)."""
+    monkeypatch.setenv("BOTLAB_WEB_URL", "http://localhost:5173")
+    assert main(["run", str(project_dir), "--hil", "x5", *flag.split()]) == 2
+    err = capsys.readouterr().err
+    assert "--hil needs the local editor UI" in err and "--local-ui" in err
+
+
+def test_run_web_opens_the_default_page_without_consulting_the_cache(project_dir, served, monkeypatch):
+    from botlab import _cli
+    from botlab._server import DEFAULT_BOTLAB_WEB_URL
+
+    def never():
+        raise AssertionError("an explicit web page never consults the cached runtime")
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", never)
+    assert main(["run", str(project_dir), "--web"]) == 0
+    assert served == [{
+        "host": "127.0.0.1", "port": 0, "open_browser": True,
+        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL, "hil": None,
+    }]
+
+
+def test_run_web_url_opens_that_page_normalized(project_dir, served, monkeypatch):
+    monkeypatch.setenv("BOTLAB_WEB_URL", "https://botlab.internal.example")
+    assert main(["run", str(project_dir), "--web-url", "http://LOCALHOST:5173/", "--no-browser"]) == 0
+    # --web-url beats the environment's page.
+    assert served == [{
+        "host": "127.0.0.1", "port": 0, "open_browser": False,
+        "ui_dir": None, "web_url": "http://localhost:5173", "hil": None,
+    }]
+
+
+def test_run_web_prefers_the_configured_default_page(project_dir, served, monkeypatch):
+    monkeypatch.setenv("BOTLAB_WEB_URL", "https://botlab.internal.example")
+    assert main(["run", str(project_dir), "--web"]) == 0
+    assert served[-1]["web_url"] == "https://botlab.internal.example"
+
+
+@pytest.mark.parametrize("named_by", ["--web-url", "BOTLAB_WEB_URL"])
+def test_run_refuses_an_invalid_web_url_before_touching_the_project(project_dir, served, capsys, monkeypatch, named_by):
+    """The page is named by the flag or by the environment — which the default
+    run honours too. Either way: refused before the identity is minted."""
+    from botlab._project import PROJECT_IDENTITY_FILE
+
+    flags = ["--web-url", "ftp://botlab.example"]
+    if named_by == "BOTLAB_WEB_URL":
+        monkeypatch.setenv("BOTLAB_WEB_URL", "ftp://botlab.example")
+        flags = []
+    assert main(["run", str(project_dir), *flags]) == 2
+    assert "BotLab web page URL must be http:// or https://" in capsys.readouterr().err
+    assert served == []
+    assert not (project_dir / PROJECT_IDENTITY_FILE).exists()
+
+
+def test_run_bridge_requires_a_loopback_host_and_names_the_way_out(project_dir, served, capsys):
+    """The default run is the bridge, which only listens on loopback: a
+    non-loopback --host is refused before the project is loaded — for a named
+    page as for the default one — and the message says how to serve the LAN."""
+    for flags in ([], ["--web"], ["--web-url", "http://localhost:5173"]):
+        assert main(["run", str(project_dir), "--host", "0.0.0.0", *flags]) == 2
+        err = capsys.readouterr().err
+        assert "bridge requires --host 127.0.0.1 or localhost" in err and "--local-ui" in err
+    assert served == []
+
+
+def test_run_local_ui_serves_the_cached_runtime_on_the_lan(project_dir, tmp_path, served, runtime_installed):
+    """`--host 0.0.0.0 --local-ui` is the LAN run: the cached runtime served
+    as a static UI (HIL stays loopback-only), no bridge involved."""
+    assert main(["run", str(project_dir), "--host", "0.0.0.0", "--local-ui", "--no-browser"]) == 0
+    assert served == [{
+        "host": "0.0.0.0", "port": 0, "open_browser": False,
+        "ui_dir": tmp_path, "web_url": None, "hil": None,
+    }]
+
+
+def test_run_reads_the_web_page_from_the_environment_unless_local_ui(project_dir, tmp_path, served, runtime_installed, monkeypatch):
+    monkeypatch.setenv("BOTLAB_WEB_URL", "http://localhost:5173")
+    assert main(["run", str(project_dir)]) == 0
+    assert (served[-1]["ui_dir"], served[-1]["web_url"]) == (None, "http://localhost:5173")
+    assert main(["run", str(project_dir), "--local-ui"]) == 0
+    assert (served[-1]["ui_dir"], served[-1]["web_url"]) == (tmp_path, None)
+
+
+@pytest.mark.parametrize("runtime_fixture", ["runtime_installed", "runtime_missing"])
+def test_run_opens_the_web_page_by_default_whatever_the_cache(project_dir, served, request, capsys, runtime_fixture):
+    """`botlab run` opens the default BotLab web page through the bridge —
+    on an install with a cached runtime exactly as on a fresh one. The cache
+    is not consulted (so a missing one is no error) and nothing is announced:
+    the web page is the default, not a fallback."""
+    from botlab._server import DEFAULT_BOTLAB_WEB_URL
+
+    request.getfixturevalue(runtime_fixture)
+    assert main(["run", str(project_dir)]) == 0
+    assert served == [{
+        "host": "127.0.0.1", "port": 0, "open_browser": True,
+        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL, "hil": None,
+    }]
+    assert capsys.readouterr().out == ""
+
+
+def test_run_local_ui_without_a_cached_runtime_is_the_error(project_dir, served, runtime_missing, capsys):
+    assert main(["run", str(project_dir), "--local-ui"]) == 2
+    assert "botlab: error: Browser runtime vX is not installed" in capsys.readouterr().err
+    assert served == []
+
+
+def test_run_hil_without_a_cached_runtime_is_the_error(project_dir, served, runtime_missing, capsys):
+    assert main(["run", str(project_dir), "--hil", "x5"]) == 2
+    assert "Browser runtime vX is not installed" in capsys.readouterr().err
+    assert served == []
+
+
+def test_run_local_ui_serves_the_installed_runtime(project_dir, tmp_path, served, runtime_installed):
+    """Only --local-ui opens the cached runtime; a plain run leaves it alone."""
+    assert main(["run", str(project_dir), "--local-ui"]) == 0
+    assert served == [{
+        "host": "127.0.0.1", "port": 0, "open_browser": True,
+        "ui_dir": tmp_path, "web_url": None, "hil": None,
+    }]
+
+
+def test_run_native_takes_the_web_page_or_the_local_ui(project_dir, tmp_path, native_run, runtime_installed, monkeypatch):
+    from botlab import _cli
+    from botlab._server import DEFAULT_BOTLAB_WEB_URL
+
+    monkeypatch.delenv("BOTLAB_WEB_URL", raising=False)
+    assert main(["run", str(project_dir), "--native", "--web-url", "http://localhost:5173/"]) == 0
+    assert (native_run[-1]["ui_dir"], native_run[-1]["web_url"]) == (None, "http://localhost:5173")
+    assert main(["run", str(project_dir), "--native", "--local-ui"]) == 0
+    assert (native_run[-1]["ui_dir"], native_run[-1]["web_url"]) == (tmp_path, None)
+
+    # A plain native run is the default like any other: the web page, with
+    # the cached runtime left alone. The CLI resolves it and hands the native
+    # flow exactly one of the two.
+    def never():
+        raise AssertionError("a plain native run opens the BotLab web page; the cached runtime is not consulted")
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", never)
+    assert main(["run", str(project_dir), "--native"]) == 0
+    assert (native_run[-1]["ui_dir"], native_run[-1]["web_url"]) == (None, DEFAULT_BOTLAB_WEB_URL)
+
+
+def test_run_native_web_page_needs_no_cached_runtime(project_dir, native_run, runtime_missing, monkeypatch):
+    monkeypatch.setenv("BOTLAB_WEB_URL", "http://localhost:5173")
+    assert main(["run", str(project_dir), "--native", "--web", "--no-browser", "--port", "0"]) == 0
+    assert native_run == [{
+        "host": "127.0.0.1", "port": 0, "open_browser": False, "report_path": None,
+        "ui_dir": None, "web_url": "http://localhost:5173",
+    }]

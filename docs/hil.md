@@ -25,10 +25,13 @@ architecture, Python, glibc, storage, memory, network interfaces and available
 network-management capability. The RDK X5 profile only adds factory-address
 hints to discovery; it does not change the project protocol or inference backend.
 
-In a project directory, start `botlab run` and open **Target manager** from the
-compact HIL toolbar. The manager has three pages: **Target settings**, **Deployed
-projects**, and **Network settings**. It manages configuration and deployed
-projects; target connection is controlled from the main toolbar.
+In a project directory, start `botlab run --local-ui` (or `botlab run --hil <target>`)
+and open **Target manager** from the compact HIL toolbar. (Plain `botlab run`
+bridges directly to the hosted BotLab web page, where OMO devices are connected
+through the **Add device** panel without needing a cached local UI.) The manager
+has three pages: **Target settings**, **Deployed projects**, and **Network settings**.
+It manages configuration and deployed projects; target connection is controlled from
+the main toolbar.
 
 1. On **Target settings**, add a target and enter its name, hostname/address and
    SSH username. You can enter the SSH password to the right of the username,
@@ -193,9 +196,9 @@ build without deploying.
 
 `botlab run --hil my-board` preselects the target. It does not immediately execute
 or install anything. Connect from the main toolbar; optionally enter and save
-an SSH password in **Target settings** first, or supply it when prompted. A normal
-`botlab run` starts with local simulation selected and also provides the target
-manager.
+an SSH password in **Target settings** first, or supply it when prompted.
+`botlab run --local-ui` starts with local simulation selected and also provides
+the target manager.
 
 ```bash
 # Remove only the local saved target; does not delete board files.

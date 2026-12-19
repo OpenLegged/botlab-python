@@ -3,6 +3,9 @@
 The token URL printed by the native runner carries a metadata text frame and
 little-endian float32 ``[time, *qpos, *qvel]`` state frames. Browser origins and
 exact token paths are checked, and binding to anything but 127.0.0.1 is refused.
+Loopback pages are allowed by shape; the one hosted page a bridged run is
+driven from (``botlab run --native --web-url``, ``BOTLAB_DISPLAY_ALLOWED_ORIGIN``)
+is allowed on top of that, exactly.
 
 The browser also sends JSON commands (parameters, reset, play/pause, raw input
 state) on the same socket. They are validated here against a strict schema and
@@ -16,6 +19,7 @@ reconnected page needs no request.
 """
 
 import json
+import os
 import queue
 import secrets
 import threading
@@ -285,31 +289,66 @@ def _parse_input_command(message):
     raise DisplayCommandError(f"unknown command type: {kind!r}")
 
 
-def _allowed_browser_origin(origin):
+def _parse_origin(origin):
+    """An ``Origin`` header value → ``(normalized, hostname)`` where
+    ``normalized`` is ``scheme://host[:port]`` the way browsers serialize it
+    (host lowercased, default port dropped), or ``(None, None)`` when the
+    value is not exactly an origin: no path, query, fragment or credentials,
+    a real port."""
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None, None
+    if (parsed.scheme not in ("http", "https") or hostname is None
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+            or (port is not None and not 1 <= port <= 65535)):
+        return None, None
+    host = hostname.lower()
+    if ":" in host:  # an IPv6 literal
+        host = f"[{host}]"
+    default_port = 443 if parsed.scheme == "https" else 80
+    suffix = "" if port is None or port == default_port else f":{port}"
+    return f"{parsed.scheme}://{host}{suffix}", host
+
+
+def _allowed_browser_origin(origin, extra_origins=None):
+    """Whether a page may open the display socket: a loopback page always
+    (the editor the CLI serves), plus each origin in ``extra_origins`` — the
+    hosted BotLab page a ``--web-url`` run bridges, exactly and only that."""
     # Native WebSocket clients don't send Origin. Browsers always do, so an
     # absent value remains useful for CLI diagnostics without letting an
     # arbitrary web page read the loopback simulation stream.
     if origin is None:
         return True
-    try:
-        parsed = urlsplit(origin)
-        port = parsed.port
-    except ValueError:
+    normalized, host = _parse_origin(origin)
+    if normalized is None:
         return False
-    return (
-        parsed.scheme in ("http", "https")
-        and parsed.hostname in ("127.0.0.1", "localhost")
-        and parsed.username is None
-        and parsed.password is None
-        and parsed.path in ("", "/")
-        and parsed.query == ""
-        and parsed.fragment == ""
-        and (port is None or 1 <= port <= 65535)
-    )
+    return host in ("127.0.0.1", "localhost") or normalized in set(extra_origins or ())
+
+
+def _allowed_origins_from_environ(environ):
+    """``BOTLAB_DISPLAY_ALLOWED_ORIGIN``: the one non-loopback origin the CLI
+    allows (``botlab run --native --web-url <page>`` sets it to that page's
+    origin). Empty or unset allows loopback only; anything but a plain
+    http(s) origin is refused — a typo here must not quietly keep the page
+    from connecting, nor quietly let another one in."""
+    raw = environ.get("BOTLAB_DISPLAY_ALLOWED_ORIGIN")
+    if raw is None or raw.strip() == "":
+        return frozenset()
+    normalized, _host = _parse_origin(raw.strip())
+    if normalized is None:
+        raise ValueError(
+            "[display] BOTLAB_DISPLAY_ALLOWED_ORIGIN must be an http(s) origin without path, "
+            f"query, fragment or credentials, got {raw!r}"
+        )
+    return frozenset({normalized})
 
 
 class DisplayServer:
-    def __init__(self, metadata, host=_LOOPBACK_HOST, port=None):
+    def __init__(self, metadata, host=_LOOPBACK_HOST, port=None, environ=None):
         if host != _LOOPBACK_HOST:
             raise ValueError(
                 f"[display] host must be {_LOOPBACK_HOST} (loopback only), got \"{host}\""
@@ -326,6 +365,11 @@ class DisplayServer:
         self._server = None
         self._thread = None
         self._token = secrets.token_urlsafe(24)
+        # The hosted BotLab page this run may be driven from, if any
+        # (`BOTLAB_DISPLAY_ALLOWED_ORIGIN`, see _allowed_origins_from_environ).
+        self._extra_origins = _allowed_origins_from_environ(
+            os.environ if environ is None else environ
+        )
 
     @property
     def port(self):
@@ -361,7 +405,9 @@ class DisplayServer:
     def _handler(self, websocket):
         request = websocket.request
         origin = request.headers.get("Origin")
-        if request.path != f"/display/{self._token}" or not _allowed_browser_origin(origin):
+        if request.path != f"/display/{self._token}" or not _allowed_browser_origin(
+            origin, self._extra_origins
+        ):
             websocket.close(1008, "invalid local display client")
             return
         # Initial message and registration must be atomic with broadcasts.

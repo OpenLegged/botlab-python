@@ -124,6 +124,79 @@ class DisplayServerTest(unittest.TestCase):
             with self.assertRaises(Exception):
                 client.recv(timeout=1)
 
+    def test_an_extra_origin_is_allowed_exactly(self):
+        # The hosted BotLab page a `botlab run --native --web-url` run bridges.
+        allowed = "https://botlab.enkeebot.com"
+        self.assertTrue(_display._allowed_browser_origin(allowed, {allowed}))
+        self.assertTrue(_display._allowed_browser_origin("https://BotLab.EnkeeBot.com:443", {allowed}))
+        self.assertTrue(_display._allowed_browser_origin("https://botlab.enkeebot.com/", {allowed}))
+        # The same origin without it being allowed, another scheme or port, a
+        # subdomain, a look-alike, and loopback as always.
+        self.assertFalse(_display._allowed_browser_origin(allowed))
+        self.assertFalse(_display._allowed_browser_origin(allowed, set()))
+        self.assertFalse(_display._allowed_browser_origin("http://botlab.enkeebot.com", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://botlab.enkeebot.com:8443", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://botlab.enkeebot.com.evil.example", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://user@botlab.enkeebot.com", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://botlab.enkeebot.com/path", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://botlab.enkeebot.com?x=1", {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://botlab.enkeebot.com:99999", {allowed}))
+        self.assertTrue(_display._allowed_browser_origin("http://localhost:5173", {allowed}))
+        self.assertTrue(_display._allowed_browser_origin(None, {allowed}))
+        self.assertFalse(_display._allowed_browser_origin("https://evil.example", {allowed, "https://other.example"}))
+
+    def test_allowed_origin_from_the_environment_is_validated(self):
+        # `botlab run --native --web-url <page>` sets it to that page's origin.
+        self.assertEqual(_display._allowed_origins_from_environ({}), frozenset())
+        self.assertEqual(
+            _display._allowed_origins_from_environ({"BOTLAB_DISPLAY_ALLOWED_ORIGIN": "  "}), frozenset()
+        )
+        self.assertEqual(
+            _display._allowed_origins_from_environ(
+                {"BOTLAB_DISPLAY_ALLOWED_ORIGIN": " https://BotLab.EnkeeBot.com:443 "}
+            ),
+            frozenset({"https://botlab.enkeebot.com"}),
+        )
+        for bad in (
+            "botlab.enkeebot.com", "https://botlab.enkeebot.com/path", "https://botlab.enkeebot.com?x=1",
+            "https://botlab.enkeebot.com#f", "https://user@botlab.enkeebot.com", "ftp://botlab.enkeebot.com",
+            "https://botlab.enkeebot.com:0", "https://botlab.enkeebot.com:99999",
+            "https://a.example,https://b.example", "https://",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "BOTLAB_DISPLAY_ALLOWED_ORIGIN"):
+                _display._allowed_origins_from_environ({"BOTLAB_DISPLAY_ALLOWED_ORIGIN": bad})
+        # A malformed value refuses the server outright: the run must not quietly
+        # open a page that can never connect.
+        with self.assertRaises(ValueError):
+            _display.DisplayServer({}, environ={"BOTLAB_DISPLAY_ALLOWED_ORIGIN": "https://x.example/path"})
+
+    def test_the_allowed_hosted_page_is_admitted_and_every_other_stays_out(self):
+        server = _display.DisplayServer(
+            {"controlHz": 50}, environ={"BOTLAB_DISPLAY_ALLOWED_ORIGIN": "https://botlab.enkeebot.com"}
+        )
+        server.start()
+        self.addCleanup(server.stop)
+        with connect(server.url, origin="https://botlab.enkeebot.com") as page:
+            self.assertEqual(json.loads(page.recv(timeout=5))["type"], "meta")
+        # Loopback pages (the CLI's own editor) and bare clients are admitted as before.
+        with connect(server.url, origin="http://127.0.0.1:5173") as loopback_page:
+            self.assertEqual(json.loads(loopback_page.recv(timeout=5))["type"], "meta")
+        with connect(server.url) as cli_client:
+            self.assertEqual(json.loads(cli_client.recv(timeout=5))["type"], "meta")
+        for stranger in ("https://evil.example", "http://botlab.enkeebot.com",
+                         "https://botlab.enkeebot.com:8443", "https://botlab.enkeebot.com.evil.example"):
+            with self.subTest(stranger=stranger), connect(server.url, origin=stranger) as client:
+                with self.assertRaises(ConnectionClosedError) as ctx:
+                    client.recv(timeout=2)
+                self.assertEqual(ctx.exception.rcvd.code, 1008)
+        # The allowed page still needs the token path.
+        wrong_path = f"ws://127.0.0.1:{server.port}/display/another_token_path_01234"
+        with connect(wrong_path, origin="https://botlab.enkeebot.com") as client:
+            with self.assertRaises(ConnectionClosedError) as ctx:
+                client.recv(timeout=2)
+            self.assertEqual(ctx.exception.rcvd.code, 1008)
+        self.assertEqual(server.client_count, 0)
+
     def _wait_for_commands(self, server, count):
         """The handler thread queues each frame after its own recv; collect
         until the expected number arrived rather than racing the thread."""

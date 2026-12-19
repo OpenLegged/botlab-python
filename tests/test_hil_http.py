@@ -91,15 +91,20 @@ def test_hil_rejects_old_browser_runtime(project_dir, tmp_path, monkeypatch, cap
 
 
 def test_hil_cli_preselects_without_connecting(project_dir, tmp_path, monkeypatch):
+    """`--hil` runs on the local UI by itself: the cached runtime is what gets
+    served — BOTLAB_WEB_URL, which turns a plain run into the bridge, does not
+    turn a HIL run into one — and the host starts with the target preselected."""
     from botlab import _cli
     (tmp_path / "botlab-capabilities.json").write_text('{"hilProtocol": 2}')
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
+    monkeypatch.setenv("BOTLAB_WEB_URL", "http://localhost:5173")
     calls = []
     def serve(*args, **kwargs):
         state = kwargs["hil"].state()
         calls.append(state)
         assert args[1] == "127.0.0.1"
+        assert (kwargs["ui_dir"], kwargs["web_url"]) == (tmp_path, None)
         assert state["selectedTarget"] == "command-line"
         assert not state["connected"] and state["session"] is None
         kwargs["hil"].close()
