@@ -13,7 +13,7 @@ cd my-robot-project
 botlab run
 ```
 
-`botlab run` (the default) is the live editor debug loop: it serves the
+`botlab run` (the default) is the live editor debug loop: it opens the
 complete BotLab editor — the same web UI as the platform, not a
 stripped-down release page — with the project tree, Monaco editor, Console,
 Watch, and Metrics panels, and the browser itself executes the project
@@ -21,16 +21,39 @@ Watch, and Metrics panels, and the browser itself executes the project
 
 1. Import `controller.py` and collect the project declarations, including
    resources, parameters, and runtime frequencies.
-2. Start a local static server and open the browser. The Vite-style startup
-   banner prints a clickable `Local` link; browser runs bind to `127.0.0.1`
-   by default. Use `--host 0.0.0.0` for ordinary LAN access (HIL is disabled).
+2. Start a local server and open the editor. Browser runs bind to `127.0.0.1`
+   by default. A `--local-ui` run prints the Vite-style startup banner with a
+   clickable `Local` link, and takes `--host 0.0.0.0` for ordinary LAN access
+   (HIL is disabled).
 
-The editor opens at `/`. Its localized `index.html` includes the
-`window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current directory from
-`/local-project.json` without adding parameters to the URL, then executes
-`main.py` in the browser and compiles the `PolicyController` signal
-expressions into a control plan. There is no embed player in a local run:
-`/embed.html` answers 404 (preview a published package with
+The editor itself comes from one of two places — the BotLab web page by
+default. Run `botlab run` in any project directory, on a machine with the
+browser runtime cached (see [Browser runtime](#browser-runtime)) or without
+one: it opens the BotLab web page — `https://botlab.enkeebot.com`, or
+`--web-url <page>` / `$BOTLAB_WEB_URL` for another one, `--web` for the
+default — connected back to this server through a local bridge. The cached
+runtime is not consulted. The link it opens is
+`<page>#botlab-local=api=http://127.0.0.1:<port>&localToken=…&mode=browser`
+(`mode=native` under `--native`, plus the runner's `nativeToken` and `ws`):
+the parameters travel in the URL fragment, so they never reach the web
+page's server, its logs or a `Referer`; the page keeps them in the tab's
+session storage and clears the address bar at once (F5 stays connected). The
+bridge is loopback-only, serves no UI, and answers CORS for exactly the
+web page's origin: the project JSON and the native endpoints behind their
+tokens plus that origin, the project's assets under
+`/s/<localToken>/project/<path>` (the token in the path is what lets the
+page's workers fetch MJCF, meshes, ONNX and motions with a plain `fetch`).
+Nothing is installed, nothing is packed into a static UI. `--local-ui` is
+the other place: the server hosts the cached runtime instead, and a missing
+one is then the error (`--hil` runs always use it). The bridge listens on
+loopback only, so `--host 0.0.0.0` is a `--local-ui` run.
+
+Under `--local-ui` the editor opens at `/`. Its localized `index.html`
+includes the `window.BOTLAB_LOCAL_PROJECT` flag, so it loads the current
+directory from `/local-project.json` without adding parameters to the URL,
+then executes `main.py` in the browser and compiles the `PolicyController`
+signal expressions into a control plan. There is no embed player in a local
+run: `/embed.html` answers 404 (preview a published package with
 `botlab build --site`).
 
 In the debug loop, edit the source and refresh the page — the editor rereads
@@ -74,7 +97,8 @@ connection. Use the installation command from your version of BotLab.
 
 ### Standalone model inference
 
-Run `botlab run`, open **Target manager**, and add a Linux target over SSH.
+Run `botlab run --local-ui` (HIL runs on the local UI; a plain `botlab run`
+opens the bridged web page), open **Target manager**, and add a Linux target over SSH.
 BotLab can inspect a clean system, help configure a supported network interface,
 and install its Agent plus matching Linux inference dependencies. The board needs
 a booted Linux system, Python 3.8+ and reachable SSH; it does not need BotLab,
@@ -223,7 +247,7 @@ with unused legacy files. Use a browser runtime that supports `project(panels=..
 
 | Command | Description |
 | --- | --- |
-| `botlab run [DIR]` | Run in the browser: serve the complete editor (the platform web UI) from live sources; the browser executes the project and edits land on reload. Requires the installed browser runtime (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip. Supports `--verbose`, `--no-browser`, `--host`, and `--port`. |
+| `botlab run [DIR]` | Run in the browser: open the complete editor (the platform web UI); the browser executes the project and edits land on reload. The editor is the BotLab web page connected to a local bridge — the default, on any machine, cached runtime or not — or, with `--local-ui`, the installed browser runtime served from this machine (see [Browser runtime](#browser-runtime)). `--native` executes locally instead (local MuJoCo + ONNX Runtime), driven from the editor's presentation mode. Neither writes a zip. Supports `--verbose`, `--no-browser`, `--host`, and `--port`, plus `--web` / `--web-url <page>` (the default BotLab web page, or that one, through the bridge) and `--local-ui` (serve the cached runtime instead; the only form `--host 0.0.0.0` takes). |
 | `botlab build [DIR]` | Write `project.botlab.zip` to the project directory or a path selected with `--out`: the project archive (`botlab-project` version 1, the same container the BotLab editor saves and uploads — sources and assets, no compiled plan) for the editor's workspace import. `--site <dir>` additionally assembles a self-contained static site around the site's own `release.zip` (see below). |
 | `botlab validate [DIR]` | Collect declarations, compile the plan, and build the archive in memory without starting a server. |
 | `botlab run [DIR] --headless` | Native headless run without the viewer server. Supports custom Python controllers and requires the `runtime` extra. |
@@ -311,9 +335,10 @@ is written.
 Plain `botlab run` executes the simulation in the browser (MuJoCo WASM +
 ONNX Runtime Web). With `--native`, everything runs natively in a CPython
 process: native `mujoco` physics, `onnxruntime` inference, and NumPy signal
-math. `botlab run --native` serves the cached editor runtime and opens it in
-presentation mode; `--headless` runs without a browser or HTTP server (CI,
-smoke tests, no runtime archive needed).
+math. `botlab run --native` opens the editor straight in presentation mode
+— the BotLab web page through the local bridge by default, the cached
+runtime it serves with `--local-ui` (see above); `--headless` runs without a
+browser or HTTP server (CI, smoke tests, no runtime archive needed).
 
 ```bash
 pip install "botlab-python[runtime] @ git+https://github.com/OpenLegged/botlab-python.git@main"
@@ -391,7 +416,11 @@ as `{"files": {path: text}}`, restarts the runner on them and answers the
 new `{ws}`; both require the session token as `X-Botlab-Native-Token` and
 409 while a start or restart is in flight, 400 for a body that is not the
 editor's file set, 500 `{error, exitCode, log}` when the subprocess fails to
-come up (the editor shows the reason and the stderr tail).
+come up (the editor shows the reason and the stderr tail). Through the local
+bridge — the default, or `--web-url <page>` — the same endpoints also require
+the page's `Origin` to be the web page's origin, and the runner's display
+socket admits that origin besides loopback (`BOTLAB_DISPLAY_ALLOWED_ORIGIN`,
+which the CLI sets from the page's address).
 
 ### Run report
 
@@ -448,12 +477,14 @@ running the same plan node on the same model stay two streams.
 - The BotLab repository's `docs/api/` and `docs/examples/` directories contain
   the complete API semantics and tutorials.
 
-`botlab run` binds to `0.0.0.0` on a random available port by default. The
-server sends `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`
-headers because MuJoCo and ONNX Runtime Web require `SharedArrayBuffer`. A
-proxy or reverse proxy must preserve these headers. Successful static asset
-requests are intentionally omitted from the access log; HTTP errors remain
-visible.
+`botlab run --local-ui` binds to `127.0.0.1` on a random available port by
+default (`--host 0.0.0.0` for the LAN). That server sends
+`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers
+because MuJoCo and ONNX Runtime Web require `SharedArrayBuffer`. A proxy or
+reverse proxy must preserve these headers. Successful static asset requests
+are intentionally omitted from the access log; HTTP errors remain visible.
+The bridge of a default run serves no page and sends none of these headers:
+the BotLab web page brings its own.
 
 ## Browser runtime
 
@@ -461,12 +492,13 @@ The wheel includes the Python SDK, native runner and bundled docs — no UI of
 its own. The editor is a separate, version-matched browser runtime archive
 (the BotLab frontend build with its MuJoCo / ONNX Runtime Web WASM), built and
 distributed by the BotLab frontend: the CLI never ships it and does not
-download it unless a mirror is configured. Every command that opens the editor
-needs it — `run` (the browser debug loop, with or without a HIL target),
-`run --native` (the same editor in presentation mode, driving the native
-process) and `build --site`; `validate`, `--headless` and plain `build` never
-fetch it. Install it from a BotLab checkout or from an archive the frontend
-team produced:
+download it unless a mirror is configured. Only the editor the CLI serves
+itself needs it: `run --local-ui` (the browser debug loop; `--hil` runs
+always do), `run --native --local-ui` (the same editor in presentation mode,
+driving the native process) and `build --site`. A plain `run` / `run --native`
+opens the BotLab web page through the local bridge instead and never touches
+the archive, like `validate`, `--headless` and plain `build`. Install it from
+a BotLab checkout or from an archive the frontend team produced:
 
 ```bash
 botlab ui sync --botlab ../BotLab
@@ -478,6 +510,14 @@ cached for offline use. Missing, version-mismatched, or corrupt runtimes stop
 the command and name what to install; execution never silently switches to
 another runtime. The generated static site includes the needed WASM so visitors
 need no Python installation and make no runtime download through the CLI.
+
+A plain `botlab run` / `botlab run --native` needs no archive at all: by
+default it opens the hosted BotLab web page through the local bridge without
+consulting the cache — installed or not — and without announcing anything,
+because the web page is the default and not a fallback. `--local-ui` makes it
+what every other command is: the cached runtime is required, and a missing
+one (with no `BOTLAB_RUNTIME_URL` to fetch it) is the error. `build --site`
+requires it too.
 
 `botlab ui fetch --url <url>` accepts an explicit mirror, and
 `BOTLAB_RUNTIME_URL` sets the default download mirror for a team that hosts one.
@@ -663,7 +703,7 @@ Use a new output directory for each run. The command installs that wheel with
 any UI snapshot and the single `botlab` CLI entrypoint, then runs `docs`,
 `ui status`, `validate`, a bounded real native `run --headless` simulation and
 `build`; candidate mode additionally imports the runtime archive, drives a real
-`run --native --no-browser --port 0` (the served page is the editor carrying the
+`run --native --local-ui --no-browser --port 0` (the served page is the editor carrying the
 runner's socket, `embed.html` is 404, Ctrl+C stops the runner with exit 130; on
 Windows, where no SIGINT can reach a child, the process tree is ended and only
 the closed runner socket is checked) and runs `build --site`.

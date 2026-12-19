@@ -2,10 +2,9 @@
 
 The simulation runs in a CPython subprocess — native MuJoCo physics and
 ONNX Runtime inference through the package-owned ``_runtime`` runner. This
-process serves the cached editor runtime and injects the runner's loopback
-display socket into ``index.html``: the page opens in presentation mode and
-drives the native process (parameters, reset, play/pause, input) instead of
-running its browser engine.
+process hands the editor the runner's loopback display socket: the page
+opens in presentation mode and drives the native process (parameters,
+reset, play/pause, input) instead of running its browser engine.
 
 The first child runs the project as it is on disk — what the page loads. The
 page's Run then hands over the editor's current text files (``POST
@@ -13,6 +12,13 @@ native/run`` in ``_server.py``): :meth:`NativeRunner.restart` writes them
 into a scratch directory under ``<project>/.botlab/`` with the project's
 assets linked in and starts a fresh child there. The files on disk stay as
 they are, so unsaved editor buffers run without a save.
+
+The editor is the BotLab web page bridged to this process (``web_url`` — the
+default, what a plain ``botlab run --native`` opens): the CLI opens that
+page with a ``#botlab-local=`` link carrying the runner's session token and
+socket, and the runner's display socket lets exactly that page's origin in
+(``BOTLAB_DISPLAY_ALLOWED_ORIGIN``). With ``--local-ui`` it is the cached UI
+this process serves instead (``ui_dir``).
 """
 
 from __future__ import annotations
@@ -31,10 +37,16 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
-from ._browser_runtime import ensure_browser_runtime
 from ._errors import BotLabError
 from ._project import is_project_text_file
-from ._server import NativeRunnerBusyError, NativeRunnerStartError, start_project_server
+from ._server import (
+    DEFAULT_BOTLAB_WEB_URL,
+    NativeRunnerBusyError,
+    NativeRunnerStartError,
+    build_web_bridge_url,
+    normalize_web_url,
+    start_project_server,
+)
 
 _DISPLAY_READY_MARKER = "display ready: "
 _DISPLAY_STARTUP_TIMEOUT_SECONDS = 30.0
@@ -309,15 +321,34 @@ def run_native(
     port: int,
     open_browser: bool,
     report_path: str | None = None,
+    ui_dir: Path | None = None,
+    web_url: str | None = None,
 ) -> int:
-    """Serve the editor and drive the native runner until it exits."""
+    """Serve the editor and drive the native runner until it exits.
+
+    ``web_url`` bridges a BotLab web page to this process (no UI served) —
+    what a plain ``botlab run --native`` does, cached runtime or not;
+    ``ui_dir`` is the cached editor runtime to serve instead (``--local-ui``).
+    With neither, the default web page.
+    """
     # An empty --report is no request (the runner's own rule): it leaves
     # BOTLAB_REPORT alone instead of blanking it, like --headless does.
     env = {} if not report_path else {"BOTLAB_REPORT": report_path}
+    if web_url is None and ui_dir is None:
+        # The CLI resolves the editor (--web-url / BOTLAB_WEB_URL / --local-ui)
+        # and passes exactly one of the two; anything else is the default.
+        web_url = DEFAULT_BOTLAB_WEB_URL
+    if web_url is not None:
+        # The page is not this server's own: the runner's display socket only
+        # lets that one hosted origin in.
+        _page_url, web_origin = normalize_web_url(web_url)
+        env["BOTLAB_DISPLAY_ALLOWED_ORIGIN"] = web_origin
     runner = NativeRunner(project_dir, env=env)
     httpd, base_url = start_project_server(
-        project_dir, host, port, ui_dir=ensure_browser_runtime(), native_runner=runner
+        project_dir, host, port, ui_dir=ui_dir, web_url=web_url, native_runner=runner
     )
+    session = httpd.botlab_native
+    local_token = httpd.botlab_local_token
     opened = []
 
     def announce(display_url: str) -> None:
@@ -325,17 +356,34 @@ def run_native(
         # visible immediately, not at process exit.
         if not opened:
             opened.append(True)
+            through = ("the browser" if local_token is None
+                       else "the BotLab web page, through the local bridge,")
             print(
                 f"[botlab] {project.manifest['project']['name']} is running natively; "
-                "the browser drives it in presentation mode",
+                f"{through} drives it in presentation mode",
                 flush=True,
             )
         else:
             print("[botlab] the editor restarted the native runner", flush=True)
-        print(f"  ➜  Editor: {base_url}/", flush=True)
+        if local_token is None:
+            target = f"{base_url}/"
+            print(f"  ➜  Editor: {target}", flush=True)
+        else:
+            # The link carries the runner's socket: the page opens straight
+            # into presentation mode instead of polling for it.
+            target = build_web_bridge_url(
+                httpd.botlab_web_url,
+                base_url,
+                local_token=local_token,
+                mode="native",
+                native_token=session.token,
+                ws=display_url,
+            )
+            print(f"  ➜  Web:    {target}", flush=True)
+            print(f"  ➜  Bridge: {base_url}", flush=True)
         print(f"  ➜  Stream: {display_url}", flush=True)
         if open_browser and len(opened) == 1:
-            webbrowser.open(f"{base_url}/")
+            webbrowser.open(target)
 
     runner.on_display = announce
     server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)

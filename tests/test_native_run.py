@@ -275,17 +275,17 @@ def test_runner_writes_results_to_the_directory_it_is_given(tmp_path):
     reason="runtime extras not installed",
 )
 def test_cli_native_runs_custom_controller_through_the_editor_path(tmp_path, monkeypatch, capsys):
-    """`--native` loads the project through the offline packager before spawning the
-    runner. A custom Controller must pass that load (no plan, still loadable) and the
+    """`--native --local-ui` loads the project through the offline packager before spawning
+    the runner. A custom Controller must pass that load (no plan, still loadable) and the
     runner must then execute it live, exactly like `--headless`."""
-    from botlab import _native
+    from botlab import _cli
     from botlab._cli import main
 
     scratch = tmp_path / "scratch"
     ui_dir = scratch / "ui"
     ui_dir.mkdir(parents=True)
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: ui_dir)
     monkeypatch.setenv("BOTLAB_STEPS", "3")
     monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(scratch / "browser-cache"))
     project = tmp_path / "project"
@@ -296,7 +296,7 @@ def test_cli_native_runs_custom_controller_through_the_editor_path(tmp_path, mon
     )
     (project / "main.py").write_text(STANDARD_MAIN, encoding="utf-8")
 
-    assert main(["run", str(project), "--native", "--no-browser",
+    assert main(["run", str(project), "--native", "--local-ui", "--no-browser",
                  "--host", "127.0.0.1", "--port", "0"]) == 0
     captured = capsys.readouterr()
     assert "running natively" in captured.out
@@ -316,14 +316,14 @@ def test_cli_native_report_flag_reaches_the_runner_and_wins_over_the_environment
     against the caller's directory (the child inherits it, not the project)."""
     import json
 
-    from botlab import _native
+    from botlab import _cli
     from botlab._cli import main
 
     scratch = tmp_path / "scratch"
     ui_dir = scratch / "ui"
     ui_dir.mkdir(parents=True)
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: ui_dir)
     monkeypatch.setenv("BOTLAB_STEPS", "3")
     monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(scratch / "browser-cache"))
     monkeypatch.setenv("BOTLAB_REPORT", str(tmp_path / "from-env.json"))
@@ -336,7 +336,7 @@ def test_cli_native_report_flag_reaches_the_runner_and_wins_over_the_environment
     )
     (project / "main.py").write_text(STANDARD_MAIN, encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    arguments = ["run", str(project), "--native", "--no-browser",
+    arguments = ["run", str(project), "--native", "--local-ui", "--no-browser",
                  "--host", "127.0.0.1", "--port", "0"]
 
     assert main([*arguments, "--report", "from-flag.json"]) == 0
@@ -682,20 +682,21 @@ def _microduck_copy(tmp_path: Path) -> Path:
     reason="runtime extras or the botlab checkout missing",
 )
 def test_cli_run_native_flag_serves_the_editor(tmp_path, monkeypatch, capsys):
-    """A PolicyController project through the CLI: the native run serves the
-    cached editor runtime, reports the editor and stream links (never an
-    embed URL) and the step-capped runner completes without a browser."""
-    from botlab import _native
+    """A PolicyController project through the CLI with `--native --local-ui`:
+    the native run serves the cached editor runtime, reports the editor and
+    stream links (never an embed URL) and the step-capped runner completes
+    without a browser."""
+    from botlab import _cli
     from botlab._cli import main
 
     ui_dir = tmp_path / "runtime"
     ui_dir.mkdir()
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: ui_dir)
     monkeypatch.setenv("BOTLAB_STEPS", "30")
 
     project = _microduck_copy(tmp_path)
-    assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 0
+    assert main(["run", str(project), "--native", "--local-ui", "--no-browser", "--port", "0"]) == 0
     captured = capsys.readouterr()
     assert "is running natively" in captured.out
     assert "  ➜  Editor: http://127.0.0.1:" in captured.out
@@ -766,13 +767,13 @@ def test_cli_native_stops_the_runner_on_sigterm(tmp_path, monkeypatch, capsys):
     import socket
     import threading
 
-    from botlab import _native
+    from botlab import _cli, _native
     from botlab._cli import main
 
     ui_dir = tmp_path / "runtime"
     ui_dir.mkdir()
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: ui_dir)
     announced = threading.Event()
     announce = _native.NativeRunner._announce
 
@@ -790,7 +791,7 @@ def test_cli_native_stops_the_runner_on_sigterm(tmp_path, monkeypatch, capsys):
     threading.Thread(target=terminate, daemon=True).start()
     try:
         project = _microduck_copy(tmp_path)
-        assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 130
+        assert main(["run", str(project), "--native", "--local-ui", "--no-browser", "--port", "0"]) == 130
     finally:
         signal.signal(signal.SIGTERM, previous)
     captured = capsys.readouterr()
@@ -813,14 +814,14 @@ def test_cli_native_reports_130_where_the_runner_is_terminated(tmp_path, monkeyp
     import socket
     import threading
 
-    from botlab import _native
+    from botlab import _cli, _native
     from botlab._cli import main
 
     _emulate_windows_stop(monkeypatch)
     ui_dir = tmp_path / "runtime"
     ui_dir.mkdir()
     (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(_native, "ensure_browser_runtime", lambda: ui_dir)
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: ui_dir)
     monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(tmp_path / "browser-cache"))
     announced = threading.Event()
     announce = _native.NativeRunner._announce
@@ -839,7 +840,7 @@ def test_cli_native_reports_130_where_the_runner_is_terminated(tmp_path, monkeyp
     threading.Thread(target=terminate, daemon=True).start()
     try:
         project = _assets_pendulum_project(tmp_path)
-        assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 130
+        assert main(["run", str(project), "--native", "--local-ui", "--no-browser", "--port", "0"]) == 130
     finally:
         signal.signal(signal.SIGTERM, previous)
     captured = capsys.readouterr()
@@ -847,3 +848,135 @@ def test_cli_native_reports_130_where_the_runner_is_terminated(tmp_path, monkeyp
     port = int(re.search(r"Stream: ws://127\.0\.0\.1:(\d+)/", captured.out).group(1))
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+# ---- `botlab run --native` bridged to a hosted BotLab web page ----
+
+WEB_ORIGIN = "https://botlab.enkeebot.com"
+
+
+def _link_fields(link: str) -> dict[str, str]:
+    """The `#botlab-local=` fields of a bridge link, as the editor reads them."""
+    from urllib.parse import parse_qs
+
+    return {key: values[0] for key, values in parse_qs(link.partition("#botlab-local=")[2]).items()}
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("mujoco") is None or os.name == "nt",
+    reason="runtime extras not installed; SIGTERM does not reach a process on Windows",
+)
+@pytest.mark.parametrize("flags", [["--web-url", WEB_ORIGIN], []], ids=["--web-url", "default"])
+def test_cli_native_bridge_opens_the_web_page_and_admits_only_it(tmp_path, monkeypatch, capsys, flags):
+    """`botlab run --native`, by default or with `--web-url <page>`: no UI is
+    served and the cached runtime is left alone — a runtime is installed here,
+    and the run must never ask for it. The link the CLI opens carries the
+    runner's socket and session token; the project loads through the bridge;
+    and the runner's display socket lets exactly that page's origin in
+    (loopback pages, as before, and bare CLI clients too)."""
+    import json
+    import re
+    import signal
+    import threading
+    import time
+    from http.client import HTTPConnection
+
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+
+    from botlab import _cli, _native
+    from botlab._cli import main
+
+    ui_dir = tmp_path / "runtime"
+    ui_dir.mkdir()
+    # What `--local-ui` would serve.
+    asked = []
+
+    def cached():
+        asked.append(1)
+        return ui_dir
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", cached)
+    monkeypatch.setenv("BOTLAB_RUNTIME_CACHE_DIR", str(tmp_path / "browser-cache"))
+    monkeypatch.delenv("BOTLAB_STEPS", raising=False)
+    monkeypatch.delenv("BOTLAB_WEB_URL", raising=False)
+    opened = []
+    monkeypatch.setattr(_native.webbrowser, "open", opened.append)
+    checked = []
+    project = _assets_pendulum_project(tmp_path)
+
+    def check_the_page_side():
+        deadline = time.monotonic() + 120
+        while not opened and time.monotonic() < deadline:
+            time.sleep(0.05)
+        try:
+            (link,) = opened
+            fields = _link_fields(link)
+            assert link.startswith("https://botlab.enkeebot.com#botlab-local=")
+            assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", fields["api"])
+            assert fields["mode"] == "native"
+            # The page's project request, as the editor sends it (preflighted in a browser).
+            api = re.fullmatch(r"http://127\.0\.0\.1:([0-9]+)", fields["api"])
+            conn = HTTPConnection("127.0.0.1", int(api.group(1)), timeout=10)
+            conn.request("GET", "/local-project.json", headers={
+                "X-Botlab-Local-Token": fields["localToken"], "Origin": WEB_ORIGIN})
+            response = conn.getresponse()
+            body = response.read()
+            assert (response.status, response.getheader("Access-Control-Allow-Origin")) == (200, WEB_ORIGIN)
+            assert json.loads(body)["files"]["main.py"] == STANDARD_MAIN
+            conn.request("GET", "/", headers={"Origin": WEB_ORIGIN})
+            assert conn.getresponse().status == 404  # no UI on the bridge
+            conn.close()
+            with connect(fields["ws"], origin=WEB_ORIGIN) as page:
+                assert json.loads(page.recv(timeout=10))["project"] == "Pendulum Smoke"
+            with connect(fields["ws"], origin="http://127.0.0.1:5173") as loopback_page:
+                json.loads(loopback_page.recv(timeout=10))
+            with connect(fields["ws"]) as cli_client:  # no Origin at all: diagnostics
+                json.loads(cli_client.recv(timeout=10))
+            with connect(fields["ws"], origin="https://evil.example") as stranger:
+                with pytest.raises(ConnectionClosed) as refused:
+                    stranger.recv(timeout=10)
+            assert refused.value.rcvd.code == 1008
+            checked.append(True)
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)  # the user ends the run
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    threading.Thread(target=check_the_page_side, daemon=True).start()
+    try:
+        # --no-browser is off on purpose: webbrowser.open is what captures the link.
+        assert main(["run", str(project), "--native", "--port", "0", *flags]) == 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert checked == [True]
+    assert asked == []  # the cached runtime was there, and never asked for
+    captured = capsys.readouterr()
+    assert "  ➜  Web:    https://botlab.enkeebot.com#botlab-local=" in captured.out
+    assert "  ➜  Bridge: http://127.0.0.1:" in captured.out
+    assert "  ➜  Stream: ws://127.0.0.1:" in captured.out
+    assert "Editor:" not in captured.out and "stopping the native run" in captured.err
+    assert not (tmp_path / "browser-cache").exists()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mujoco") is None, reason="runtime extras not installed")
+def test_cli_native_opens_the_web_page_by_default_on_a_fresh_install(tmp_path, monkeypatch, capsys):
+    """A plain `botlab run --native` on an install without the browser runtime
+    opens the default BotLab web page through the bridge — the default on any
+    install — and has nothing to announce about the cache: it never looked."""
+    from botlab import _cli
+    from botlab._cli import main
+    from botlab._errors import BotLabError
+
+    def missing():
+        raise BotLabError("Browser runtime vX is not installed and no download source is configured.")
+
+    monkeypatch.setattr(_cli, "ensure_browser_runtime", missing)
+    monkeypatch.setenv("BOTLAB_STEPS", "3")
+    monkeypatch.delenv("BOTLAB_WEB_URL", raising=False)
+    project = _assets_pendulum_project(tmp_path)
+    assert main(["run", str(project), "--native", "--no-browser", "--port", "0"]) == 0
+    captured = capsys.readouterr()
+    assert "  ➜  Web:    https://botlab.enkeebot.com#botlab-local=" in captured.out
+    assert "  ➜  Bridge: http://127.0.0.1:" in captured.out
+    assert "Editor:" not in captured.out and "cached browser runtime" not in captured.out
+    assert "completed 3 control steps" in captured.err
