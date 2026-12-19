@@ -4,29 +4,55 @@ The ``botlab run`` debug loop serves the editor at ``/?local=1``; the editor
 loads the project through ``/local-project.json`` and resolves project assets
 under ``/project/``. These tests pin that contract plus the log-noise
 regression (per-file access logs) without starting a full server thread.
+
+Bridge mode (``web_url`` instead of ``ui_dir``) serves no editor — it is what
+a plain ``botlab run`` opens: a hosted BotLab page loads the same project
+cross-origin — CORS for exactly its origin, the JSON and the native endpoints
+behind their tokens, the assets under a token path — and nothing else.
 """
 
 from __future__ import annotations
 
 import json
+import re
+import socketserver
 import threading
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
 
+from botlab import _server
 from botlab._errors import BotLabError
 from botlab._server import (
+    DEFAULT_BOTLAB_WEB_URL,
     NativeRunnerBusyError,
     NativeRunnerStartError,
     NativeSession,
+    build_web_bridge_url,
     local_project_payload,
+    normalize_web_url,
     print_startup_banner,
+    resolve_editor_target,
+    serve_project,
     start_project_server,
+)
+
+# Harmless readable placeholders: the CLI mints real ones with
+# secrets.token_urlsafe, and the editor accepts 16..128 of [A-Za-z0-9_-].
+LOCAL_TOKEN = "local_token_for_bridge_tests"
+NATIVE_TOKEN = "native_token_for_bridge_tests"
+WEB_ORIGIN = "https://botlab.enkeebot.com"
+# The editor's side of the link contract (BotLab platform/localProjectBridge.ts).
+EDITOR_API_SHAPE = re.compile(r"http://(127\.0\.0\.1|localhost):([0-9]{1,5})")
+EDITOR_TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+EDITOR_SOCKET_SHAPE = re.compile(
+    r"ws://(127\.0\.0\.1|localhost):([0-9]{1,5})(/display/[A-Za-z0-9_-]{16,128})", re.I
 )
 
 
@@ -48,6 +74,38 @@ def _running_server(project_dir: Path, tmp_path: Path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+@contextmanager
+def _running_bridge(project_dir: Path, web_url: str = DEFAULT_BOTLAB_WEB_URL, runner=None):
+    """The bridge mode of the same server: no UI, a hosted page's origin."""
+    server, base = start_project_server(
+        project_dir, "127.0.0.1", 0, web_url=web_url, native_runner=runner
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, base
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def _exchange(base, path, method="GET", headers=None, body=None):
+    """(status, headers, body) of one request sent as given — no client-side
+    normalization, so duplicate headers and ``..`` reach the server."""
+    target = urlsplit(base)
+    with closing(HTTPConnection(target.hostname, target.port, timeout=5)) as client:
+        client.request(method, path, body=body, headers=headers or {})
+        with client.getresponse() as response:
+            return response.status, response.headers, response.read()
+
+
+def _link_fields(link: str) -> tuple[str, dict[str, str]]:
+    """A bridge link → (page URL without the fragment, its fields)."""
+    page, _, fragment = link.partition("#botlab-local=")
+    return page, {key: values[0] for key, values in parse_qs(fragment).items()}
 
 
 def test_loopback_host_check_protects_the_editor_and_native_session(project_dir, tmp_path):
@@ -386,3 +444,325 @@ def test_local_project_endpoint_keeps_results_as_text(project_dir, tmp_path):
             assert path not in payload["assets"]
         assert payload["files"][ordinary_path] == '{"calibration": 12}'
         assert ordinary_path not in payload["assets"]
+
+
+# ---- bridge mode: the hosted BotLab page loads the project cross-origin ----
+
+
+def test_normalize_web_url_accepts_pages_and_answers_the_origin_browsers_send():
+    assert normalize_web_url("https://botlab.enkeebot.com") == (
+        "https://botlab.enkeebot.com", "https://botlab.enkeebot.com"
+    )
+    assert normalize_web_url("http://localhost:5173") == (
+        "http://localhost:5173", "http://localhost:5173"
+    )
+    assert normalize_web_url(" https://Example.COM:443/BotLab/ \n") == (
+        "https://example.com/BotLab", "https://example.com"
+    )
+    # Default ports are dropped: `Origin` never carries them.
+    assert normalize_web_url("http://127.0.0.1:80/") == ("http://127.0.0.1", "http://127.0.0.1")
+    assert normalize_web_url("http://[::1]:5173") == ("http://[::1]:5173", "http://[::1]:5173")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "", "   ", "localhost:5173", "botlab.enkeebot.com", "ftp://botlab.example",
+        "http://user:pw@botlab.example", "http://botlab.example/?x=1", "http://botlab.example/#frag",
+        "http://botlab.example:0", "http://botlab.example:65536", "http://botlab.example:70000",
+        "http://botlab.example:-1", "http://botlab.example/a/../b", "http://botlab.example//b",
+        "http://bot lab.example", "http://botlab.example\\@evil.example", 42,
+    ],
+)
+def test_normalize_web_url_refuses_anything_else(url):
+    with pytest.raises(BotLabError, match="BotLab web page URL"):
+        normalize_web_url(url)
+
+
+def test_start_project_server_needs_exactly_one_of_ui_dir_and_web_url(project_dir, tmp_path):
+    with pytest.raises(BotLabError, match="exactly one of ui_dir"):
+        start_project_server(project_dir, "127.0.0.1", 0)
+    with pytest.raises(BotLabError, match="exactly one of ui_dir"):
+        start_project_server(project_dir, "127.0.0.1", 0, ui_dir=tmp_path, web_url=DEFAULT_BOTLAB_WEB_URL)
+    with pytest.raises(BotLabError, match="bridge requires --host 127.0.0.1"):
+        start_project_server(project_dir, "0.0.0.0", 0, web_url=DEFAULT_BOTLAB_WEB_URL)
+    with pytest.raises(BotLabError, match="HIL needs the local editor UI"):
+        start_project_server(project_dir, "127.0.0.1", 0, web_url=DEFAULT_BOTLAB_WEB_URL, hil=object())
+    with pytest.raises(BotLabError, match="BotLab web page URL"):
+        start_project_server(project_dir, "127.0.0.1", 0, web_url="ftp://botlab.example")
+    with pytest.raises(BotLabError, match="Native runs require"):
+        start_project_server(project_dir, "0.0.0.0", 0, web_url=DEFAULT_BOTLAB_WEB_URL,
+                             native_runner=_stand_in_runner())
+
+
+def test_bridge_serves_the_project_json_to_the_web_page_alone(project_dir):
+    with _running_bridge(project_dir) as (server, base):
+        token = server.botlab_local_token
+        assert server.botlab_web_origin == WEB_ORIGIN
+        assert server.botlab_ui_dir is None and token is not None
+        status, headers, body = _exchange(
+            base, "/local-project.json",
+            headers={"X-Botlab-Local-Token": token, "Origin": WEB_ORIGIN},
+        )
+        assert status == 200
+        assert json.loads(body)["files"]["main.py"].startswith("from botlab import Simulation")
+        # What a page under COEP require-corp needs to read the answer, for its origin only.
+        assert headers["Access-Control-Allow-Origin"] == WEB_ORIGIN
+        assert headers["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS"
+        assert headers["Access-Control-Allow-Headers"] == "Content-Type, X-Botlab-Native-Token, X-Botlab-Local-Token"
+        assert headers["Access-Control-Allow-Private-Network"] == "true"
+        assert headers["Vary"] == "Origin"
+        assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+        assert headers["Cache-Control"] == "no-store"
+        # No document is served, so the UI's isolation set has no place here.
+        assert "Cross-Origin-Embedder-Policy" not in headers
+        assert "Cross-Origin-Opener-Policy" not in headers
+
+        for headers in (
+            {},  # no token, no origin
+            {"Origin": WEB_ORIGIN},  # no token
+            {"X-Botlab-Local-Token": "wrong_token_for_bridge_tests", "Origin": WEB_ORIGIN},
+            {"X-Botlab-Local-Token": token},  # a non-browser caller: no origin
+            {"X-Botlab-Local-Token": token, "Origin": "https://evil.example"},
+            {"X-Botlab-Local-Token": token, "Origin": "https://botlab.enkeebot.com.evil.example"},
+            {"X-Botlab-Local-Token": token, "Origin": base},  # this server's own origin is no longer the page
+        ):
+            status, refused, _ = _exchange(base, "/local-project.json", headers=headers)
+            assert status == 403, headers
+            # The web page itself can read why it was refused; any other origin
+            # gets no CORS grant at all.
+            assert ("Access-Control-Allow-Origin" in refused) == (headers.get("Origin") == WEB_ORIGIN)
+            assert "Vary" in refused
+
+        # Duplicate headers are not an origin either.
+        port = server.server_address[1]
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.putrequest("GET", "/local-project.json", skip_host=True)
+            client.putheader("Host", f"localhost:{port}")
+            client.putheader("X-Botlab-Local-Token", token)
+            for _ in range(2):
+                client.putheader("Origin", WEB_ORIGIN)
+            client.endheaders()
+            with client.getresponse() as response:
+                assert response.status == 403
+                response.read()
+
+
+def test_bridge_answers_preflights_for_the_web_page_and_only_for_what_it_offers(project_dir):
+    with _running_bridge(project_dir) as (_server, base):
+        # Chrome's Private Network Access: a public https page asks before it
+        # may fetch from loopback.
+        status, headers, body = _exchange(
+            base, "/native/run", method="OPTIONS",
+            headers={
+                "Origin": WEB_ORIGIN,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, x-botlab-native-token",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert (status, body) == (204, b"")
+        assert headers["Access-Control-Allow-Origin"] == WEB_ORIGIN
+        assert headers["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS"
+        assert headers["Access-Control-Allow-Headers"] == "Content-Type, X-Botlab-Native-Token, X-Botlab-Local-Token"
+        assert headers["Access-Control-Allow-Private-Network"] == "true"
+        assert headers["Vary"] == "Origin"
+
+        for headers in (
+            {},  # no origin
+            {"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"},
+            {"Origin": WEB_ORIGIN, "Access-Control-Request-Method": "DELETE"},
+            {"Origin": WEB_ORIGIN, "Access-Control-Request-Method": "POST",
+             "Access-Control-Request-Headers": "Content-Type, X-Not-Allowed"},
+        ):
+            status, refused, _ = _exchange(base, "/native/run", method="OPTIONS", headers=headers)
+            assert status == 403, headers
+            assert ("Access-Control-Allow-Origin" in refused) == (headers.get("Origin") == WEB_ORIGIN)
+
+
+def test_bridge_serves_project_assets_under_the_token_path_to_a_plain_fetch(project_dir):
+    (project_dir / ".git").mkdir()
+    (project_dir / ".git" / "config").write_text("[core]", encoding="utf-8")
+    with _running_bridge(project_dir) as (server, base):
+        token = server.botlab_local_token
+        status, headers, body = _exchange(
+            base, f"/s/{token}/project/assets/robot/scene.xml", headers={"Origin": WEB_ORIGIN}
+        )
+        assert (status, body) == (200, b"<mujoco/>")
+        assert headers["Access-Control-Allow-Origin"] == WEB_ORIGIN
+        assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+        assert "xml" in headers["Content-Type"]
+        # A client that sends no Origin at all is not a browser page; the token in
+        # the path is the credential.
+        status, _, body = _exchange(base, f"/s/{token}/project/main.py")
+        assert (status, b"Simulation" in body) == (200, True)
+
+        for path in (
+            "/project/assets/robot/scene.xml",  # the same-origin UI's route: not here
+            "/s/not_the_token_for_tests/project/assets/robot/scene.xml",
+            f"/s/{token}/project/../pyproject.toml",
+            f"/s/{token}/project/../../etc/passwd",
+            f"/s/{token}/project/.git/config",
+            f"/s/{token}/project/assets/",  # a directory
+            f"/s/{token}/project/",  # the project directory itself
+            f"/s/{token}",
+            "/s",
+        ):
+            assert _exchange(base, path)[0] in (403, 404), path
+        assert _exchange(base, f"/s/{token}/project/assets/missing.xml")[0] == 404
+        # Another page's Origin is refused even with the right token, and gets no
+        # CORS grant to read anything.
+        status, headers, _ = _exchange(
+            base, f"/s/{token}/project/assets/robot/scene.xml", headers={"Origin": "https://evil.example"}
+        )
+        assert (status, "Access-Control-Allow-Origin" in headers) == (403, False)
+
+
+def test_bridge_serves_no_ui(project_dir):
+    with _running_bridge(project_dir) as (_server, base):
+        for path in ("/", "/index.html", "/embed.html", "/assets/app.js"):
+            status, _, body = _exchange(base, path, headers={"Origin": WEB_ORIGIN})
+            assert status == 404, path
+            assert b"no UI is served" in body
+
+
+def test_bridge_native_endpoints_belong_to_the_web_page(project_dir):
+    with _running_bridge(project_dir, runner=_stand_in_runner()) as (server, base):
+        session = server.botlab_native
+        assert session.origins == {WEB_ORIGIN}
+        headers = {"X-Botlab-Native-Token": session.token, "Origin": WEB_ORIGIN}
+        status, _, body = _exchange(base, "/native/display", headers=headers)
+        assert (status, json.loads(body)) == (200, {"ws": "ws://127.0.0.1:41000/display/t0ken_<x>"})
+
+        body = json.dumps(EDITOR_FILES).encode("utf-8")
+        status, _, payload = _exchange(
+            base, "/native/run", method="POST", body=body,
+            headers={**headers, "Content-Type": "application/json", "Content-Length": str(len(body))},
+        )
+        assert (status, json.loads(payload)) == (200, {"ws": "ws://127.0.0.1:41001/display/restarted"})
+        assert session.runner.restarted_with == EDITOR_FILES["files"]
+
+        for refused in (
+            {"X-Botlab-Native-Token": session.token},
+            {"X-Botlab-Native-Token": session.token, "Origin": base},
+            {"X-Botlab-Native-Token": session.token, "Origin": "https://evil.example"},
+            {"Origin": WEB_ORIGIN},
+            {"X-Botlab-Local-Token": server.botlab_local_token, "Origin": WEB_ORIGIN},
+        ):
+            for path, method in (("native/display", "GET"), ("native/run", "POST")):
+                assert _exchange(base, "/" + path, method=method, headers=refused)[0] == 403, (refused, path)
+
+
+def test_bridge_without_a_native_runner_has_no_native_endpoints(project_dir):
+    with _running_bridge(project_dir) as (server, base):
+        assert server.botlab_native is None
+        headers = {"X-Botlab-Native-Token": NATIVE_TOKEN, "Origin": WEB_ORIGIN}
+        assert _exchange(base, "/native/display", headers=headers)[0] == 404
+        assert _exchange(base, "/native/run", method="POST", headers=headers)[0] == 404
+
+
+def test_bridge_link_matches_the_editor_parser():
+    link = build_web_bridge_url(
+        "https://botlab.enkeebot.com/", "http://127.0.0.1:40501", local_token=LOCAL_TOKEN, mode="browser"
+    )
+    assert link == (
+        "https://botlab.enkeebot.com#botlab-local="
+        f"api=http%3A%2F%2F127.0.0.1%3A40501&localToken={LOCAL_TOKEN}&mode=browser"
+    )
+    socket = "ws://127.0.0.1:41000/display/t0ken_abcdefghijklmnop"
+    link = build_web_bridge_url(
+        "http://localhost:5173", "http://localhost:40501", local_token=LOCAL_TOKEN, mode="native",
+        native_token=NATIVE_TOKEN, ws=socket,
+    )
+    page, fields = _link_fields(link)
+    # The parameters travel in the fragment only: nothing reaches the web
+    # page's server, its logs or a Referer.
+    assert page == "http://localhost:5173"
+    assert "?" not in link and "#" not in link[len(page) + 1:]
+    assert set(fields) == {"api", "localToken", "mode", "nativeToken", "ws"}
+    # ... and in the shapes the editor's parser accepts, and no other.
+    assert EDITOR_API_SHAPE.fullmatch(fields["api"]) and 1 <= int(EDITOR_API_SHAPE.fullmatch(fields["api"]).group(2)) <= 65535
+    assert EDITOR_TOKEN_SHAPE.fullmatch(fields["localToken"])
+    assert fields["mode"] == "native"
+    assert EDITOR_TOKEN_SHAPE.fullmatch(fields["nativeToken"])
+    assert EDITOR_SOCKET_SHAPE.fullmatch(fields["ws"])
+    assert fields["ws"] == socket
+
+    page, fields = _link_fields(build_web_bridge_url(
+        "http://localhost:5173", "http://127.0.0.1:40501", local_token=LOCAL_TOKEN, mode="browser"
+    ))
+    assert fields == {"api": "http://127.0.0.1:40501", "localToken": LOCAL_TOKEN, "mode": "browser"}
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"mode": "desktop"}, "bridge mode must be 'browser' or 'native'"),
+        ({"mode": "native"}, "native bridge link carries the runner's session token"),
+        ({"mode": "browser", "native_token": NATIVE_TOKEN}, "browser bridge link carries neither"),
+        ({"mode": "browser", "ws": "ws://127.0.0.1:41000/display/t0ken_abcdefghijklmnop"}, "browser bridge link carries neither"),
+    ],
+)
+def test_bridge_link_refuses_what_the_editor_would_refuse(fields, message):
+    fields.setdefault("mode", "browser")
+    with pytest.raises(BotLabError, match=message):
+        build_web_bridge_url("http://localhost:5173", "http://127.0.0.1:40501", local_token=LOCAL_TOKEN, **fields)
+    with pytest.raises(BotLabError, match="bridge API address must be"):
+        build_web_bridge_url("http://localhost:5173", "https://127.0.0.1:40501", local_token=LOCAL_TOKEN, mode="browser")
+    with pytest.raises(BotLabError, match="BotLab web page URL"):
+        build_web_bridge_url("http://localhost:5173/?x=1", "http://127.0.0.1:40501", local_token=LOCAL_TOKEN, mode="browser")
+
+
+def test_resolve_editor_target_opens_the_web_page_by_default_and_the_runtime_only_on_demand(tmp_path, capsys):
+    calls = []
+
+    def installed():
+        calls.append(1)
+        return tmp_path
+
+    def missing():
+        raise BotLabError("Browser runtime v0 is not installed and no download source is configured.")
+
+    # The web page is the bridge — the one named, or the default — and the
+    # cache is never consulted for it, installed or not.
+    assert resolve_editor_target(web_url="http://localhost:5173", local_ui=False, ensure_runtime=missing) == (
+        None, "http://localhost:5173"
+    )
+    assert resolve_editor_target(web_url=None, local_ui=False, ensure_runtime=installed) == (
+        None, DEFAULT_BOTLAB_WEB_URL
+    )
+    assert resolve_editor_target(web_url=None, local_ui=False, ensure_runtime=missing) == (
+        None, DEFAULT_BOTLAB_WEB_URL
+    )
+    assert calls == []
+    # The default, not a fallback: nothing is announced.
+    assert capsys.readouterr().out == ""
+    # The local UI is the cached runtime, and it is required: a missing one is
+    # the cache's own error, never a switch to the web page.
+    assert resolve_editor_target(web_url=None, local_ui=True, ensure_runtime=installed) == (tmp_path, None)
+    with pytest.raises(BotLabError, match="not installed"):
+        resolve_editor_target(web_url=None, local_ui=True, ensure_runtime=missing)
+    assert calls == [1]
+    assert capsys.readouterr().out == ""
+
+
+def test_serve_project_in_bridge_mode_prints_and_opens_the_link(project_dir, monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(socketserver.BaseServer, "serve_forever", lambda self: None)
+    monkeypatch.setattr(_server.webbrowser, "open", opened.append)
+    link = serve_project(project_dir, "127.0.0.1", 0, web_url=DEFAULT_BOTLAB_WEB_URL)
+    assert opened == [link]
+    page, fields = _link_fields(link)
+    assert page == DEFAULT_BOTLAB_WEB_URL
+    assert fields["mode"] == "browser"
+    assert EDITOR_API_SHAPE.fullmatch(fields["api"])
+    assert fields["localToken"] != LOCAL_TOKEN  # minted per run, never a constant
+    assert EDITOR_TOKEN_SHAPE.fullmatch(fields["localToken"])
+    out = capsys.readouterr().out
+    assert "ready (the BotLab web page loads it through the local bridge)" in out
+    assert f"  ➜  Web:     \x1b]8;;{link}\x07" in out
+    assert f"  ➜  Bridge:  \x1b]8;;{fields['api']}\x07" in out
+    assert f"Bridge:  \x1b]8;;{fields['api']}\x07" in out
+    assert "Local:" not in out
+    with pytest.raises(BotLabError, match="bridge requires --host 127.0.0.1"):
+        serve_project(project_dir, "0.0.0.0", 0, open_browser=False, web_url=DEFAULT_BOTLAB_WEB_URL)

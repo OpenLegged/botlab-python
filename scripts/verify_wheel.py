@@ -1,10 +1,12 @@
 """Install and exercise an immutable candidate wheel in a new isolated environment.
 
-Requires uv on PATH. The wheel ships no UI: `botlab run --native` serves the
-editor from the separately distributed browser runtime, which candidate
-acceptance installs from --browser-runtime before driving the native flow and
-assembling a real site for separate browser acceptance. --source-wheel is the
-CI contract check for a source checkout. It covers docs, CLI entry points,
+Requires uv on PATH. The wheel ships no UI: `botlab run --native --local-ui`
+serves the editor from the separately distributed browser runtime, which
+candidate acceptance installs from --browser-runtime before driving the native
+flow and assembling a real site for separate browser acceptance. (A plain
+`botlab run` opens the hosted BotLab web page through a local bridge and
+needs no runtime; that page is not this gate's to verify.) --source-wheel is
+the CI contract check for a source checkout. It covers docs, CLI entry points,
 HIL modules, Control Plan export and headless MuJoCo. The gate never builds
 or uploads the wheel.
 """
@@ -122,12 +124,12 @@ def verify_archive(wheel: Path) -> None:
 
 
 def native_editor_smoke(out: Path, cli: Path, project: Path, env: dict[str, str]) -> dict:
-    """``botlab run --native`` from the installed wheel: the page it serves is
-    the editor carrying the runner's socket, ``embed.html`` is not part of a
-    local run, and Ctrl+C stops the runner (exit 130). Windows has no SIGINT
-    to send a child: the CLI's process tree is ended there instead and the
-    exit code is not checked."""
-    command = [str(cli), "run", str(project), "--native", "--no-browser",
+    """``botlab run --native --local-ui`` from the installed wheel: the page it
+    serves is the editor carrying the runner's socket, ``embed.html`` is not
+    part of a local run, and Ctrl+C stops the runner (exit 130). Windows has
+    no SIGINT to send a child: the CLI's process tree is ended there instead
+    and the exit code is not checked."""
+    command = [str(cli), "run", str(project), "--native", "--local-ui", "--no-browser",
                "--host", "127.0.0.1", "--port", "0"]
     print(f"[native-editor] {' '.join(command)}", flush=True)
     process = subprocess.Popen(command, cwd=out, env=env, stdout=subprocess.PIPE,
@@ -204,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="separate version-matched runtime archive; required without --source-wheel")
     args = parser.parse_args(argv)
     if not args.source_wheel and args.browser_runtime is None:
-        parser.error("--browser-runtime is required for candidate acceptance: `botlab run --native` serves the cached runtime")
+        parser.error("--browser-runtime is required for candidate acceptance: `botlab run --native --local-ui` serves the cached runtime")
     wheel, out = args.wheel.resolve(), args.out.resolve()
     if not wheel.is_file() or wheel.suffix != ".whl":
         parser.error("wheel must be an existing .whl file")

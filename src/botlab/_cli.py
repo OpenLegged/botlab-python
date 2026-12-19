@@ -1,10 +1,16 @@
 """The ``botlab`` command line interface.
 
-- ``botlab run [PROJECT_DIR]`` — run the project in the browser: serve the
-  complete BotLab editor — the same web UI as the platform, with the project
-  tree, editor, Console/Watch/Metrics panels — from live sources and assets
-  straight from the directory, so edits land on reload. No zip file is
-  written. ``--native`` executes the project locally instead (local MuJoCo +
+- ``botlab run [PROJECT_DIR]`` — run the project in the browser: the CLI
+  opens the complete BotLab editor — the same web UI as the platform, with the
+  project tree, editor, Console/Watch/Metrics panels — and the browser
+  executes the project from the live sources and assets of the directory, so
+  edits land on reload. No zip file is written. The editor is the BotLab web
+  page by default — ``https://botlab.enkeebot.com``, or ``--web-url <page>`` /
+  ``BOTLAB_WEB_URL`` for another one, ``--web`` for the default — bridged to
+  a local server: nothing is downloaded and the cached browser runtime
+  (``botlab ui``) is not consulted. ``--local-ui`` serves that cached runtime
+  from this machine instead (``--hil`` always does). ``--native`` executes
+  the project locally instead (local MuJoCo +
   ONNX Runtime, needs the ``runtime`` extra): the same editor opens in
   presentation mode and drives the native process — parameters, reset,
   play/pause and input all work, physics and inference just run in CPython.
@@ -51,7 +57,7 @@ from ._errors import BotLabError
 from ._native import require_native_runtime, run_native
 from ._project import ensure_project_identity, load_project
 from ._release import PROJECT_ARCHIVE_ENTRY, create_project_archive, create_release_zip
-from ._server import serve_project
+from ._server import DEFAULT_BOTLAB_WEB_URL, normalize_web_url, resolve_editor_target, serve_project
 
 
 def _print_project_summary(project) -> None:
@@ -79,6 +85,16 @@ def _set_verbose(args: argparse.Namespace) -> None:
         os.environ["BOTLAB_VERBOSE"] = "1"
 
 
+def _requested_web_url(args: argparse.Namespace) -> str:
+    """The BotLab web page a bridged ``run`` opens: ``--web-url``, else the
+    default page — ``BOTLAB_WEB_URL``, or ``DEFAULT_BOTLAB_WEB_URL``
+    (``--web`` spells that default out). Only asked of a bridged run:
+    ``--local-ui`` and ``--hil`` serve the cached runtime instead."""
+    if args.web_url:
+        return args.web_url
+    return os.environ.get("BOTLAB_WEB_URL") or DEFAULT_BOTLAB_WEB_URL
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     _set_verbose(args)
     project_dir = Path(args.project_dir or ".").resolve()
@@ -86,9 +102,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if target is not None and (args.native or args.headless):
         raise BotLabError("--hil requires the standard live browser run.")
     args.host = args.host or "127.0.0.1"
-    if target is not None and args.host not in ("127.0.0.1", "localhost"):
+    loopback = args.host in ("127.0.0.1", "localhost")
+    if target is not None and not loopback:
         raise BotLabError("HIL requires --host 127.0.0.1 or localhost.")
-    if args.native and args.host not in ("127.0.0.1", "localhost"):
+    if args.native and not loopback:
         raise BotLabError(
             "--native requires --host 127.0.0.1 or localhost: the browser drives the "
             "runner over a loopback-only socket."
@@ -98,6 +115,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not (args.headless or args.native) and args.report:
         raise BotLabError("--report only applies to native runs, not the editor debug loop.")
     if args.headless:
+        # No editor opens, so none of the editor options apply — and the web
+        # page (BOTLAB_WEB_URL included) and the --host are never looked at.
+        if args.local_ui or args.web or args.web_url:
+            raise BotLabError("--headless opens no editor: --local-ui, --web and --web-url do not apply.")
         from ._runtime.run import main as run_headless
 
         argv = ["botlab run --headless", str(project_dir)]
@@ -108,6 +129,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             print("[botlab.run] interrupted", file=sys.stderr)
             return 130
+
+    # Where the editor comes from: the BotLab web page through the local
+    # bridge (the default) or the cached runtime. Checked before the project
+    # is loaded, like the other option conflicts.
+    if args.local_ui and (args.web or args.web_url):
+        raise BotLabError("--local-ui cannot be combined with --web or --web-url.")
+    if target is not None and (args.web or args.web_url):
+        raise BotLabError(
+            "--hil needs the local editor UI: drop --web / --web-url (--hil serves the "
+            "cached runtime by itself; --local-ui only spells that out)."
+        )
+    # `--hil` is the local UI's toolbar: like --local-ui it serves the cached
+    # runtime, whatever BOTLAB_WEB_URL names. Every other run opens the web
+    # page — the default, cached runtime or not (resolve_editor_target).
+    local_ui = args.local_ui or target is not None
+    web_url = None if local_ui else _requested_web_url(args)
+    if web_url is not None:
+        # Refused here, before the project's identity is minted or anything is served.
+        web_url, _origin = normalize_web_url(web_url)
+        if not loopback:
+            raise BotLabError(
+                "The local bridge requires --host 127.0.0.1 or localhost: the BotLab web "
+                "page reaches this server on loopback only. To serve the cached runtime "
+                "on the LAN instead, pass --local-ui."
+            )
 
     # The editor mints the project identity when it installs a workspace; the
     # CLI does the same before the project is loaded, so the sources it serves
@@ -120,7 +166,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.native:
         # Native execution: physics and inference run in a local CPython
         # subprocess; the editor in presentation mode drives it over the
-        # loopback display socket.
+        # loopback display socket. The editor is the web page through the
+        # bridge (the default) or, with --local-ui, the cached runtime this
+        # process serves — resolved here, before the native flow starts.
         require_native_runtime()
         return run_native(
             project,
@@ -129,15 +177,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
             port=args.port,
             open_browser=not args.no_browser,
             report_path=args.report,
+            ui_dir=ensure_browser_runtime() if args.local_ui else None,
+            web_url=web_url,
         )
 
     # Default: the browser editor debug loop (the full web UI). The editor
     # itself executes the project (MuJoCo WASM + ONNX Runtime Web); this
-    # server only feeds it sources and assets so edits land on reload.
+    # server only feeds it sources and assets so edits land on reload —
+    # from its own directory, or to the BotLab web page through the bridge.
     # `--browser` spells the default out explicitly.
     from .hil import HilHost
 
-    runtime = ensure_browser_runtime()
+    runtime, web_url = resolve_editor_target(
+        web_url=web_url,
+        local_ui=local_ui,
+        ensure_runtime=ensure_browser_runtime,
+    )
     if target is not None:
         import json
 
@@ -151,7 +206,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if type(version) is not int or version != VERSION:
             raise BotLabError(f"The cached browser runtime does not support HIL v{VERSION}. Install a matching runtime with `botlab ui fetch --archive <path>`.")
     try:
-        hil = HilHost(project_dir, selected_target=target) if args.host in ("127.0.0.1", "localhost") else None
+        # HIL is the local UI's toolbar; a bridged web page has none (the
+        # server refuses the combination outright).
+        hil = (
+            HilHost(project_dir, selected_target=target)
+            if web_url is None and args.host in ("127.0.0.1", "localhost")
+            else None
+        )
     except ValueError as error:
         raise BotLabError(str(error)) from error
     serve_project(
@@ -160,6 +221,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         args.port,
         open_browser=not args.no_browser,
         ui_dir=runtime,
+        web_url=web_url,
         hil=hil,
     )
     return 0
@@ -480,7 +542,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="run natively without a browser or HTTP server (supports custom Python controllers)",
     )
     run.add_argument(
-        "--host", help="bind address (default: 127.0.0.1; --native and --hil refuse others)",
+        "--host",
+        help="bind address (default: 127.0.0.1). The BotLab web page bridge, --native and "
+        "--hil refuse other hosts; --local-ui serves the cached runtime on the LAN",
     )
     run.add_argument(
         "--hil", metavar="TARGET",
@@ -488,6 +552,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--port", type=int, default=0, help="bind port (default: random free port)")
     run.add_argument("--no-browser", action="store_true", help="do not auto-open the browser")
+    editor = run.add_argument_group(
+        "editor",
+        "where the editor comes from: the BotLab web page connected to a local bridge "
+        "(the default — nothing to download or cache), or, with --local-ui, the cached "
+        "browser runtime served from this machine",
+    )
+    editor.add_argument(
+        "--web",
+        action="store_true",
+        help="open the default BotLab web page ($BOTLAB_WEB_URL, or "
+        f"{DEFAULT_BOTLAB_WEB_URL}) connected to this local server — the default, "
+        "spelled out explicitly; the cached runtime is not consulted",
+    )
+    editor.add_argument(
+        "--web-url",
+        metavar="URL",
+        help="open this BotLab web page instead of the default one (e.g. http://localhost:5173 "
+        "or https://botlab.enkeebot.com); its origin is the only one the local bridge answers",
+    )
+    editor.add_argument(
+        "--local-ui",
+        action="store_true",
+        help="serve the cached browser runtime (`botlab ui sync` / `botlab ui fetch`) from "
+        "this machine instead of opening the BotLab web page; a missing runtime is the "
+        "error (--hil always uses it)",
+    )
     run.add_argument(
         "--report",
         metavar="PATH",
