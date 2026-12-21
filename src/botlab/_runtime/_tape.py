@@ -14,6 +14,7 @@ Numba is optional (``botlab-python[fast]``). Without it ``_batch`` groups the no
 
 import logging
 import math
+import os
 from functools import partial
 
 import numpy as np
@@ -56,6 +57,8 @@ def kernel():
     global _kernel
     if _kernel is None:
         try:
+            if os.environ.get("BOTLAB_COMPILED_LOOP") == "0":
+                raise ImportError("BOTLAB_COMPILED_LOOP is 0")
             import numba
 
             if numba.config.DISABLE_JIT:

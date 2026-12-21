@@ -204,3 +204,10 @@ def test_descriptions_hold_after_the_loop_took_the_arrays(monkeypatch):
     for description in (executor.description, executor.kernel.description):
         assert len(description.steps) == len(nodes)
         assert all(step.unsupported is None and step.still_described() for step in description.steps)
+
+
+def test_a_host_can_keep_the_loop_from_loading(monkeypatch):
+    """OMO does so while the board has not compiled it yet: a robot's start must not wait."""
+    monkeypatch.setattr(_tape, "_kernel", None)
+    monkeypatch.setenv("BOTLAB_COMPILED_LOOP", "0")
+    assert _tape.kernel() is None
