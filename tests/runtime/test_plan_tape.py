@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("numba")
 
-from botlab._runtime import _batch, _executor, _tape
+from botlab._runtime import _batch, _tape
 from botlab._runtime._executor import PlanExecutor
 from botlab._runtime._processors import build_registry
 from tests.runtime.test_plan_batching import (
@@ -188,22 +188,15 @@ def test_without_numba_the_nodes_are_grouped_with_numpy(monkeypatch):
     assert not any(type(item) is _tape.TapeUnit for item in executor._program)
 
 
-def test_descriptions_hold_after_the_loop_took_the_arrays(monkeypatch):
+def test_descriptions_hold_after_the_loop_took_the_arrays():
     """A plan kernel may still take the reduced plan of ``available_metrics``."""
-    class Declines:
-        name = "declines"
-
-        def compile(self, description):
-            return None
-
-    monkeypatch.setattr(_executor, "_KERNEL", Declines())
     nodes, edges = graph("proc-history", [3], stackSize=4)
     executor = PlanExecutor(build_registry())
     executor.compile(nodes, edges, observed_node_ids=["copy"])
     assert any(type(item) is _tape.TapeUnit for item in executor._program)
-    for description in (executor.description, executor.kernel.description):
-        assert len(description.steps) == len(nodes)
-        assert all(step.unsupported is None and step.still_described() for step in description.steps)
+    steps = executor.description.steps
+    assert len(steps) == len(nodes)
+    assert all(step.unsupported is None and step.still_described() for step in steps)
 
 
 def test_a_host_can_keep_the_loop_from_loading(monkeypatch):

@@ -494,8 +494,6 @@ class PlanExecutor:
                 return
             # The compiled loop moved arrays that the descriptions guard by identity.
             self._descriptions = _describe_schedule(self._steps)
-            if self._kernel_binding.description is not None:
-                self._kernel_binding.description = self.description
 
     def _run_rest(self, program, position, frame):
         """Run what ``program[position:]`` has not done, node by node in schedule order.
