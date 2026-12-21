@@ -6,6 +6,7 @@ pose-velocity stages.
 
 import math
 import re
+from functools import lru_cache
 
 import numpy as np
 
@@ -252,16 +253,24 @@ def _write_command_mapping(output, mapping, label):
 def _command_key_list(raw, label):
     """``commandKeyList``: every mapping key normalizes like a binding key."""
     if raw is None or raw == "":
-        return []
-    from .._command_input import normalize_command_key_code
-
+        return ()
     if isinstance(raw, str):
         keys = [part for part in re.split(r"[\s,]+", raw) if part]
     elif isinstance(raw, (list, tuple)):
         keys = [str(value).strip() for value in raw if str(value).strip()]
     else:
         raise _error("mujocoObservations", f"{label} must be a string or string array")
-    return [normalize_command_key_code(key, f"{label}[{index}]") for index, key in enumerate(keys)]
+    return _command_key_codes(tuple(keys), label)
+
+
+@lru_cache(maxsize=1024)
+def _command_key_codes(keys, label):
+    """The mappings are read every control step and their key names do not change."""
+    from .._command_input import normalize_command_key_code
+
+    return tuple(
+        normalize_command_key_code(key, f"{label}[{index}]") for index, key in enumerate(keys)
+    )
 
 
 def _local_command_mapping_active(mapping, label):

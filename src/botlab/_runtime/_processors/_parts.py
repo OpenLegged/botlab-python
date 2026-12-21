@@ -267,37 +267,36 @@ class ResizeProcessor:
         self._y0 = np.clip(np.floor(src_y), 0, self._input_height - 1).astype(np.int64)
         self._y1 = np.minimum(self._y0 + 1, self._input_height - 1)
         self._wy = (src_y - self._y0).astype(np.float32)
+        after_x = (1,) if self._layout == "hwc" else ()
+        self._column_weights = self._weights(self._wx, after_x)
+        self._row_weights = self._weights(self._wy, (1, *after_x))
+
+    @staticmethod
+    def _weights(weight, trailing):
+        weight = weight.astype(np.float64).reshape(-1, *trailing)
+        return weight, 1.0 - weight
 
     def _resize_bilinear(self, source, output):
-        wx = self._wx.astype(np.float64)
-        wy = self._wy.astype(np.float64)
-        inv_wx = 1.0 - wx
-        inv_wy = 1.0 - wy
-        if self._layout == "chw":
-            frames = source.reshape(
-                self._channels, self._input_height, self._input_width
-            ).astype(np.float64)
-            top = (
-                frames[:, self._y0, :] * inv_wy[None, :, None]
-                + frames[:, self._y1, :] * wy[None, :, None]
-            )
-            result = (
-                top[:, :, self._x0] * inv_wx[None, None, :]
-                + top[:, :, self._x1] * wx[None, None, :]
-            )
-        else:
-            frames = source.reshape(
-                self._input_height, self._input_width, self._channels
-            ).astype(np.float64)
-            top = (
-                frames[self._y0, :, :] * inv_wy[:, None, None]
-                + frames[self._y1, :, :] * wy[:, None, None]
-            )
-            result = (
-                top[:, self._x0, :] * inv_wx[:, None]
-                + top[:, self._x1, :] * wx[:, None]
-            )
+        shape = (self._input_height, self._input_width)
+        chw = self._layout == "chw"
+        frames = source.reshape(
+            (self._channels, *shape) if chw else (*shape, self._channels)
+        ).astype(np.float64)
+        rows, columns = (1, 2) if chw else (0, 1)
+        top = self._blend(frames, rows, self._y0, self._y1, self._row_weights)
+        result = self._blend(top, columns, self._x0, self._x1, self._column_weights)
         output[:] = result.reshape(-1)
+
+    @staticmethod
+    def _blend(values, axis, low, high, weights):
+        """``values[low] * (1 - weight) + values[high] * weight`` along one axis."""
+        weight, inverse = weights
+        result = values.take(low, axis)
+        result *= inverse
+        other = values.take(high, axis)
+        other *= weight
+        result += other
+        return result
 
 
 class MuxProcessor:
