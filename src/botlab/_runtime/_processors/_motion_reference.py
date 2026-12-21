@@ -642,6 +642,18 @@ def _slerp_quaternions(output, first, second, blend):
     output[:] = result.reshape(-1)
 
 
+def _unit_quaternion_rows(rows):
+    """Each 4-wide row of ``rows`` normalized twice, in float64.
+
+    Exactly what ``_slerp_quaternions`` writes for one quaternion slerped with itself at blend 0
+    (its weights come out as 1 and 0): the row divided by its norm, then again by the norm of
+    that. Nearest sampling of a quaternion channel is this and nothing per step.
+    """
+    unit = rows.reshape(-1, 4).astype(np.float64)
+    unit = unit / np.linalg.norm(unit, axis=1, keepdims=True)
+    return (unit / np.linalg.norm(unit, axis=1, keepdims=True)).reshape(rows.shape)
+
+
 class MotionSampleProcessor:
     """Per-frame sampling of absolute motion channels at a time signal."""
 
@@ -652,6 +664,8 @@ class MotionSampleProcessor:
         self._channel = "joint_position"
         self._requested_indices = []
         self._frames = self._columns = None
+        # A quaternion channel's frames as its nearest samples read them (None for other channels).
+        self._nearest_frames = None
         self._interpolation = "linear"
         self._loop = False
 
@@ -686,6 +700,12 @@ class MotionSampleProcessor:
         columns = (indices.astype(np.intp)[:, None] * width + np.arange(width)).ravel()
         start = int(columns[0])
         self._columns = slice(start, start + columns.size) if np.all(np.diff(columns) == 1) else columns
+        # Normalize a quaternion channel's selected frames once here. The per-step slerp of a row
+        # with itself is that row twice-normalized, so nearest sampling becomes a lookup.
+        self._nearest_frames = (
+            _unit_quaternion_rows(self._frames[:, self._columns])
+            if self._channel == "body_quaternion" else None
+        )
 
     def compute(self, inputs):
         source = inputs[0] if inputs else None
@@ -704,11 +724,10 @@ class MotionSampleProcessor:
         if self._interpolation == "nearest":
             nearest = math.floor(frame_coordinate + 0.5)
             index = nearest % count if self._loop else min(nearest, count - 1)
-            first = self._frames[index, self._columns]
-            if self._channel == "body_quaternion":
-                _slerp_quaternions(output, first, first, 0.0)
+            if self._nearest_frames is not None:
+                output[:] = self._nearest_frames[index]
             else:
-                output[:] = first
+                output[:] = self._frames[index, self._columns]
             return
 
         index = math.floor(frame_coordinate)
@@ -725,6 +744,7 @@ class MotionSampleProcessor:
     def dispose(self):
         self._motion = None
         self._frames = self._columns = None
+        self._nearest_frames = None
 
     def _frame_coordinate(self, time_value, motion):
         if self._loop:
