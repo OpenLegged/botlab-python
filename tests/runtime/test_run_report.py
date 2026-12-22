@@ -330,6 +330,17 @@ class SessionRecordingTest(unittest.TestCase):
                 self.name = name
                 self.shape = [1, 2]
 
+        class Bound:
+            def __init__(self):
+                self.inputs = {"obs": np.zeros((1, 2), dtype=np.float32)}
+                self.outputs = {
+                    "act": np.zeros((1, 2), dtype=np.float32),
+                    "hidden": np.ones((1, 2), dtype=np.float32),
+                }
+
+            def run(self):
+                self.outputs["act"][...] = self.inputs["obs"] * 3
+
         class Session:
             def get_inputs(self):
                 return [Tensor("obs")]
@@ -337,8 +348,8 @@ class SessionRecordingTest(unittest.TestCase):
             def get_outputs(self):
                 return [Tensor("act"), Tensor("hidden")]
 
-            def run(self, _names, feeds):
-                return [feeds["obs"] * 3, np.ones((1, 2), dtype=np.float32)]
+            def bind(self, shapes):
+                return Bound()
 
         class Pool:
             def get(self, resource_id, path, requested="auto"):
