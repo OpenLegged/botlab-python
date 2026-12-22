@@ -152,6 +152,57 @@ readback=self.command_readback() if self._command_node_ids else {},
 
 代价为零：判据 `_command_node_ids` 是注册时本来就算好的。
 
+### 常量节点：从每拍复制到填一次保持
+
+`obs-constant` 的值只在声明里变，但过去每个控制步都 `set_data(processor._constant.copy())`：
+每个常量一次数组复制加一次槽位写入，g1-instinct-supermimic 有 50 个常量。之所以每拍
+复制，是因为下游可能保留或原地改写输入；要保持，就得先知道下游不会写。
+
+**判据是「谁读这个常量」**，这是编译期能回答的问题。`PlanExecutor._hold_constants()`
+在编译时、建执行程序之前看一遍连线：常量的每个读者（穿过 `proc-reroute` /
+`proc-signal-*` 这类输出就是输入的直通节点）都是 `_executor._READONLY_READERS` 里的
+内置处理器、且实例上没有被替换过 `compute`，才给常量处理器标上 `_constant_hold`。
+`compute()` 节点、动作钩子、`model-onnx`（它的输入视图交给推理会话与观察者）、项目
+自己的处理器类、编译时已替换的 `compute`：常量照旧每拍复制。新增处理器类必须被归到
+`_READONLY_READERS` 或 `_PROJECT_READERS` 一侧，`test_every_builtin_processor_is_audited`
+盯着这张表。
+
+**改后**——`fill_observation` 对标过的常量只装一次缓冲，之后每拍只比对对象：
+
+```python
+buffer = processor._constant_buffer
+if buffer is not None and buffers and buffers[0] is buffer:
+    return                      # 保持中：声明值还在原处
+value = processor._constant.copy()
+processor.set_data(value)
+if processor._constant_hold:
+    processor._constant_buffer = value
+```
+
+回放用自己的样本 `set_data` 覆盖时，对象变了（float32 换缓冲）或原地写入时
+`set_output_data` 清掉 `_constant_buffer`（float64 写入现有缓冲），下一次
+`fill_observation` 就恢复声明值，与过去逐拍复制时完全一致；`reset()` 同样让它重新填一次。
+
+**编译后还会变的是读者的 `compute`**（实例上替换或类上包装），这是运行期事实，所以
+不能只在编译时看一次：
+
+- `step()` 每步核对一次（`_holds_intact`）：读者类的 `compute` 仍是审计过的那个、
+  观测访问器仍是原函数，以及**换了就会立刻生效**的读者——普通步骤与 NumPy 分组里的
+  读者——实例上没有 `compute`。编译循环的成员不逐步核对：循环到下一次 reset 前只跑
+  自己的指令行，不调用成员的 `compute`，`reset()` 再把全部读者看一遍（与 `recheck()`
+  同一个边界）。在 `available_metrics` 里循环关闭，就核对全部读者。
+- 发现变化即 `_drop_holds()`：全部常量回到每拍复制，循环也重新拷入。只降不升：标记
+  只在编译时给出。
+
+**编译循环**（`TapeUnit`）把保持中的常量排在输入块末尾：其余输入仍每拍校验长度并
+`np.concatenate` 进块，保持中的常量只在缓冲对象变了的那一步再拷一次（同样走
+`np.concatenate(..., casting="no")`，所以形状或类型不对时一样交还给处理器报错）。
+每一步仍然读当前的源槽位，缓存的是「这个缓冲还没被换掉」这个事实，不是值。
+
+**代价。** 编译时多一遍连线遍历（O(边数)）；每步多一次 `_holds_intact`，成本随
+**保持中的常量的、不在循环里的读者数**增长，无保持的常量时是一次 `is not None`。
+前后对照的数字（本机与板端）见引入它的 PR。
+
 ### 改前测量与验证
 
 issue #51 / #52 在 RK3576（Python 3.10.12）上用同一个 121 节点计划给出了**改前基线**：
@@ -173,6 +224,7 @@ issue #51 / #52 在 RK3576（Python 3.10.12）上用同一个 121 节点计划�
 | --- | --- | --- | --- |
 | `_declared_user_input_key_codes`（`frozenset`） | 会话实例的属性，不是模块级状态 | 从一次重建到下一次重建，随会话关闭消失 | ① `registerPolicyController()`（单计划）与 `_register_controller_group()`（控制器组）的末尾；② `reset_for_run()` 与 `_reset_group_rollout()`；③ `_evaluate()` 里步内 reset 之后、重建那一步之前 |
 | `_command_node_ids`（元组）、`_command_plans`（声明快照） | 会话实例的属性；它们指向的斜坡与回读是进程级状态 | 注册到 `close()` | 只在注册时的 `_publish_command_nodes()`；`close()` 置空，并按这些 id 释放进程级状态 |
+| 常量的保持标记 `ObservationProcessor._constant_hold`，以及 `PlanExecutor` 上的 `_held`（被保持的常量）、`_held_readers`、`_held_classes`、`_held_watched` | 计划（`PlanExecutor`）的属性，标在它编译出的处理器上 | 从一次编译到下一次编译；中途任一读者的 `compute` 被替换即整体撤销 | 编译时 `_hold_constants()`（建执行程序之前）与 `_watch_held_readers()`（之后）；`step()` 每步核对，`reset()` 全量核对，只降不升；`dispose()` 清空 |
 
 四个场景要逐项说明：
 
@@ -346,6 +398,17 @@ assert first.readback is not second.readback
     owner 前缀的节点 id 合并。
 - `tests/runtime/test_host_runtime.py` 的 `CommandNodeOwnershipTest`——回读只取本会话
   的节点；`close()` 释放斜坡、注入与回读。
+- `tests/runtime/test_constant_hold.py`——常量只被内置处理器读取时保持一个缓冲；
+  被 `compute()` 节点（直接或经直通节点）或项目自己的处理器类读取时每拍复制；回放的
+  `set_data`（换缓冲或原地写入）与 reset 后恢复声明值；读者的 `compute` 在实例或类上
+  被替换时撤销保持；每个内置处理器类都归入了「只读」或「交给项目代码」一侧；保持与
+  逐拍复制在随机输入、换缓冲与 reset 下逐位一致。
+- `tests/runtime/test_observations.py` 的 `FillObservationTest`——保持中的常量在
+  `set_data` 两种写入与 `reset()` / `init()` 之后的缓冲语义。
+- `tests/runtime/test_command_input.py` 的 `MappedCommandTest`——映射按键的门按声明
+  只规范化一次，一条映射向量只读一次按键集合，与逐映射读快照的旧实现随机输入逐位
+  一致（含报错）。
 - `tests/runtime/test_plan_tape.py`——编译后的循环与处理器逐位一致，错误、状态和回退路径
-  也一致。
+  也一致；循环对保持中的常量每个缓冲只拷入一次（逐步计数 `np.concatenate`），
+  换缓冲、reset 与撤销保持后重新拷入。
 - `tests/runtime/test_plan_batching.py`——没有 Numba 时的 NumPy 分组与处理器逐位一致。

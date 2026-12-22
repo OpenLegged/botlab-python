@@ -12,7 +12,9 @@ pipeline to native ``mujoco`` + ``numpy``, one source file per counterpart:
   ``mujocoPolicyController.ts`` (L450-510): camera bindings get whole frame
   lists, height scans are validated against their declared dim, obs-commands
   receive the parameter injection, everything else flows through
-  ``get_mujoco_observation`` into ``processor.set_data``.
+  ``get_mujoco_observation`` into ``processor.set_data``. An obs-constant
+  node is held after that fill while every reader of its buffer is a
+  built-in processor that leaves its input alone.
 - ``get_mujoco_observation`` mirrors ``mujocoObservations.ts``
   (qpos/qvel/dof slices, imu, projected gravity, base height and velocities,
   constants, commands, actions, mujoco queries) with the slice/transform
@@ -201,17 +203,25 @@ class ObservationProcessor:
     is_observation = True
     # ``compute`` does nothing, so an untraced step does not call it.
     passive = True
+    #: Set by ``PlanExecutor`` on an obs-constant node of which every reader is a
+    #: built-in processor that leaves its input alone. Only then does a fill
+    #: leave the declared buffer in place (see ``fill_observation``).
+    _constant_hold = False
 
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._camera_node_id = None
         # obs-constant: the declared values, parsed once at the first fill.
         self._constant = None
+        # The buffer holding them between fills, while ``_constant_hold`` says
+        # so; None whenever the next fill has to hand out a fresh copy.
+        self._constant_buffer = None
 
     def init(self, config, input_dims=None):
         config = config or {}
         self._camera_node_id = None
         self._constant = None
+        self._constant_buffer = None
         output_dims = config.get("outputDims")
         if isinstance(output_dims, (list, tuple, np.ndarray)):
             buffers = []
@@ -252,9 +262,11 @@ class ObservationProcessor:
         self.set_output_data(0, data)
 
     def reset(self):
-        """Controller reset hook: re-anchor the camera noise stream."""
+        """Controller reset hook: re-anchor the camera noise stream and fill a
+        held constant again from its declaration."""
         if self._camera_node_id:
             reset_camera_observation_state(self._camera_node_id)
+        self._constant_buffer = None
 
     def set_data_all(self, outputs):
         self.output_buffers = [None] * len(outputs)
@@ -282,6 +294,9 @@ class ObservationProcessor:
                 self.output_buffers.append(None)
             self.output_buffers[slot] = np.zeros(len(values), dtype=np.float32)
         self.output_buffers[slot][:] = values
+        # Written in place, over the buffer a held constant keeps: a replay's
+        # own sample. The next fill restores the declared values.
+        self._constant_buffer = None
 
     #: Internal alias kept for existing callers.
     _set_output_data = set_output_data
@@ -646,19 +661,39 @@ def fill_observation(binding, context):
     tick produced none. The last-action roll (controller writes its policy
     action back after the engine step) stays with the runtime loop; this
     layer only reads it.
-    """
-    node_id = binding["nodeId"]
-    node_type = binding["type"]
-    processor = binding["processor"]
 
-    if node_type == "obs-constant" and isinstance(processor, ObservationProcessor):
-        # The binding owns the values: parse the declaration once. A replay may
-        # still replace them with its own sample through set_data.
-        if processor._constant is None:
-            processor._constant = constant_vector(binding["data"])
-        # Downstream processors can retain or alias their input.
-        processor.set_data(processor._constant.copy())
-        return
+    An obs-constant node is filled once and then held while every reader of
+    its buffer is a built-in processor that leaves its input alone (the
+    executor marks those nodes, ``PlanExecutor._hold_constants``); any other
+    reader, a reset or a replay's ``set_data`` has the next fill hand out a
+    fresh copy of the declared values again.
+    """
+    node_type = binding["type"]
+    if node_type == "obs-constant":
+        processor = binding["processor"]
+        if isinstance(processor, ObservationProcessor):
+            # The binding owns the values: parse the declaration once. A replay
+            # may still replace them with its own sample through set_data.
+            if processor._constant is None:
+                processor._constant = constant_vector(binding["data"])
+            buffer = processor._constant_buffer
+            buffers = processor.output_buffers
+            if buffer is not None and buffers and buffers[0] is buffer:
+                # Held: the plan showed that nothing downstream writes into
+                # this input, so one buffer serves every step. A replay's
+                # set_data replaces it (another buffer, or the same one written
+                # in place, which clears ``_constant_buffer``) and a reset drops
+                # it: either way the next fill restores the declaration below.
+                return
+            # Downstream processors can retain or alias their input.
+            value = processor._constant.copy()
+            processor.set_data(value)
+            if processor._constant_hold:
+                processor._constant_buffer = value
+            return
+
+    node_id = binding["nodeId"]
+    processor = binding["processor"]
 
     if node_type == CAMERA_OBSERVATION_NODE_TYPE:
         camera_frames = context.get("camera_frames")
@@ -736,29 +771,21 @@ def fill_observation(binding, context):
         # A controller group's snapshot carries one action per robot: a node
         # reads the action of the robot whose plan compiled it.
         previous = previous[binding["owner"]]
-    values = get_mujoco_observation(
-        node_type,
-        {
-            "nodeId": node_id,
-            "model": context["model"],
-            "data": context["data"],
-            "nodeData": binding.get("data"),
-            "lastAction": previous,
-            "qposOffset": binding.get("qposOffset", 0),
-            "qvelOffset": binding.get("qvelOffset", 0),
-            "snapshot": context.get("snapshot"),
-            **(
-                {"nowSeconds": context["now_seconds"]}
-                if "now_seconds" in context
-                else {}
-            ),
-            **(
-                {"namePrefix": binding["namePrefix"]}
-                if binding.get("namePrefix")
-                else {}
-            ),
-        },
-    )
+    observation = {
+        "nodeId": node_id,
+        "model": context["model"],
+        "data": context["data"],
+        "nodeData": binding.get("data"),
+        "lastAction": previous,
+        "qposOffset": binding.get("qposOffset", 0),
+        "qvelOffset": binding.get("qvelOffset", 0),
+        "snapshot": context.get("snapshot"),
+    }
+    if "now_seconds" in context:
+        observation["nowSeconds"] = context["now_seconds"]
+    if binding.get("namePrefix"):
+        observation["namePrefix"] = binding["namePrefix"]
+    values = get_mujoco_observation(node_type, observation)
     processor.set_data(values)
     if node_type == "obs-commands":
         # The browser's reportCommand: the vector the policy is about to see,

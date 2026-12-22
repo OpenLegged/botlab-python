@@ -1829,6 +1829,47 @@ class FillObservationTest(ReleasesCommandNodes):
         self.assertIs(obs._SET_OUTPUT_DATA, obs.ObservationProcessor._set_output_data)
         self.assertIsNot(obs._SET_DATA, Recording.set_data)
 
+    def test_a_held_constant_keeps_its_buffer_until_set_data_or_reset(self):
+        # The plan executor marks a constant that nothing downstream writes into;
+        # a bare processor here is marked by hand.
+        processor = obs.ObservationProcessor()
+        processor._constant_hold = True
+        target = binding("k", "obs-constant", {"values": [1, 2, 3], "dim": 3}, processor)
+        obs.fill_observation(target, self.runtime_context())
+        first = processor.output_buffers[0]
+        for _ in range(3):
+            obs.fill_observation(target, self.runtime_context())
+            self.assertIs(processor.output_buffers[0], first)
+        self.assertIs(processor._constant_buffer, first)
+        # A replay's own sample in a float32 buffer replaces it: the next fill restores.
+        processor.set_data(np.float32([7.0, 7.0, 7.0]))
+        np.testing.assert_array_equal(processor.output_buffers[0], [7.0] * 3)
+        obs.fill_observation(target, self.runtime_context())
+        self.assertIsNot(processor.output_buffers[0], first)
+        np.testing.assert_array_equal(processor.output_buffers[0], [1, 2, 3])
+        # ... and one in another dtype is written into the held buffer itself.
+        held = processor.output_buffers[0]
+        processor.set_data(np.array([5.0, 5.0, 5.0]))
+        self.assertIs(processor.output_buffers[0], held)
+        np.testing.assert_array_equal(held, [5.0] * 3)
+        obs.fill_observation(target, self.runtime_context())
+        self.assertIsNot(processor.output_buffers[0], held)
+        np.testing.assert_array_equal(processor.output_buffers[0], [1, 2, 3])
+        self.assertEqual(processor._constant.tolist(), [1.0, 2.0, 3.0])
+        # A reset hands out a fresh copy too, then holds again.
+        second = processor.output_buffers[0]
+        processor.reset()
+        self.assertIsNone(processor._constant_buffer)
+        obs.fill_observation(target, self.runtime_context())
+        self.assertIsNot(processor.output_buffers[0], second)
+        third = processor.output_buffers[0]
+        obs.fill_observation(target, self.runtime_context())
+        self.assertIs(processor.output_buffers[0], third)
+        # Re-initialising forgets both the declaration and the held buffer.
+        processor.init({"dim": 3}, [])
+        self.assertIsNone(processor._constant)
+        self.assertIsNone(processor._constant_buffer)
+
     def test_obs_commands_receives_parameters(self):
         processor = obs.ObservationProcessor()
         processor.init({"dim": 2}, [])
