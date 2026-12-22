@@ -56,14 +56,14 @@ class BoundInferenceTest(TestModelProcessorFakes):
         )
         processor = self.init_processor(session, [4])
         processor.compute([np.ones(4, np.float32)])
-        binding = processor.binding
+        binding = processor._binding
         processor.compute([np.ones(4, np.float32)])
-        self.assertIs(processor.binding, binding)
+        self.assertIs(processor._binding, binding)
         processor.reset()
-        self.assertIsNone(processor.binding)
+        self.assertIsNone(processor._binding)
         processor.compute([np.ones(6, np.float32)])
-        self.assertIsNot(processor.binding, binding)
-        self.assertEqual(processor.binding.input_size, 6)
+        self.assertIsNot(processor._binding, binding)
+        self.assertEqual(processor._binding.input_size, 6)
         np.testing.assert_array_equal(processor.output_buffers[0], np.full(6, 2.0))
         with self.assertRaises(ValueError) as ctx:
             processor.compute([np.ones(5, np.float32)])
@@ -113,7 +113,7 @@ class BoundInferenceTest(TestModelProcessorFakes):
         np.testing.assert_array_equal(processor._recurrent_states[0].buffer, [0.0, 0.0])
         # After the reset the state is zero and the next clean step rolls from there.
         processor.reset()
-        self.assertIsNone(processor.binding)
+        self.assertIsNone(processor._binding)
         session._output_fn = _roll
         processor.compute([np.ones(2, np.float32)])
         np.testing.assert_array_equal(processor._recurrent_states[0].buffer, [1.0, 1.0])
@@ -151,8 +151,8 @@ class BoundInferenceTest(TestModelProcessorFakes):
         )
         processor = self.init_processor(session, [4])
         processor.compute([np.arange(4, dtype=np.float32)])
-        self.assertIsNone(processor.binding.input)
-        self.assertIsNone(processor.binding.output)
+        self.assertIsNone(processor._binding.input)
+        self.assertIsNone(processor._binding.output)
         np.testing.assert_array_equal(processor.output_buffers[0], [0.0, 2.0, 4.0, 6.0])
         session._output_fn = lambda names, feeds: [np.array([[1.0, np.nan], [np.inf, -np.inf]], np.float32)]
         with self.assertRaises(ValueError) as ctx:

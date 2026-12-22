@@ -288,8 +288,8 @@ class _FakeSession:
         return _FakeBound(self, shapes)
 
 
-class TestModelProcessorFakes(unittest.TestCase):
-    """Main-path semantics against duck-typed sessions (no onnxruntime)."""
+class _ProcessorHarness:
+    """A pool over fake sessions and the processors built on it (shared by the binding tests)."""
 
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
@@ -338,6 +338,9 @@ class TestModelProcessorFakes(unittest.TestCase):
         processor = _model.ModelProcessor(session_pool=self.pool)
         processor.init(config, input_dims)
         return processor
+
+class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
+    """Main-path semantics against duck-typed sessions (no onnxruntime)."""
 
     def test_single_model_compute(self):
         session = _FakeSession(
@@ -626,7 +629,7 @@ class TestModelProcessorFakes(unittest.TestCase):
         processor = self.init_processor(session, [2], inputName="b", outputName="z")
         processor.compute([np.array([1.0, 2.0], np.float32)])
         np.testing.assert_allclose(processor.output_buffers[0], [2.0, 4.0])
-        self.assertEqual(processor.binding.output_name, "z")  # the configured primary output
+        self.assertEqual(processor._binding.output_name, "z")  # the configured primary output
         (_names, feeds), = session.runs
         np.testing.assert_array_equal(feeds["b"], [[1.0, 2.0]])
         # "a" is rolled as a recurrent input: symbolic 'batch' collapses to 1

@@ -98,16 +98,15 @@ class ConstantInputTensor:
 class _RuntimeState:
     """Mutable tensors owned by one model call inside a policy pipeline."""
 
-    __slots__ = ("runtime", "recurrent_states", "constant_inputs", "output_buffer", "binding")
+    __slots__ = ("runtime", "recurrent_states", "constant_inputs", "output_buffer", "_binding")
 
     def __init__(self, runtime, recurrent_states, constant_inputs):
         self.runtime = runtime
         self.recurrent_states = recurrent_states
         self.constant_inputs = constant_inputs
         self.output_buffer = np.zeros(runtime.output_dim, dtype=_FLOAT32_DTYPE)
-        #: The session buffers this stage runs on (:class:`_Binding`), ``None`` until it
-        #: binds, ``False`` while it has nothing to bind to.
-        self.binding = None
+        #: The session buffers this stage runs on (:class:`_Binding`), ``None`` until it binds.
+        self._binding = None
 
 
 def _nonfinite_any(values):
@@ -278,7 +277,7 @@ class ModelProcessor(InferenceObservable):
         self._constant_inputs = []
         self._recurrent_states = []
         #: The session buffers the node runs on (:class:`_Binding`): ``None`` until the first
-        #: inference binds, ``False`` when there is nothing to bind to.
+        #: inference binds (again after a reset or when the session changes).
         self._binding = None
         self._use_policy_bank = False
         self._policy_runtimes = []
@@ -358,15 +357,6 @@ class ModelProcessor(InferenceObservable):
         )
         self._configure_runtime(self._build_runtime(session, self._resource_id))
         self.output_buffers[0] = np.zeros(self._runtime.output_dim, dtype=_FLOAT32_DTYPE)
-
-    @property
-    def binding(self):
-        """The node's :class:`_Binding` (what :meth:`_infer` keeps on it, as a stage does)."""
-        return self._binding
-
-    @binding.setter
-    def binding(self, value):
-        self._binding = value
 
     def compute(self, inputs):
         if self._use_policy_bank:
@@ -977,16 +967,16 @@ class ModelProcessor(InferenceObservable):
             stage.output_buffer[:] = 0.0
             for state in stage.recurrent_states:
                 state.buffer[:] = 0.0
-            stage.binding = None
+            stage._binding = None
 
     def _infer(self, holder, runtime, input_array, recurrent_states, constant_inputs, output_buffer):
         """One inference over the session's bound buffers.
 
-        ``holder`` keeps the binding (the node itself, or a policy stage): it is made at the
-        first inference, again when the input's length changes and after a reset."""
-        binding = holder.binding
+        ``holder`` keeps the binding in ``_binding`` (the node itself, or a policy stage): it is
+        made at the first inference, again when the input's length changes and after a reset."""
+        binding = holder._binding
         if binding is None or binding.input_size != input_array.size:
-            holder.binding = binding = _Binding(
+            holder._binding = binding = _Binding(
                 self, runtime, recurrent_states, constant_inputs, input_array.size,
             )
         if binding.output_size != output_buffer.size:

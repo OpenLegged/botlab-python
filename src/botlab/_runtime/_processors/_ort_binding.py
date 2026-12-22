@@ -13,8 +13,9 @@ import numpy as np
 import onnxruntime as ort
 
 # ONNX element types, by the name ORT reports in ``port.type`` (NumPy's "float" is float64).
+# bfloat16 is left out on purpose: nothing here converts it, so such a port is refused by name.
 _TYPES = {
-    "float": "float32", "double": "float64", "float16": "float16", "bfloat16": "float32",
+    "float": "float32", "double": "float64", "float16": "float16",
     "bool": "bool", "int8": "int8", "uint8": "uint8", "int16": "int16", "uint16": "uint16",
     "int32": "int32", "uint32": "uint32", "int64": "int64", "uint64": "uint64",
 }
@@ -64,7 +65,7 @@ class _OrtSession:
 
 
 class _OrtBound:
-    __slots__ = ("inputs", "outputs", "_session", "_lock", "_binding", "_copies", "_names")
+    __slots__ = ("inputs", "outputs", "_session", "_lock", "_binding", "_bound", "_copies")
 
     def __init__(self, session, lock, shapes):
         binding = self._binding = session.io_binding()
@@ -80,21 +81,23 @@ class _OrtBound:
             buffer = np.zeros(shape, _dtype(port))
             binding.bind_cpu_input(port.name, buffer)
             self.inputs[port.name] = buffer
-        self.outputs, self._copies, self._names = {}, [], []
+        # ``get_outputs()`` answers every bound output in binding order, static and allocated
+        # alike: the names are kept in that order, and the allocated ones by their position.
+        self.outputs, self._bound, self._copies = {}, [], []
         for port in session.get_outputs():
             shape, dtype = tuple(port.shape), _dtype(port)
             if port.name in self.inputs:
                 # ORT hands the input tensor out as it is: no buffer of its own.
                 self.outputs[port.name] = self.inputs[port.name]
                 continue
+            self._bound.append(port.name)
             if _static(shape):
                 buffer = np.zeros(shape, dtype)
                 binding.bind_output(port.name, "cpu", 0, dtype, shape, buffer.ctypes.data)
             else:
                 # ORT allocates this one; a run at bind learns its shape, then it is copied.
                 binding.bind_output(port.name, "cpu", 0, dtype)
-                self._copies.append(port.name)
-                self._names.append(port.name)
+                self._copies.append(len(self._bound) - 1)
                 buffer = None
             self.outputs[port.name] = buffer
         if self._copies:
@@ -104,15 +107,20 @@ class _OrtBound:
         """Run once over the zeroed inputs to size the outputs ORT allocates."""
         with self._lock:
             self._session.run_with_iobinding(self._binding)
-            for name, value in zip(self._names, map(_numpy, self._binding.get_outputs())):
-                self.outputs[name] = np.zeros(value.shape, value.dtype)
+            values = self._binding.get_outputs()
+            for index in self._copies:
+                value = _numpy(values[index])
+                self.outputs[self._bound[index]] = np.zeros(value.shape, value.dtype)
 
     def run(self):
         # The pool can share a session: one caller's run at a time over its buffers.
         with self._lock:
             self._session.run_with_iobinding(self._binding)
             if self._copies:
-                for name, value in zip(self._names, map(_numpy, self._binding.get_outputs())):
+                values = self._binding.get_outputs()
+                for index in self._copies:
+                    name = self._bound[index]
+                    value = _numpy(values[index])
                     buffer = self.outputs[name]
                     if buffer.shape != value.shape:
                         raise ValueError(
