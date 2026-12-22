@@ -63,6 +63,7 @@ from ._observations._values import (
     _mapping,
     _number,
     configured_dim,
+    constant_vector,
     vector_from,
 )
 
@@ -309,6 +310,12 @@ def _lower(binding, model, scope, nq, nv):
     if kind == "obs-commands":
         plan = _command_plan(node, config, free)
         return None if plan is None else (plan, p, v)
+    if kind == "obs-constant":
+        # Written again every step, so the plan's hold on it (``_constant_hold``) needs no fill.
+        try:
+            return ("constant", 0, 0, constant_vector(config).tolist())
+        except ValueError:
+            return None  # fill_observation raises the declaration's error at the step
     if (config.get("imuSensors") or config.get("targetKind") == "body"
             or config.get("gravityTargetKind") == "body"):
         return None
@@ -318,6 +325,11 @@ def _lower(binding, model, scope, nq, nv):
     elif kind == "obs-dof-vel":
         start = v + (6 if free else 0)
         row, length = ("dof-vel", p, start), _slice_end(config, start, nv, node, "qvel") - start
+    elif kind == "obs-actions":  # the last action: nothing of the robot's base
+        dim = config.get("dim")
+        if type(dim) is not int or dim <= 0:
+            return None
+        row, length = ("actions", p, v), dim
     elif not free:
         return None  # the base of a fixed-base robot is read from body data, not from qpos
     elif kind == "obs-base-height":
@@ -338,11 +350,6 @@ def _lower(binding, model, scope, nq, nv):
         row, length = ("projected-gravity", p, v), 3
     elif kind == "obs-imu":
         row, length = ("imu", p, v), 7
-    elif kind == "obs-actions":
-        dim = config.get("dim")
-        if type(dim) is not int or dim <= 0:
-            return None
-        row, length = ("actions", p, v), dim
     else:
         return None
     if length <= 0:
@@ -356,7 +363,7 @@ def _lower(binding, model, scope, nq, nv):
 
 #: The kernel's row kinds, by the names ``_lower`` gives them.
 _KINDS = ("dof-pos", "dof-vel", "base-height", "base-ang-vel-body", "actions", "base-lin-vel",
-          "base-ang-vel", "projected-gravity", "imu", "command")
+          "base-ang-vel", "projected-gravity", "imu", "command", "constant")
 
 
 class ObservationProgram:
@@ -372,7 +379,7 @@ class ObservationProgram:
             raise RuntimeError("[botlab] the observation program needs Numba: pip install 'botlab-python[fast]'")
         kinds = {name: getattr(run, kind) for name, kind in zip(
             _KINDS, ("DOF_POS", "DOF_VEL", "BASE_HEIGHT", "BASE_ANG_VEL_BODY", "ACTIONS", "BASE_LIN_VEL",
-                     "BASE_ANG_VEL", "PROJECTED_GRAVITY", "IMU", "COMMAND"))}
+                     "BASE_ANG_VEL", "PROJECTED_GRAVITY", "IMU", "COMMAND", "CONSTANT"))}
         nq, nv = int(model.nq), int(model.nv)
         self.bindings, self.skip = bindings, frozenset(skip)
         self._items = tuple(bindings)
@@ -449,6 +456,11 @@ class ObservationProgram:
                 self._names[number] = [name for name, _constant in plan.axes]
                 _manual_active_by_node[binding["nodeId"]] = False  # no physical input: never active
                 row_kind, gather, flags, scale, command_at = "command", at, 0, -1, at
+            elif kind == "constant":
+                row_kind, n = "constant", len(row[3])
+                gather, flags, scale, command_at = 0, 0, -1, -1
+                defaults = len(reals)
+                reals.extend(row[3])
             else:
                 row_kind = kind
                 length, indices, defaults_table, scale_table = row[3:]

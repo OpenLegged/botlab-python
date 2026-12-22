@@ -20,11 +20,12 @@ import numba
 import numpy as np
 
 #: Row kinds, by the observation each reads. The first five take a slice of one buffer; the
-#: next four derive from the root's quaternion and velocity; the last is an obs-commands node
-#: without physical input (``commandMode`` static): parameters, key mappings, pose tracking.
+#: next four derive from the root's quaternion and velocity; then an obs-commands node without
+#: physical input (``commandMode`` static: parameters, key mappings, pose tracking), then an
+#: obs-constant node, whose declared values every step writes again.
 DOF_POS, DOF_VEL, BASE_HEIGHT, BASE_ANG_VEL_BODY, ACTIONS = range(5)
 BASE_LIN_VEL, BASE_ANG_VEL, PROJECTED_GRAVITY, IMU = range(5, 9)
-COMMAND = 9
+COMMAND, CONSTANT = 9, 10
 #: Failure kinds, in the high bits of the result.
 ENTRY_QPOS, ENTRY_QVEL, ENTRY_QUATERNION, SLICE_QPOS, SLICE_QVEL, SLICE_ACTION = range(1, 7)
 OUTPUT, COMMAND_MAPPING = 7, 8
@@ -221,6 +222,9 @@ def run(code, ints, reals, qpos, qvel, action, values, quaternions, entry, actio
             for k in range(n):
                 if not math.isfinite(values[out + k]):
                     return (OUTPUT << 48) | (row << 24) | k
+        elif kind == CONSTANT:
+            for k in range(n):
+                values[out + k] = np.float32(reals[defaults + k])
         else:
             length = ints[gather]
             if not entry and kind < ACTIONS:
