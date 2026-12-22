@@ -137,8 +137,7 @@ def _lower(binding, model, scope, nq, nv):
             # A wrapped accessor, on the instance or the class, fills every binding itself.
             or ObservationProcessor.set_data is not SET_DATA
             or ObservationProcessor.set_output_data is not SET_OUTPUT_DATA
-            or len(processor.output_buffers) != 1 or binding.get("namePrefix")
-            or binding.get("owner")):  # a controller group's node reads its owner's action
+            or len(processor.output_buffers) != 1 or binding.get("namePrefix")):
         return None
     if (config.get("imuSensors") or config.get("targetKind") == "body"
             or config.get("gravityTargetKind") == "body"):
@@ -323,6 +322,8 @@ class ObservationRunner:
         """Whether the program can run for this action: a group's action per robot or a list is
         ``fill_observation``'s, and with it every binding of the list, in order."""
         return not program.has_actions or _usable_action(last_action)
+        # A controller group hands its actions as a mapping by owner: then obs-actions (and
+        # with it every binding) stays with fill_observation, which reads the owner's vector.
 
     def fill(self, bindings, context, skip=(), entry=1):
         """Fill every binding of the list from ``context["data"]`` and ``context["last_action"]``."""
