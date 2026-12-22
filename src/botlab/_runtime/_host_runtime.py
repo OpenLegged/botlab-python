@@ -286,6 +286,9 @@ class LocalRuntimeSession:
         # handed to the registered scene event receiver, if any, and readable
         # back through ``Simulation.scene_events`` for the rest of the step.
         self._scene_events = []
+        #: Who decides whether a step publishes its metrics and command readback (a host that
+        #: sends telemetry at a rate); None: every step, as a local run does.
+        self._telemetry_due = None
         self._scene_event_receiver = None
         self._registry = registry
         self._path_resolver = path_resolver
@@ -2219,7 +2222,12 @@ class LocalRuntimeSession:
                 )
                 ctrl = ctrl.tolist() if ctrl is not None else None
         else:
-            self._publish_plan_metrics()
+            # Metrics and readback are telemetry: a host that sends them at a rate asks
+            # ``telemetry_due``; a step with a scene event always carries them.
+            due = self._telemetry_due
+            self._telemetry_full = due is None or bool(self._scene_events) or due()
+            if self._telemetry_full:
+                self._publish_plan_metrics()
             action = (
                 {plan["robot_id"]: self._policy_action(plan) for plan in plans}
                 if self._groups else self._policy_action(plans[0])
@@ -2241,7 +2249,8 @@ class LocalRuntimeSession:
             completed=self.completed, metrics=dict(self._metrics),
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
-            readback=self.command_readback() if self._command_node_ids else {},
+            readback=(self.command_readback()
+                      if self._command_node_ids and self._telemetry_full else {}),
             claimed_keys=sorted(
                 self._queried_keys | self._declared_user_input_key_codes
             ),

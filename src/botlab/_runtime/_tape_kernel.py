@@ -381,6 +381,24 @@ def nonfinite(values):
     return -1
 
 
+@numba.njit("i8(f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def first_greater(low, high):
+    """The first place where ``low`` is above ``high``, or -1: the effort bounds of an action."""
+    for k in range(low.size):
+        if low[k] > high[k]:
+            return k
+    return -1
+
+
+@numba.njit("i8(f8[::1], f8[::1])", cache=True, error_model="numpy", nogil=True)
+def first_greater64(low, high):
+    """The same over float64 columns."""
+    for k in range(low.size):
+        if low[k] > high[k]:
+            return k
+    return -1
+
+
 @numba.njit("i8(f8[::1])", cache=True, error_model="numpy")
 def nonfinite64(values):
     """The same over float64: the state as it enters (``qpos`` / ``qvel``)."""

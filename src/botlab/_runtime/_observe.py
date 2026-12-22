@@ -26,7 +26,7 @@ from operator import is_ as is_same
 import numpy as np
 
 from . import _tape
-from ._observations import ObservationProcessor, fill_observation
+from ._observations import SET_DATA, SET_OUTPUT_DATA, ObservationProcessor, fill_observation
 from ._observations._kinematics import _has_root_free_joint
 from ._observations._values import _mapping, _number
 
@@ -134,7 +134,11 @@ def _lower(binding, model, scope, nq, nv):
     kind, config, processor = binding["type"], binding["data"], binding["processor"]
     if (type(config) is not dict or type(processor) is not ObservationProcessor
             or "set_data" in vars(processor) or "set_output_data" in vars(processor)
-            or len(processor.output_buffers) != 1 or binding.get("namePrefix")):
+            # A wrapped accessor, on the instance or the class, fills every binding itself.
+            or ObservationProcessor.set_data is not SET_DATA
+            or ObservationProcessor.set_output_data is not SET_OUTPUT_DATA
+            or len(processor.output_buffers) != 1 or binding.get("namePrefix")
+            or binding.get("owner")):  # a controller group's node reads its owner's action
         return None
     if (config.get("imuSensors") or config.get("targetKind") == "body"
             or config.get("gravityTargetKind") == "body"):
@@ -326,7 +330,7 @@ class ObservationRunner:
         last_action = context.get("last_action")
         data = context["data"]
         if self.usable(program, last_action):
-            program.run(data.qpos, data.qvel, last_action, entry)
+            program.run(data.qpos, data.qvel, last_action if program.has_actions else None, entry)
             pending = program.rest
         else:
             pending = tuple((index, binding) for index, binding in enumerate(bindings)

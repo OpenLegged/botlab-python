@@ -10,6 +10,20 @@ import numpy as np
 from . import _tape
 
 
+def first_greater(dtype=np.float32):
+    """A function ``(low, high) -> index of the first ``low > high``, or -1`` over contiguous
+    columns of ``dtype`` (compiled)."""
+    kernel = _tape.kernel()
+    if kernel is not None:
+        return kernel.first_greater if dtype == np.float32 else kernel.first_greater64
+
+    def greater(low, high):
+        bad = np.flatnonzero(low > high)
+        return int(bad[0]) if bad.size else -1
+
+    return greater
+
+
 def numpy_nonfinite(values):
     """NumPy's check over an array of any dtype and layout: for what the compiled one does not read."""
     bad = np.flatnonzero(~np.isfinite(values))
