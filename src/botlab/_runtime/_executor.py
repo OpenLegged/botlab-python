@@ -404,7 +404,9 @@ def _run_schedule(schedule, frame):
 class _Branching:
     """A selector that carries on-demand branches, as one item of the program.
 
-    The units never take it: Python runs it between them exactly as
+    The compiled loop lowers it into the unit together with its selector and
+    branches when they can be lowered. Otherwise (a replaced method, a class
+    the loop does not know) Python runs it between the units exactly as
     :func:`_run_schedule` does (the branch the selector picks, and only that
     one), so its errors and the branches' state are the schedule's own.
     ``members`` lists the selector's step and the branches' steps as a unit
@@ -421,7 +423,7 @@ class _Branching:
         ))
 
     def recheck(self):
-        """Nothing is lowered: a replaced ``compute`` runs at once, as on a plain step."""
+        """A fallback item runs by Python: a replaced ``compute`` runs at once, as on a plain step."""
 
     def run(self, frame):
         _run_entry((self.step, self.links, self.branches), frame)
@@ -689,10 +691,11 @@ class PlanExecutor:
         """Prepare the Python path (not when a kernel runs the plan): the compiled loop where
         Numba is installed, otherwise same-kind steps grouped with NumPy.
 
-        A plan with branches is built the same way from ``_program_items``: the
-        selectors stay with Python between the units, which never span one, so
-        a branch's inputs are complete before its selector and what reads the
-        selector comes after it, as in the schedule."""
+        A plan with branches is built the same way from ``_program_items``: a
+        selector and its branches are lowered into the unit when they can be;
+        otherwise the selector stays with Python between the units, which never
+        span one, so a branch's inputs are complete before its selector and
+        what reads the selector comes after it, as in the schedule."""
         self._program = None
         if self._kernel_plan is None:
             self._items = self._program_items()

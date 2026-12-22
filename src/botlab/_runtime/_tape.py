@@ -109,7 +109,8 @@ class _Tables:
                         length = len(processor.output_buffers[slot])
                         self.reads[key] = (processor, slot, self._reserve(length), length)
         self.live = []  # (offset in reals, the array to copy there before every call)
-        self.borrowed = []  # (processor, attribute names), in the order of the state table
+        self.borrowed = []  # (processor, attribute names, offset in the state table)
+        self.state_begin = self.state_size
 
     def int_list(self, values):
         offset = len(self.ints)
@@ -142,6 +143,9 @@ class _Tables:
         return offset
 
     def output(self, processor):
+        known = self._outputs.get(id(processor))
+        if known is not None:
+            return known
         buffers = processor.output_buffers
         self._outputs[id(processor)] = offset = self.adopt(buffers, 0, buffers[0])
         return offset
@@ -154,8 +158,15 @@ class _Tables:
 
     def keep_state(self, processor, *names):
         """Counters live on the processor, where ``reset`` finds them. The loop borrows them per call."""
-        offset, self.state_size = self.state_size, self.state_size + len(names)
-        self.borrowed.append((processor, names))
+        offset = self.state_size
+        self.state_size += len(names)
+        self.borrowed.append((processor, names, offset))
+        return offset
+
+    def scratch_state(self):
+        """A state slot the loop owns for one unit (a selector's chosen source)."""
+        offset = self.state_size
+        self.state_size += 1
         return offset
 
     def bind(self):
@@ -417,44 +428,173 @@ _LOWERINGS = {
     ResizeProcessor: _lower_resize, RuleIndexProcessor: _lower_rule_index,
 }
 _ORIGINAL = {cls: cls.compute for cls in (ObservationProcessor, *_LOWERINGS)}
+_ORIGINAL_SELECTOR = (ModeSelectProcessor.selected_slot, ModeSelectProcessor.compute_selected)
 
 
 def _original(cls):
-    return vars(cls).get("compute") is _ORIGINAL[cls]
+    if cls not in _ORIGINAL or vars(cls).get("compute") is not _ORIGINAL[cls]:
+        return False
+    if cls is ModeSelectProcessor:
+        selected_slot, compute_selected = _ORIGINAL_SELECTOR
+        return (vars(cls).get("selected_slot") is selected_slot
+                and vars(cls).get("compute_selected") is compute_selected)
+    return True
+
+
+def _overridden(processor):
+    """Whether an instance replaced a method the lowering (or ``_run_entry``) calls."""
+    if "compute" in vars(processor):
+        return True
+    return type(processor) is ModeSelectProcessor and (
+        "selected_slot" in vars(processor) or "compute_selected" in vars(processor)
+    )
+
+
+def _lower_rows(k, t, processor, links, inputs):
+    """The rows of one node, or ``None`` when it stays with its processor."""
+    cls = type(processor)
+    if cls not in _ORIGINAL or not _original(cls) or _overridden(processor):
+        return None
+    if cls is ObservationProcessor:
+        return [] if not links else None  # Filled from outside, its compute does nothing.
+    buffers = processor.output_buffers
+    if len(buffers) != 1 or not _is_signal(buffers[0]):
+        return None
+    sources, dims = [None] * len(inputs), [0] * len(inputs)
+    for source, slot, target in links:
+        buffer = source.output_buffers[slot]
+        if not _is_signal(buffer):
+            return None
+        sources[target] = partial(t.source, source, slot)
+        dims[target] = buffer.size
+    if None in sources and cls not in (ModeSelectProcessor, DelayProcessor):
+        return None
+    rows = []
+
+    def row(op, *, shift=0, a=0, b=0, c=0, n=1, ints=0, reals=0, state=0):
+        rows.append((op, shift, a, b, c, n, ints, reals, state))
+
+    try:
+        _LOWERINGS[cls](k, t, processor, sources, dims, row)
+    except _Rejected:
+        return None
+    return rows
 
 
 def _lower(k, t, number, step):
     """Append the rows of node ``number`` of a unit. ``False`` when it stays with its processor."""
     _, _, processor, links, inputs = step
-    cls = type(processor)
-    if cls not in _ORIGINAL or not _original(cls) or "compute" in vars(processor):
+    rows = _lower_rows(k, t, processor, links, inputs)
+    if rows is None:
         return False
-    if cls is ObservationProcessor:
-        return not links  # Filled from outside, its compute does nothing.
-    buffers = processor.output_buffers
-    if len(buffers) != 1 or not _is_signal(buffers[0]):
-        return False
-    sources, dims = [None] * len(inputs), [0] * len(inputs)
-    for source, slot, target in links:
-        buffer = source.output_buffers[slot]
-        if not _is_signal(buffer):
-            return False
-        sources[target] = partial(t.source, source, slot)
-        dims[target] = buffer.size
-    if None in sources and cls not in (ModeSelectProcessor, DelayProcessor):
-        return False
-    rows = []
-
-    def row(op, *, shift=0, a=0, b=0, c=0, n=1, ints=0, reals=0, state=0):
-        rows.append((op, number, shift, a, b, c, n, ints, reals, state))
-
-    try:
-        _LOWERINGS[cls](k, t, processor, sources, dims, row)
-    except _Rejected:
-        return False
+    if type(processor) is ObservationProcessor:
+        return True
     out = t.output(processor)
-    t.rows += [(op, member, out + shift, *rest) for op, member, shift, *rest in rows]
+    t.rows += [(op, number, out + shift, a, b, c, n, ints, reals, state)
+               for op, shift, a, b, c, n, ints, reals, state in rows]
     return True
+
+
+def _lower_branching(k, t, branching, new_group):
+    """Lower a selector and its on-demand branches, or ``None`` to keep the Python item.
+
+    The selector first stores the input offset it picked in a scratch state slot; every branch
+    sits behind a guard row that skips it unless its output offset was picked, so an unselected
+    branch's rows never run; a final row copies the picked offset (zeros for passive).
+    A skipped branch leaves its processor's output buffer untouched, exactly like
+    :func:`botlab._runtime._executor._run_entry`."""
+    selector_step = branching.step
+    selector = selector_step[2]
+    links = branching.links
+    branches = branching.branches
+    inputs = selector_step[4]
+    if type(selector) is not ModeSelectProcessor or not _original(ModeSelectProcessor):
+        return None
+    if _overridden(selector) or getattr(selector, "uses_frame", False):
+        return None
+    buffers = selector.output_buffers
+    if len(buffers) != 1 or not _is_signal(buffers[0]) or buffers[0].size != selector._dim:
+        return None
+    n_slots = len(inputs)
+    if n_slots < 2:
+        return None
+    link_info = {}
+    for source, source_slot, target in links:
+        source_outputs = source.output_buffers
+        if not 0 <= source_slot < len(source_outputs):
+            return None
+        buffer = source_outputs[source_slot]
+        if not _is_signal(buffer) or not 0 <= target < n_slots:
+            return None
+        link_info[target] = (source, source_slot, buffer.size)
+    present, dims = [False] * n_slots, [0] * n_slots
+    branch_slots = {}
+    branch_order = []
+    for slot, (branch_step, source, source_slot) in branches.items():
+        if not 0 <= slot < n_slots or source is not branch_step[2] or source_slot != 0:
+            return None
+        if slot in link_info:
+            return None
+        outputs = source.output_buffers
+        if not outputs or not _is_signal(outputs[0]):
+            return None
+        present[slot], dims[slot] = True, outputs[0].size
+        branch_slots[slot] = source
+        if all(known[1] is not source for known in branch_order):
+            branch_order.append((branch_step, source))
+    for slot, (_source, _source_slot, size) in link_info.items():
+        if slot in branches:
+            return None
+        present[slot], dims[slot] = True, size
+    if not (present[0] and present[1]) or dims[0] != 1 or dims[1] != selector._dim:
+        return None
+    modes = selector._slot_modes[:n_slots - 2]
+    if not all(type(mode) is int and abs(mode) < 2 ** 53
+               for mode in [selector._passive_mode, *modes]):
+        return None
+    if any(present[slot] and dims[slot] != selector._dim for slot in range(2, n_slots)):
+        return None
+    branch_rows = {}
+    for branch_step, source in branch_order:
+        rows = _lower_rows(k, t, source, branch_step[3], branch_step[4])
+        if rows is None:
+            return None
+        branch_rows[id(source)] = rows
+    branch_out = {id(source): t.output(source) for _step, source in branch_order}
+    selector_out = t.output(selector)
+    offsets = [None] * n_slots
+    for slot in range(n_slots):
+        if slot in branch_slots:
+            offsets[slot] = branch_out[id(branch_slots[slot])]
+        elif slot in link_info:
+            source, source_slot, _size = link_info[slot]
+            offsets[slot] = t.source(source, source_slot)
+    hold = offsets[1]
+    cases = [selector._passive_mode, hold, len(modes)]
+    for index, mode in enumerate(modes):
+        slot = index + 2
+        source = offsets[slot] if present[slot] else None
+        cases += [mode, hold if source is None else source]
+    cases_at = t.int_list(cases)
+    scratch = t.scratch_state()
+    decision_group = new_group()
+    branch_groups = {id(source): new_group() for _step, source in branch_order}
+    base = len(t.rows)
+    rows = [(k.DECIDE, decision_group, 0, offsets[0], 0, 0, 1, cases_at, 0, scratch)]
+    emitted = []
+    for branch_step, source in branch_order:
+        group = branch_groups[id(source)]
+        expected = branch_out[id(source)]
+        guard = len(rows)
+        rows.append((k.GUARD, group, 0, expected, 0, 0, 1, 0, 0, scratch))
+        for op, shift, a, b, c, n, ints, reals, state in branch_rows[id(source)]:
+            rows.append((op, group, expected + shift, a, b, c, n, ints, reals, state))
+        resume = base + len(rows)
+        rows[guard] = (k.GUARD, group, 0, expected, resume, 0, 1, 0, 0, scratch)
+        emitted.append((group, branch_step, resume))
+    rows.append((k.EMIT, decision_group, selector_out, 0, 0, 0, selector._dim, 0, 0, scratch))
+    t.rows.extend(rows)
+    return {"decision_group": decision_group, "branches": emitted}
 
 
 def _is_signal(buffer):
@@ -468,29 +608,54 @@ def _is_held(processor):
 class TapeUnit:
     """A stretch of consecutive nodes run by one call of the compiled loop."""
 
-    def __init__(self, k, t, members, run_step):
-        self.members = members
+    def __init__(self, k, t, items, run_step):
         self._run_step = run_step
-        t.start_unit(members)
+        self.members = []
+        seen = set()
+        for item in items:
+            for member in ((item,) if type(item) is tuple else item.members):
+                if id(member[2]) not in seen:
+                    seen.add(id(member[2]))
+                    self.members.append(member)
+        t.start_unit(self.members)
         begin = len(t.rows)
-        for number, member in enumerate(members):
-            if not _lower(k, t, number, member):
-                raise RuntimeError(f"[botlab] node {member[0]!r} changed while its plan was compiled")
+        self._actions = {}
+        groups = iter(range(1 << 60))
+
+        def new_group():
+            return next(groups)
+
+        # The action table is separate from ``members``: a lowered branch's rows belong to the
+        # branch step, the selector's decision and output rows to the selector item.
+        for item in items:
+            if type(item) is tuple:
+                number = new_group()
+                if not _lower(k, t, number, item):
+                    raise RuntimeError(f"[botlab] node {item[0]!r} changed while its plan was compiled")
+                self._actions[number] = ("step", item, len(t.rows))
+            else:
+                layout = _lower_branching(k, t, item, new_group)
+                if layout is None:
+                    raise RuntimeError(f"[botlab] node {item.step[0]!r} changed while its plan was compiled")
+                end = len(t.rows)
+                self._actions[layout["decision_group"]] = ("entry", item, end)
+                for group, branch_step, resume in layout["branches"]:
+                    self._actions[group] = ("step", branch_step, resume)
         self._range = (begin, len(t.rows))
         reads = list(t.reads.values())
         # Held constants keep one buffer; everything else is read afresh every step.
         self._held = [read for read in reads if _is_held(read[0])]
         self._live = [read for read in reads if not _is_held(read[0])]
-        self._limits, self._borrowed = t.live, t.borrowed
-        size = sum(len(names) for _, names in self._borrowed)
-        self._state = slice(t.state_size - size, t.state_size)
-        self._classes = {type(member[2]) for member in members}
+        self._limits, self._borrowed = t.live, list(t.borrowed)
+        self._state_range = slice(t.state_begin, t.state_size)
+        self._classes = {type(member[2]) for member in self.members}
         self.recheck()
 
     def bind(self, run, code, *tables):
         ints, reals, _table, values, state = tables
         self._run, self._code, self._tables = run, code, tables
-        self._state = state[self._state]
+        self._state_base = self._state_range.start
+        self._state = state[self._state_range]
         self._limits = [(reals[offset:offset + array.size], array) for offset, array in self._limits]
         # Each part of the block is contiguous: ``start_unit`` reserves the held reads last.
         if self._live:
@@ -514,7 +679,7 @@ class TapeUnit:
 
     def _intact(self):
         if not self._checked:
-            self._replaced = any("compute" in vars(member[2]) for member in self.members)
+            self._replaced = any(_overridden(member[2]) for member in self.members)
             self._checked = True
         return not self._replaced and all(map(_original, self._classes))
 
@@ -540,16 +705,19 @@ class TapeUnit:
         begin, end = self._range
         while begin < end:
             if self._borrowed:
-                self._state[:] = [getattr(processor, name) for processor, names in self._borrowed for name in names]
+                self._save_state()
             stopped = self._run(self._code, begin, end, *self._tables, time, index)
             if self._borrowed:
                 self._return_state()
             if stopped < 0:
                 break
-            # The processor of this node decides: it raises, or computes what the loop would not.
+            # The processor of this row's step decides: it raises, or computes what the loop would not.
             number = self._code[stopped, 1]
-            self._run_step(self.members[number], frame)
-            begin = self._first_row_after(number)
+            kind, target, begin = self._actions[number]
+            if kind == "step":
+                self._run_step(target, frame)
+            else:
+                target.run(frame)
         return True
 
     @staticmethod
@@ -560,46 +728,64 @@ class TapeUnit:
             return False
         return True
 
-    def _return_state(self):
-        values = iter(self._state.tolist())
-        for processor, names in self._borrowed:
+    def _save_state(self):
+        for processor, names, offset in self._borrowed:
+            position = offset - self._state_base
             for name in names:
-                value = next(values)
-                setattr(processor, name, bool(value) if name in _FLAGS else value)
+                self._state[position] = getattr(processor, name)
+                position += 1
 
-    def _first_row_after(self, number):
-        begin, end = self._range
-        return begin + int(np.searchsorted(self._code[begin:end, 1], number, side="right"))
+    def _return_state(self):
+        for processor, names, offset in self._borrowed:
+            position = offset - self._state_base
+            for name in names:
+                value = self._state[position]
+                setattr(processor, name, bool(value) if name in _FLAGS else int(value))
+                position += 1
 
 
 _FLAGS = ("_has_sample", "_primed")
 
 
+def _is_branching(item):
+    return type(item) is not tuple and hasattr(item, "branches") and hasattr(item, "step")
+
+
 def build_program(steps, run_step):
     """The schedule as plain steps and :class:`TapeUnit` stretches, or ``None`` when there are none.
 
-    An item that is not a step (a selector with its on-demand branches,
-    ``PlanExecutor._Branching``) is kept as it is: it runs by Python between the
-    stretches, which keeps a branch's inputs ahead of it and its readers after."""
+    A selector with its on-demand branches (``PlanExecutor._Branching``) is lowered into the
+    same rows as the steps around it when the selector and every branch can be; otherwise it
+    is kept as it is and runs by Python between the stretches."""
     k = kernel() if ENABLED else None
     if k is None:
         return None
     program, stretch = [], []
+    nodes = 0
     trial, t = _Trial(), _Tables()
 
     def close():
-        if len(stretch) >= MIN_NODES:
+        nonlocal nodes
+        if nodes >= MIN_NODES:
             program.append(TapeUnit(k, t, list(stretch), run_step))
         else:
             program.extend(stretch)
         stretch.clear()
+        nodes = 0
 
     for step in steps:
-        if type(step) is tuple and _lower(k, trial, 0, step):
-            stretch.append(step)
-        else:
-            close()
-            program.append(step)
+        if type(step) is tuple:
+            if _lower(k, trial, 0, step):
+                stretch.append(step)
+                nodes += 1
+                continue
+        elif _is_branching(step):
+            if _lower_branching(k, trial, step, lambda: 0) is not None:
+                stretch.append(step)
+                nodes += len(step.members)
+                continue
+        close()
+        program.append(step)
     close()
     units = [item for item in program if type(item) is TapeUnit]
     if not units:
