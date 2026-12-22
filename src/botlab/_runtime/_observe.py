@@ -565,8 +565,9 @@ class ObservationProgram:
     def run(self, qpos, qvel, last_action, entry, read=None):
         """One call over the state. ``entry`` is set for a simulation state (whole-state checks);
         ``read`` gives a named parameter's value (the context's ``parameters``)."""
-        np.copyto(self.qpos, qpos)
-        np.copyto(self.qvel, qvel)
+        if qpos is not self.qpos:  # a filler may have filled the buffers itself
+            np.copyto(self.qpos, qpos)
+            np.copyto(self.qvel, qvel)
         action, length = self.action, 0
         if last_action is not None:
             length = last_action.size
