@@ -9,6 +9,9 @@ import numpy as np
 
 from . import _tape
 
+#: The codes ``pd_check`` answers with, in its high bits (``_tape_kernel`` names them the same).
+PD_NONFINITE, PD_BOUNDS, PD_CTRL_INDEX, PD_QPOS_INDEX, PD_QVEL_INDEX, PD_DUPLICATE = range(1, 7)
+
 
 def first_greater(dtype=np.float32):
     """A function ``(low, high) -> index of the first ``low > high``, or -1`` over contiguous
@@ -22,6 +25,51 @@ def first_greater(dtype=np.float32):
         return int(bad[0]) if bad.size else -1
 
     return greater
+
+
+def pd_frame():
+    """A function ``(target, kps, kds, effort_min, effort_max, frame)`` copying five float32
+    columns into a float64 ``(5, n)`` frame (compiled, else NumPy)."""
+    kernel = _tape.kernel()
+    if kernel is not None:
+        return kernel.pd_frame
+
+    def frame(target, kps, kds, effort_min, effort_max, out):
+        out[0], out[1], out[2], out[3], out[4] = target, kps, kds, effort_min, effort_max
+
+    return frame
+
+
+def pd_check():
+    """A function ``(frame, ctrl_indices, qpos_indices, qvel_indices, nu, nq, nv) -> code`` over
+    a float64 ``(5, n)`` frame and int64 index columns (compiled): 0, or what
+    ``_tape_kernel.pd_check`` packs."""
+    kernel = _tape.kernel()
+    if kernel is not None:
+        return kernel.pd_check
+
+    def check(frame, ctrl, qpos, qvel, nu, nq, nv):
+        bad = np.flatnonzero(~np.isfinite(frame).all(axis=0))
+        if bad.size:
+            column = int(np.flatnonzero(~np.isfinite(frame[:, bad[0]]))[0])
+            return (PD_NONFINITE << 56) | (column << 48) | int(bad[0])
+        bad = np.flatnonzero(frame[3] > frame[4])
+        if bad.size:
+            return (PD_BOUNDS << 56) | int(bad[0])
+        for code, column, limit in ((PD_CTRL_INDEX, ctrl, nu), (PD_QPOS_INDEX, qpos, nq), (PD_QVEL_INDEX, qvel, nv)):
+            bad = np.flatnonzero((column < 0) | (column >= limit))
+            if bad.size:
+                return (code << 56) | int(bad[0])
+        _, duplicates = np.unique(ctrl, return_index=True)
+        if duplicates.size != ctrl.size:  # the first index that repeats an earlier one
+            seen = {}
+            for k, index in enumerate(ctrl.tolist()):
+                if index in seen:
+                    return (PD_DUPLICATE << 56) | k
+                seen[index] = k
+        return 0
+
+    return check
 
 
 def numpy_nonfinite(values):

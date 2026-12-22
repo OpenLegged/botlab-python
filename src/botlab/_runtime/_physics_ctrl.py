@@ -210,15 +210,42 @@ def _scoped_indices(robot_id, layout, view, cache=None):
     return indices
 
 
+_FRAME_COPIER = None
+
+
+def _frame_copier():
+    """The compiled column copy, resolved the first time a PD frame is made."""
+    global _FRAME_COPIER
+    if _FRAME_COPIER is None:
+        from ._checks import pd_frame
+
+        _FRAME_COPIER = pd_frame()
+    return _FRAME_COPIER
+
+
+def _pd_frame(view):
+    """The PD view's five value columns as float64, each independent of the processor's live
+    arrays and of every other frame: the standard float32 view is copied by one compiled call
+    into one ``(5, n)`` allocation; anything else column by column."""
+    columns = [view[name] for name in _PD_VALUES]
+    target = columns[0]
+    if (type(target) is np.ndarray and target.ndim == 1 and target.dtype == np.float32
+            and all(type(column) is np.ndarray and column.ndim == 1 and column.dtype == np.float32
+                    and column.shape == target.shape for column in columns[1:])):
+        frame = np.empty((len(_PD_VALUES), target.shape[0]), dtype=np.float64, order="C")
+        _frame_copier()(*columns, frame)
+        return {name: frame[k] for k, name in enumerate(_PD_VALUES)}
+    payload = {}
+    for name, column in zip(_PD_VALUES, columns):
+        column = np.array(column, dtype=np.float64, order="C", copy=True)
+        payload[name] = column if column.ndim == 1 else column.flatten()
+    return payload
+
+
 def single_pd_payload(robot_id, layout, view, index_cache):
     """One PD owner needs no ctrl buffer, overlap check or concatenation."""
     indices = _scoped_indices(robot_id, layout, view, index_cache)
-    payload = {}
-    for name in _PD_VALUES:
-        # The processor reuses its live targets and gains. Each returned
-        # frame must keep independent values even when the dtype matches.
-        column = np.array(view[name], dtype=np.float64, order="C", copy=True)
-        payload[name] = column if column.ndim == 1 else column.flatten()
+    payload = _pd_frame(view)
     payload.update(indices)
     return payload
 

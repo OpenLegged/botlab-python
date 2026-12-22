@@ -123,3 +123,25 @@ def test_constants_are_written_every_step_whatever_the_plan_does_with_its_hold(p
         run.step()
         np.testing.assert_array_equal(processor.output_buffers[0], [0.5, -0.25])
         assert run.physics._observation_runner._program is not program  # rebuilt around the new buffer
+
+
+def test_a_step_left_to_fill_observation_puts_the_buffers_back_into_the_loop_s_copies(project):
+    """When the program is bypassed (a controller group hands its actions as a mapping),
+    fill_observation gives the processors other buffers: the loop must copy them again from
+    that step on, and the program is built anew around them afterwards."""
+    with open_headless(project) as run:
+        rollout(run, 3)
+        executor = run.session.compiled_plans()[0]["executor"]
+        units = [item for item in executor._program if type(item) is _tape.TapeUnit]
+        assert any(unit._fed for unit in units)
+        runner = run.physics._observation_runner
+        bindings = executor.observation_bindings
+        program = runner._program
+        with pytest.raises((KeyError, ValueError)):  # a mapping of actions: neither path's here
+            runner.fill(bindings, {"model": run.physics.model, "data": run.physics.data,
+                                   "last_action": {"robot": np.zeros(1, np.float32)}})
+        assert all(not unit._fed for unit in units)
+        assert not program.intact()  # built anew at the next fill
+        again = rollout(run, 5)
+    with open_headless(project) as other:
+        assert rollout(other, 5) == again

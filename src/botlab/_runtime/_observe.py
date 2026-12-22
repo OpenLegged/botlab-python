@@ -534,6 +534,7 @@ class ObservationProgram:
             for number, node, plan in commands)
         self._touch_rows = any(touch for _n, _node, _view, touch, _mapped in self._commands)
         self._last, self._skipped, self.skipped = {}, (), ()
+        self._released = False
         self._run, self._k = run.run, run
 
     @staticmethod
@@ -547,14 +548,19 @@ class ObservationProgram:
         """Whether what the program was built from is still what it runs: the same binding dicts,
         and each supported processor still holding its view as ``output_buffers[0]``."""
         bindings = self.bindings
-        return (len(bindings) == len(self._items) and all(map(is_same, bindings, self._items))
+        return (not self._released and len(bindings) == len(self._items)
+                and all(map(is_same, bindings, self._items))
                 and all(buffers is processor.output_buffers and buffers[0] is view
                         for processor, buffers, view in self._adopted))
 
     def release(self):
-        """The program is replaced: the compiled loop copies what it was fed again."""
+        """The program no longer runs: the compiled loop copies what it was fed again, and the
+        program is not used again (a filler that bypasses it calls this before ``fill_observation``
+        hands the processors other buffers)."""
+        self._released = True
         for unit, processor, slot in self._fed:
             unit.unfeed(processor, slot, self)
+        self._fed = []
 
     def run(self, qpos, qvel, last_action, entry, read=None):
         """One call over the state. ``entry`` is set for a simulation state (whole-state checks);
@@ -694,6 +700,9 @@ class ObservationRunner:
                         context.get("parameters"))
             pending = tuple(program.rest) + tuple((index, bindings[index]) for index in program.skipped)
         else:
+            # Every binding by fill_observation, which hands the processors other buffers: the
+            # loop copies them itself again, and the program is built anew at the next step.
+            program.release()
             pending = tuple((index, binding) for index, binding in enumerate(bindings)
                             if index not in program.skip)
         for _index, binding in pending:

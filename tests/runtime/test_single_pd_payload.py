@@ -30,7 +30,11 @@ def test_single_pd_owns_every_frame_and_reads_dynamic_values(dtype):
     for name, values in second.items():
         np.testing.assert_array_equal(values, grouped[name])
         assert values.dtype == (np.float64 if name in VALUES else np.int64)
-        assert values.flags.owndata and not np.shares_memory(values, first[name])
+        # Independent of the frame before and of the live view (the five value columns of one
+        # frame are rows of one allocation, made for that frame alone).
+        assert not np.shares_memory(values, first[name])
+        if name in VALUES:
+            assert not np.shares_memory(values, view[name])
         if name in VALUES:
             np.testing.assert_array_equal(first[name], [0, 1, 2])
             np.testing.assert_array_equal(values, [10, 11, 12])
