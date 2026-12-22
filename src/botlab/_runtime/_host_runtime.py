@@ -170,6 +170,7 @@ class PooledModelRuntime(InferenceObservable):
         import botlab_host
         import numpy as np
 
+        from ._checks import nonfinite
         from ._processors._model import input_tensor_dims_from_metadata
 
         source = botlab_host.resourceSource(resource_id)
@@ -186,15 +187,33 @@ class PooledModelRuntime(InferenceObservable):
         dims = input_tensor_dims_from_metadata(
             metadata, f'input "{primary.name}"', int(array.size)
         )
-        feeds = {primary.name: array.reshape(dims)}
+        bound = session.bind({primary.name: tuple(dims)})
+        check = nonfinite()
+        buffer = bound.inputs[primary.name]
+        bad = check(array)
+        if bad >= 0:
+            raise ValueError(
+                f'[Model.predict] resource "{resource_id}" input "{primary.name}" is not '
+                f"finite at index {bad}"
+            )
+        buffer[...] = array.reshape(buffer.shape)
         observers = self.inference_observers
+        started = time.perf_counter_ns() if observers else 0
+        bound.run()
+        ports = session.get_outputs()
+        outputs = [bound.outputs[port.name] for port in ports]
+        for port, value in zip(ports, outputs):
+            bad = check(value.reshape(-1))
+            if bad >= 0:
+                raise ValueError(
+                    f'[Model.predict] resource "{resource_id}" output "{port.name}" is not '
+                    f"finite at index {bad}"
+                )
         if observers:
-            started = time.perf_counter_ns()
-        outputs = session.run(None, feeds)
-        if observers:
-            names = [output.name for output in session.get_outputs()]
+            # Copies: an observer may keep the arrays, and the buffers are written again.
             self._notify_inference(
-                None, resource_id, feeds, dict(zip(names, outputs, strict=True)),
+                None, resource_id, {primary.name: buffer.copy()},
+                {port.name: value.copy() for port, value in zip(ports, outputs)},
                 time.perf_counter_ns() - started,
             )
         return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()

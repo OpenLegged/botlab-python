@@ -9,6 +9,8 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 from botlab import _host as botlab_host
 from botlab._runtime import _command_input as command_input  # noqa: E402
 from botlab._runtime import _host_runtime  # noqa: E402
@@ -1076,13 +1078,24 @@ class PooledModelRuntimePathTest(unittest.TestCase):
             name = "input"
             shape = [1, 2]
 
+        class Bound:
+            inputs = {"input": np.zeros((1, 2), np.float32)}
+            outputs = {"output": np.array([[3.0]], np.float32)}
+
+            def run(self):
+                self.values = self.inputs["input"].copy()
+
         class Session:
+            bound = Bound()
+
             def get_inputs(self):
                 return [Input()]
 
-            def run(self, _outputs, values):
-                self.values = values
-                return [[3.0]]
+            def get_outputs(self):
+                return [SimpleNamespace(name="output")]
+
+            def bind(self, shapes):
+                return self.bound
 
         class Pool:
             def __init__(self):
@@ -1104,6 +1117,7 @@ class PooledModelRuntimePathTest(unittest.TestCase):
         result = asyncio.run(runtime.predict("actor", [1.0, 2.0]))
         self.assertEqual(pool.path, ("actor", "/assets/models/actor.onnx"))
         self.assertEqual(result, [3.0])
+        np.testing.assert_array_equal(Session.bound.values, [[1.0, 2.0]])
 
     def test_predict_model_without_model_runtime_is_explicit(self):
         session = _host_runtime.LocalRuntimeSession(SpyPhysics(), registry=FAKE_REGISTRY)

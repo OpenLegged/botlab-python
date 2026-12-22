@@ -126,13 +126,6 @@ def input_tensor_dims_from_metadata(metadata, label, input_length):
     return dims
 
 
-def numeric_tensor_data(value, label):
-    """Numeric ndarray or an explicit failure (bool reads numeric, as in ORT-Web)."""
-    if not isinstance(value, np.ndarray) or value.dtype.kind not in "biufc":
-        raise ValueError(f"[ModelProcessor] {label} is not a numeric tensor")
-    return value
-
-
 def _static_element_count(metadata):
     """Element count when every dim is a positive integer, else None."""
     shape = metadata.get("shape") if metadata else None

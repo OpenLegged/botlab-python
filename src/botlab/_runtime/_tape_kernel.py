@@ -371,6 +371,25 @@ def _rule(v, ints, at, reals, f, a):
     return f + rules
 
 
+@numba.njit("i8(f4[::1])", cache=True, error_model="numpy")
+def nonfinite(values):
+    """The index of the first float32 that is not finite, or -1: the check of every model input
+    and output, once each, in one call instead of NumPy's two."""
+    for k in range(values.size):
+        if not math.isfinite(values[k]):
+            return k
+    return -1
+
+
+@numba.njit("i8(f8[::1])", cache=True, error_model="numpy")
+def nonfinite64(values):
+    """The same over float64: the state as it enters (``qpos`` / ``qvel``)."""
+    for k in range(values.size):
+        if not math.isfinite(values[k]):
+            return k
+    return -1
+
+
 @numba.njit(
     "i8(i8[:,::1], i8, i8, i8[::1], f8[::1], f4[::1], f4[::1], i8[::1], f8, f8)",
     cache=True, error_model="numpy",

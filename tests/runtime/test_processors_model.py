@@ -113,16 +113,6 @@ class TestShapeInference(unittest.TestCase):
         self.assertEqual(_model.tensor_element_count([2, 3, 4]), 24)
         self.assertEqual(_model.tensor_element_count([]), 1)
 
-    def test_numeric_tensor_data(self):
-        array = np.zeros(2, np.float32)
-        self.assertIs(_model.numeric_tensor_data(array, "label"), array)
-        self.assertIsNotNone(_model.numeric_tensor_data(np.zeros(2, np.int64), "label"))
-        self.assertIsNotNone(_model.numeric_tensor_data(np.zeros(2, bool), "label"))
-        with self.assertRaises(ValueError) as ctx:
-            _model.numeric_tensor_data(np.array(["a", "b"]), "label")
-        self.assertIn("is not a numeric tensor", str(ctx.exception))
-        with self.assertRaises(ValueError):
-            _model.numeric_tensor_data(None, "label")
 
 
 class TestSessionPool(unittest.TestCase):
@@ -236,8 +226,50 @@ class _FakeNodeArg:
         self.shape = shape
 
 
+_FAKE_DTYPES = {
+    "tensor(float)": np.float32, "tensor(double)": np.float64, "tensor(int64)": np.int64,
+    "tensor(bool)": bool, "tensor(string)": object,
+}
+
+
+class _FakeBound:
+    """What a session's ``bind(shapes)`` hands out: resident buffers, filled by the session's
+    function. An output of dynamic shape is sized by one run at bind, as ORT's are."""
+
+    def __init__(self, session, shapes):
+        self._session = session
+        self.inputs = {
+            port.name: np.zeros(shapes.get(port.name) or port.shape, _FAKE_DTYPES[port.type])
+            for port in session._inputs
+        }
+        self.outputs = {
+            port.name: np.zeros(port.shape, _FAKE_DTYPES[port.type])
+            if all(type(dim) is int for dim in port.shape) else None
+            for port in session._outputs
+        }
+        self._write(self._values(list(self.outputs)))
+
+    def _values(self, names):
+        if self._session._output_fn is not None:
+            return self._session._output_fn(names, self.inputs)
+        return [np.array(self._session._results[name]) for name in names]
+
+    def _write(self, values):
+        for name, value in zip(self.outputs, values):
+            buffer = self.outputs[name]
+            if buffer is None:
+                self.outputs[name] = buffer = np.zeros(np.shape(value), np.float32)
+            buffer[...] = value
+
+    def run(self):
+        session = self._session
+        names = list(self.outputs)
+        session.runs.append((names, {name: np.array(value, copy=True) for name, value in self.inputs.items()}))
+        self._write(self._values(names))
+
+
 class _FakeSession:
-    """Duck-typed onnxruntime session: records feeds, answers via a callable."""
+    """Duck-typed session: records every run's feeds, answers via a callable."""
 
     def __init__(self, inputs, outputs, output_fn=None, results=None):
         self._inputs = inputs
@@ -252,16 +284,8 @@ class _FakeSession:
     def get_outputs(self):
         return self._outputs
 
-    def run(self, output_names, feeds):
-        self.runs.append(
-            (
-                list(output_names),
-                {name: np.array(value, copy=True) for name, value in feeds.items()},
-            )
-        )
-        if self._output_fn is not None:
-            return self._output_fn(list(output_names), feeds)
-        return [np.array(self._results[name], copy=True) for name in output_names]
+    def bind(self, shapes):
+        return _FakeBound(self, shapes)
 
 
 class TestModelProcessorFakes(unittest.TestCase):
@@ -430,17 +454,13 @@ class TestModelProcessorFakes(unittest.TestCase):
     def test_recurrent_state_length_mismatch_is_explicit(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", ["batch", 2]), _FakeNodeArg("state", [2])],
-            outputs=[_FakeNodeArg("out", ["batch", 2]), _FakeNodeArg("next_state", [2])],
+            outputs=[_FakeNodeArg("out", ["batch", 2]), _FakeNodeArg("next_state", ["roll", 2])],
             output_fn=lambda names, feeds: [feeds["obs"], np.zeros(3, np.float32)],
         )
         processor = self.init_processor(session, [2])
         with self.assertRaises(ValueError) as ctx:
             processor.compute([np.array([1.0, 2.0], np.float32)])
-        self.assertIn(
-            'Recurrent state output "next_state" length 3 does not match input '
-            '"state" length 2',
-            str(ctx.exception),
-        )
+        self.assertIn('output "next_state" has 3 values, input "state" has 2', str(ctx.exception))
 
     def test_mode_gate_filters_inactive_modes(self):
         def make_session():
@@ -536,13 +556,47 @@ class TestModelProcessorFakes(unittest.TestCase):
     def test_non_numeric_output_tensor_is_rejected(self):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", [1, 2])],
-            outputs=[_FakeNodeArg("out", [1, 2])],
-            output_fn=lambda names, feeds: [np.array(["a", "b"])],
+            outputs=[_FakeNodeArg("out", [1, 2], arg_type="tensor(string)")],
+            output_fn=lambda names, feeds: [np.array(["a", "b"], dtype=object)],
         )
         processor = self.init_processor(session, [2])
         with self.assertRaises(ValueError) as ctx:
             processor.compute([np.zeros(2, np.float32)])
-        self.assertIn("is not a numeric tensor", str(ctx.exception))
+        self.assertIn('binds no numeric output "out"', str(ctx.exception))
+
+    def test_bound_outputs_must_be_numeric(self):
+        for arg_type in ("tensor(int64)", "tensor(bool)"):
+            session = _FakeSession(
+                inputs=[_FakeNodeArg("obs", [1, 2])],
+                outputs=[_FakeNodeArg("out", [1, 2], arg_type=arg_type)],
+                output_fn=lambda names, feeds: [np.ones(2)],
+            )
+            processor = self.init_processor(session, [2])
+            processor.compute([np.zeros(2, np.float32)])
+            np.testing.assert_array_equal(processor.output_buffers[0], [1.0, 1.0])
+        session = _FakeSession(
+            inputs=[_FakeNodeArg("obs", [1, 2])],
+            outputs=[_FakeNodeArg("out", [1, 2], arg_type="tensor(string)")],
+            output_fn=lambda names, feeds: [np.array(["a", "b"], dtype=object)],
+        )
+        processor = self.init_processor(session, [2])
+        with self.assertRaises(ValueError) as ctx:
+            processor.compute([np.zeros(2, np.float32)])
+        self.assertIn('binds no numeric output "out"', str(ctx.exception))
+
+        class WithoutOutput(_FakeSession):
+            def bind(self, shapes):
+                bound = super().bind(shapes)
+                bound.outputs.clear()
+                return bound
+
+        processor = self.init_processor(WithoutOutput(
+            inputs=[_FakeNodeArg("obs", [1, 2])], outputs=[_FakeNodeArg("out", [1, 2])],
+            output_fn=lambda names, feeds: [np.ones(2)],
+        ), [2])
+        with self.assertRaises(ValueError) as ctx:
+            processor.compute([np.zeros(2, np.float32)])
+        self.assertIn('binds no numeric output "out"', str(ctx.exception))
 
     def test_output_buffer_adopts_actual_output_size(self):
         session = _FakeSession(
@@ -572,9 +626,9 @@ class TestModelProcessorFakes(unittest.TestCase):
         processor = self.init_processor(session, [2], inputName="b", outputName="z")
         processor.compute([np.array([1.0, 2.0], np.float32)])
         np.testing.assert_allclose(processor.output_buffers[0], [2.0, 4.0])
-        names, feeds = session.runs[0]
-        self.assertEqual(names[0], "z")  # primary output fetched first
-        self.assertIn("b", feeds)
+        self.assertEqual(processor.binding.output_name, "z")  # the configured primary output
+        (_names, feeds), = session.runs
+        np.testing.assert_array_equal(feeds["b"], [[1.0, 2.0]])
         # "a" is rolled as a recurrent input: symbolic 'batch' collapses to 1
         self.assertEqual(feeds["a"].shape, (1, 2))
         np.testing.assert_array_equal(feeds["a"], np.zeros((1, 2), np.float32))
