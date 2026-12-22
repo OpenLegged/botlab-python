@@ -1763,10 +1763,19 @@ class LocalRuntimeSession:
         (``"<robot>:<id>"``), matching its bindings; a single plan keeps its
         plan-local ids."""
         plans = self._compiled_plans
-        if plans is None:
-            plans = self._describe_plans()
-            self._compiled_plans = plans
+        if plans is None or not self._plans_current(plans):
+            plans = self._compiled_plans = self._describe_plans()
         return plans
+
+    def _plans_current(self, plans):
+        """Whether the cached descriptions still show the registered plans (by identity of
+        what they were made from), so that a plan replaced or edited in place is described again."""
+        if self._groups:
+            return len(plans) == len(self._groups) and all(
+                plan["executor"] is entry["executor"] and plan["nodes"] is entry["nodes"]
+                and plan["output"] is entry["output"] for plan, entry in zip(plans, self._groups))
+        return (bool(plans) and plans[0]["executor"] is self._executor
+                and plans[0]["nodes"] is self._plan_nodes and plans[0]["output"] is self._plan_output)
 
     def _describe_plans(self):
         """What :meth:`compiled_plans` answers, made once per registered controller (the step
