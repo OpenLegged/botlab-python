@@ -2140,8 +2140,10 @@ class LocalRuntimeSession:
         commands = None
         try:
             for name, value in (inputs.parameters or {}).items():
-                previous[name] = self._fill_parameters(name)
-                state.set_parameter(name, value)
+                current = self._fill_parameters(name)
+                if current != value:  # the page's slider already is the parameter's value: nothing to set
+                    previous[name] = current
+                    state.set_parameter(name, value)
             if inputs.commands is not None:
                 # The same validation the display socket applies to the page.
                 self._step_samples = parse_input_snapshot(inputs.commands)
