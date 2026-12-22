@@ -513,7 +513,7 @@ class ObservationProgram:
                 if slot == 0 and length == row[run.N] and unit.values is extra:
                     row[run.EXTRA] = len(ints)
                     ints.extend((1, offset))
-                    unit.feed(processor, slot, self)
+                    unit.feed(processor, slot, _view, self)
                     self._fed.append((unit, processor, slot))
                     break
         self.extra = extra

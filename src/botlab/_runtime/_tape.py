@@ -721,17 +721,18 @@ class TapeUnit:
             self._copies.append((begin, end + 1, self.values[first[2]:last[2] + last[3]]))
             begin = end + 1
 
-    def feed(self, processor, slot, program):
+    def feed(self, processor, slot, view, program):
         """The observation program ``program`` writes this unit's place for ``processor``'s buffer
         ``slot`` itself from now on: the place is ``(offset, length)``, or ``None`` if the unit
-        does not read it. The unit keeps the program alive as long as it is fed by it."""
+        does not read it. The unit keeps the program alive as long as it is fed by it, and
+        checks every step that the processor still holds ``view`` as that buffer."""
         for read in self._fed:
             if read[0] is processor and read[1] == slot:
                 return read[2], read[3]
         for read in self._live:
             if read[0] is processor and read[1] == slot:
                 self._live.remove(read)
-                self._fed.append((*read, program))
+                self._fed.append((*read, view, program))
                 self._plan()
                 return read[2], read[3]
         return None
@@ -739,7 +740,7 @@ class TapeUnit:
     def unfeed(self, processor, slot, program=None):
         """The program no longer writes that place: the buffer is copied in again."""
         for read in self._fed:
-            if read[0] is processor and read[1] == slot and (program is None or read[4] is program):
+            if read[0] is processor and read[1] == slot and (program is None or read[5] is program):
                 self._fed.remove(read)
                 self._live.append(read[:4])
                 self._live.sort(key=lambda read: read[2])
@@ -768,6 +769,12 @@ class TapeUnit:
             self._look()
         if self._replaced:
             return False
+        for processor, slot, _offset, _length, view, _program in self._fed:
+            if processor.output_buffers[slot] is not view:
+                # Something handed the processor another buffer without a fill (a replay driving
+                # the executor directly): the program no longer writes this place. Python runs
+                # the stretch from here; the next fill builds the program again around it.
+                return False
         live = self._live
         if live:
             buffers = [processor.output_buffers[slot] for processor, slot, _offset, _length in live]

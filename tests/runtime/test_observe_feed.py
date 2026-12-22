@@ -90,7 +90,7 @@ def test_the_loop_reads_fed_observations_from_its_own_block(project, monkeypatch
         for unit in units:  # nothing the program writes is copied in any more
             assert not any(type(read[0]) in (type(binding["processor"]) for binding in executor.observation_bindings)
                            for read in unit._live)
-            for processor, _slot, offset, length, owner in unit._fed:
+            for processor, _slot, offset, length, _view, owner in unit._fed:
                 assert owner is program
                 np.testing.assert_array_equal(unit.values[offset:offset + length], processor.output_buffers[0])
         assert sum(1 for row in program.code if row[program._k.EXTRA] >= 0) == len(fed_reads)  # a copy each
@@ -145,3 +145,25 @@ def test_a_step_left_to_fill_observation_puts_the_buffers_back_into_the_loop_s_c
         again = rollout(run, 5)
     with open_headless(project) as other:
         assert rollout(other, 5) == again
+
+
+def test_a_buffer_swapped_behind_the_program_makes_the_loop_copy_again(project):
+    """A replay may hand an observation processor another buffer and step the executor without a
+    fill. The unit sees that its fed place is no longer the processor's buffer and hands the
+    stretch to Python for that step; the next fill builds the program around the new buffer and
+    feeds the unit again."""
+    with open_headless(project) as run:
+        rollout(run, 3)
+        executor = run.session.compiled_plans()[0]["executor"]
+        unit = next(item for item in executor._program if type(item) is _tape.TapeUnit and item._fed)
+        processor, slot = unit._fed[0][:2]
+        frame = run.session._current_frame
+        assert unit.run(frame) is True
+        processor.output_buffers[slot] = processor.output_buffers[slot].copy()  # other object, same values
+        assert unit.run(frame) is False
+        assert unit.run(frame) is False  # until a fill
+        run.step()  # its fill builds the program again around the new buffer
+        assert run.physics._observation_runner._program.intact()
+        assert unit.run(frame) is True
+        assert processor in [read[0] for read in unit._fed]
+        assert unit._fed[0][4] is processor.output_buffers[slot]  # the place is the new buffer's
