@@ -78,9 +78,9 @@ def _default_session_factory(model_bytes, providers, config):
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     if "intra_op_threads" in config:
         options.intra_op_num_threads = config["intra_op_threads"]
-    optimize_cpu = config.get("cpu_optimized") and providers == ["CPUExecutionProvider"]
-    if optimize_cpu:
-        from ._cpu_binding import bind_cpu_session, configure_cpu_options
+    if config.get("cpu_optimized") and providers == ["CPUExecutionProvider"]:
+        from ._ort_binding import configure_cpu_options
+
         configure_cpu_options(options)
     session = onnxruntime.InferenceSession(
         model_bytes, sess_options=options, providers=providers
@@ -94,7 +94,10 @@ def _default_session_factory(model_bytes, providers, config):
                 f"{policy().prefix}_ORT_PROVIDER={config['provider']} failed to initialize. ORT selected {active}"
             )
         session.disable_fallback()
-    return bind_cpu_session(session) if optimize_cpu else session
+    # Every model node runs the session through its bound buffers; nothing else runs it.
+    from ._ort_binding import bound_session
+
+    return bound_session(session)
 
 
 def _session_info(session):
@@ -173,6 +176,11 @@ class OnnxSessionPool:
         if self._session_factory is not None:
             return self._session_factory(model_bytes, providers)
         return _default_session_factory(model_bytes, providers, config)
+
+    def peek(self, resource_id):
+        """The session loaded for ``resource_id``, or None: looked up, never loaded. What a node
+        asks every step to know whether the session it runs on is still the pool's."""
+        return self._sessions.get(resource_id)
 
     def session_info(self):
         """Snapshot at policy startup, never in the control loop."""

@@ -148,6 +148,11 @@ class MujocoPhysics:
         self._physics_step_index = 0
         self._sensor_sequences = {}
         self._scans = ScanRuntime()
+        # Settled once: with Numba the state-fed bindings run as one program, otherwise each
+        # goes through fill_observation (``_observe``). Nothing is decided per step.
+        from ._observe import ObservationRunner, kernel
+
+        self._observation_runner = ObservationRunner(self.model) if kernel() is not None else None
         self._substep_limiter = None
         if robot_states is None:
             self._apply_initial_state()
@@ -558,8 +563,13 @@ class MujocoPhysics:
             "ray_scan": latest(scans.ray_scan),
             "sensor_samples": latest(scans.sensor_samples),
         }
-        for binding in bindings:
-            fill_observation(binding, context)
+        runner = self._observation_runner
+        if runner is None:
+            for binding in bindings:
+                fill_observation(binding, context)
+        else:
+            # One compiled call for what the state feeds directly; the rest in their order.
+            runner.fill(bindings, context)
 
     def robot_observation(self, robot_id, bindings=None):
         """The robot's base observation; ``bindings`` adds the named

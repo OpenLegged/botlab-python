@@ -495,8 +495,8 @@ def test_native_a_failing_branch_raises_alike_and_later_state_stays(monkeypatch,
     assert "Node s0_1 (proc-motion-sample) compute failed" in errors[0][1]
     assert outputs(program) == outputs(schedule)
     # The failure happened before any later node: the histories did not move.
-    states = [vars(executor.get_processor("history0")) for executor in pair]
-    assert states[0]["_step_count"] == states[1]["_step_count"]
+    steps = [executor.get_processor("history0")._step_count for executor in pair]
+    assert steps[0] == steps[1]  # the loop counts in the processor's own counter
     set_inputs(pair, 12, 0.6)
     assert step_both(pair, 2) == [None, None]
     assert outputs(program) == outputs(schedule)

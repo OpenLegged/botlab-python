@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from .._checks import checker, model_io, nonfinite, numpy_nonfinite
 from ._model_session import _io_metadata, _normalized_provider, shared_session_pool
 from ._model_spec import (
     _coerce_number,
@@ -40,12 +41,13 @@ from ._model_spec import (
     _parse_constant_specs,
     _static_element_count,
     input_tensor_dims_from_metadata,
-    numeric_tensor_data,
     tensor_dims_from_metadata,
     tensor_element_count,
 )
 
 _FLOAT32_DTYPE = np.dtype(np.float32)
+#: What a binding without a recurrent state hands the compiled copies for it.
+_NO_STATE = np.zeros(0, dtype=_FLOAT32_DTYPE)
 
 
 class _SessionRuntime:
@@ -98,13 +100,111 @@ class ConstantInputTensor:
 class _RuntimeState:
     """Mutable tensors owned by one model call inside a policy pipeline."""
 
-    __slots__ = ("runtime", "recurrent_states", "constant_inputs", "output_buffer")
+    __slots__ = ("runtime", "recurrent_states", "constant_inputs", "output_buffer", "_binding")
 
     def __init__(self, runtime, recurrent_states, constant_inputs):
         self.runtime = runtime
         self.recurrent_states = recurrent_states
         self.constant_inputs = constant_inputs
         self.output_buffer = np.zeros(runtime.output_dim, dtype=_FLOAT32_DTYPE)
+        #: The session buffers this stage runs on (:class:`_Binding`), ``None`` until it binds.
+        self._binding = None
+
+
+class _Binding:
+    """One model call over the buffers the session hands out at ``bind(shapes)``.
+
+    The names, shapes and dtypes are checked once, here, and the constants are written once.
+    A step then copies the input and the recurrent states in, checks every input, runs, checks
+    every output and copies the outputs out. The flat views are taken here, so no step reshapes
+    anything; the buffers are the session's and live as long as the binding. A strided view
+    (a native NHWC tensor) is copied through, and checked with NumPy: the compiled check reads
+    a contiguous array.
+    """
+
+    __slots__ = (
+        "bound", "resource_id", "input_name", "output_name", "input_size", "output_size",
+        "input", "input_view", "input_shape", "states", "feeds", "output", "output_view",
+        "output_check", "nonfinite", "results", "simple", "feed", "drain",
+    )
+
+    def __init__(self, processor, runtime, recurrent_states, constant_inputs, input_size):
+        node_id, resource_id = processor._node_id, runtime.resource_id
+        bind = getattr(runtime.session, "bind", None)
+        if not callable(bind):
+            raise TypeError(
+                f"[ModelProcessor] node {node_id}: the session of model {resource_id} has no bind()"
+            )
+        label = f'ONNX input "{runtime.input_name}" for node {node_id}'
+        input_shape = tuple(input_tensor_dims_from_metadata(
+            runtime.input_metadata[0], label, input_size,
+        ))
+        shapes = {runtime.input_name: input_shape}
+        for tensor in recurrent_states:
+            shapes[tensor.input_name] = tuple(tensor.dims)
+        for tensor in constant_inputs:
+            shapes[tensor.input_name] = tuple(tensor.dims)
+        bound = bind(shapes)
+        inputs, outputs = bound.inputs, bound.outputs
+        for name, shape in shapes.items():
+            value = inputs.get(name)
+            if type(value) is not np.ndarray or value.dtype != _FLOAT32_DTYPE or value.shape != shape:
+                raise ValueError(
+                    f"[ModelProcessor] node {node_id}: model {resource_id} binds no float32 "
+                    f'input "{name}" of shape {shape}'
+                )
+        fetch = list(dict.fromkeys(
+            [runtime.output_name, *(state.output_name for state in recurrent_states)]
+        ))
+        for name in fetch:
+            if type(outputs.get(name)) is not np.ndarray or outputs[name].dtype.kind not in "biuf":
+                raise ValueError(
+                    f'[ModelProcessor] node {node_id}: model {resource_id} binds no numeric '
+                    f'output "{name}"'
+                )
+        self.bound, self.resource_id = bound, resource_id
+        self.input_name, self.output_name = runtime.input_name, runtime.output_name
+        self.input_size, self.output_size = input_size, outputs[runtime.output_name].size
+        self.nonfinite = nonfinite()
+
+        def view(array):
+            return array.reshape(-1) if array.flags.c_contiguous else None
+
+        self.input_view, self.input_shape = inputs[self.input_name], input_shape
+        self.input = view(self.input_view)
+        self.output_view, self.output = outputs[self.output_name], view(outputs[self.output_name])
+        self.output_check = checker(self.output_view) if self.output is not None else numpy_nonfinite
+        self.states = []
+        for state in recurrent_states:
+            source, target = inputs[state.input_name], outputs[state.output_name]
+            if target.size != state.buffer.size:
+                raise ValueError(
+                    f'[ModelProcessor] node {node_id}: model {resource_id} recurrent state '
+                    f'output "{state.output_name}" has {target.size} values, input '
+                    f'"{state.input_name}" has {state.buffer.size}'
+                )
+            flat = view(target)
+            self.states.append((state, view(source), source, flat, target,
+                                checker(target) if flat is not None else numpy_nonfinite))
+        for tensor in constant_inputs:
+            value = inputs[tensor.input_name]
+            (view(value) if view(value) is not None else value)[...] = tensor.buffer.reshape(value.shape)
+        self.feeds = [(name, inputs[name]) for name in shapes]
+        #: One compiled copy in and one out, when every buffer is a contiguous float32 vector
+        #: and there is at most one recurrent state; else the general path below.
+        self.simple = (self.input is not None and self.output is not None
+                       and self.output_view.dtype == _FLOAT32_DTYPE and len(self.states) <= 1
+                       and all(state[1] is not None and state[3] is not None
+                               and state[2].dtype == _FLOAT32_DTYPE and state[4].dtype == _FLOAT32_DTYPE
+                               for state in self.states))
+        self.feed, self.drain = model_io()
+        #: Every output to check after a run, then to copy out: (name, flat view, view, check).
+        self.results = [(self.output_name, self.output, self.output_view, self.output_check)]
+        self.results += [
+            (state.output_name, flat, target, check)
+            for state, _source, _source_view, flat, target, check in self.states
+        ]
+
 
 
 class _PolicyRuntime:
@@ -126,6 +226,9 @@ class _PolicyRuntime:
 class InferenceObservable:
     """The observers of one ONNX caller (a ``model-onnx`` node or the
     ``Model.predict`` pool), told about every successful run.
+
+    A listener added with :meth:`add_inference_timing` is told only the wall time of each
+    run; an observer added with :meth:`add_inference_observer` gets the arrays as well.
 
     An observer is called as ``observer(node_id, resource_id, feeds, outputs,
     elapsed_ns)``: the node's id (``None`` for ``Model.predict``), the resource
@@ -149,6 +252,18 @@ class InferenceObservable:
     def inference_observer(self, observer):
         self.inference_observers = [] if observer is None else [observer]
 
+    #: Timing listeners; the class default is empty, so a subclass of its own design starts
+    #: with none and still has the attribute.
+    inference_timings = ()
+
+    def add_inference_timing(self, listener):
+        """Be told of every run without its arrays: ``listener(node_id, resource_id,
+        elapsed_ns)`` after each one. A step's inference count and time need nothing else, and
+        the arrays are not copied for such a listener."""
+        if not callable(listener):
+            raise TypeError("[botlab] an inference timing listener must be callable")
+        self.inference_timings = [*self.inference_timings, listener]
+
     def _notify_inference(self, node_id, resource_id, feeds, outputs, elapsed_ns):
         for observe in tuple(self.inference_observers):
             observe(node_id, resource_id, feeds, outputs, elapsed_ns)
@@ -166,6 +281,7 @@ class ModelProcessor(InferenceObservable):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
         self._pool = session_pool if session_pool is not None else shared_session_pool()
         self.inference_observers = []
+        self.inference_timings = []
         self._node_id = ""
         self._resource_id = ""
         self._model_path = ""
@@ -182,6 +298,9 @@ class ModelProcessor(InferenceObservable):
         self._runtime = None
         self._constant_inputs = []
         self._recurrent_states = []
+        #: The session buffers the node runs on (:class:`_Binding`): ``None`` until the first
+        #: inference binds (again after a reset or when the session changes).
+        self._binding = None
         self._use_policy_bank = False
         self._policy_runtimes = []
         self._last_policy_mode = None
@@ -207,6 +326,7 @@ class ModelProcessor(InferenceObservable):
         self._runtime = None
         self._constant_inputs = []
         self._recurrent_states = []
+        self._binding = None
 
         policies = config.get("policies")
         self._step_count = 0
@@ -276,12 +396,9 @@ class ModelProcessor(InferenceObservable):
             return
 
         runtime = self._current_runtime()
-        self.output_buffers[0] = self._run_runtime_inference(
-            runtime,
-            input_array,
-            self._recurrent_states,
-            self._constant_inputs,
-            self.output_buffers[0],
+        output_buffer = self.output_buffers[0]
+        self.output_buffers[0] = self._infer(
+            self, runtime, input_array, self._recurrent_states, self._constant_inputs, output_buffer,
         )
 
     def reset(self):
@@ -293,6 +410,8 @@ class ModelProcessor(InferenceObservable):
             self._reset_policy_runtime(policy)
         self._last_policy_mode = None
         self._pending_policy_reset_keys.clear()
+        # The next inference binds again: the session's buffers are written anew from here.
+        self._binding = None
 
     def dispose(self):
         """Release processor state; shared sessions remain keyed by resource id."""
@@ -305,8 +424,9 @@ class ModelProcessor(InferenceObservable):
 
     def _prepare_input(self, values):
         if isinstance(values, np.ndarray):
-            array = values if values.dtype == _FLOAT32_DTYPE else values.astype(_FLOAT32_DTYPE)
-            return np.ravel(array)
+            if values.dtype != _FLOAT32_DTYPE:
+                values = values.astype(_FLOAT32_DTYPE)
+            return values if values.ndim == 1 else np.ravel(values)
         return np.asarray(values, dtype=_FLOAT32_DTYPE).ravel()
 
     def _is_active(self, inputs):
@@ -661,6 +781,7 @@ class ModelProcessor(InferenceObservable):
     def _configure_runtime(self, runtime):
         if self._runtime is runtime:
             return
+        self._binding = None
         self._constant_inputs = self._create_constant_inputs(
             runtime, self._constants_config, self._extra_inputs_config
         )
@@ -670,12 +791,15 @@ class ModelProcessor(InferenceObservable):
             self.output_buffers[0] = np.zeros(runtime.output_dim, dtype=_FLOAT32_DTYPE)
 
     def _current_runtime(self):
-        session = self._pool.get(
-            self._resource_id, self._model_path, self._requested_provider
-        )
-        if self._runtime is None or self._runtime.session is not session:
-            self._configure_runtime(self._build_runtime(session, self._resource_id))
-        return self._runtime
+        # The pool's session for this resource, looked up (never loaded) every step: the runtime
+        # is built again only when the pool hands out another one (it was cleared).
+        runtime, session = self._runtime, self._pool.peek(self._resource_id)
+        if runtime is None or runtime.session is not session:  # None once the pool was cleared
+            session = self._pool.get(self._resource_id, self._model_path, self._requested_provider)
+            if runtime is None or runtime.session is not session:
+                self._configure_runtime(self._build_runtime(session, self._resource_id))
+                runtime = self._runtime
+        return runtime
 
     def _create_constant_inputs(
         self, runtime, constants_config=None, extra_inputs_config=None
@@ -855,11 +979,8 @@ class ModelProcessor(InferenceObservable):
                 f"{self._node_id}"
             )
         for stage in policy.stages:
-            stage.output_buffer = self._run_runtime_inference(
-                stage.runtime,
-                stage_input,
-                stage.recurrent_states,
-                stage.constant_inputs,
+            stage.output_buffer = self._infer(
+                stage, stage.runtime, stage_input, stage.recurrent_states, stage.constant_inputs,
                 stage.output_buffer,
             )
             stage_input = stage.output_buffer
@@ -872,67 +993,132 @@ class ModelProcessor(InferenceObservable):
             stage.output_buffer[:] = 0.0
             for state in stage.recurrent_states:
                 state.buffer[:] = 0.0
+            stage._binding = None
 
-    def _run_runtime_inference(
-        self, runtime, input_array, recurrent_states, constant_inputs, output_buffer
-    ):
-        input_label = f'ONNX input "{runtime.input_name}" for node {self._node_id}'
-        input_dims = input_tensor_dims_from_metadata(
-            runtime.input_metadata[0], input_label, input_array.size
-        )
-        feeds = {runtime.input_name: input_array.reshape(input_dims)}
-        for state in recurrent_states:
-            feeds[state.input_name] = state.buffer.reshape(state.dims)
-        for constant in constant_inputs:
-            feeds[constant.input_name] = constant.buffer.reshape(constant.dims)
+    def _infer(self, holder, runtime, input_array, recurrent_states, constant_inputs, output_buffer):
+        """One inference over the session's bound buffers.
 
-        fetch_names = _ordered_unique(
-            [runtime.output_name] + [state.output_name for state in recurrent_states]
-        )
-        observers = self.inference_observers
-        if observers:
-            # Time the run alone, after gating and control decimation: only a
-            # successful ONNX call is an inference.
-            started = time.perf_counter_ns()
-        outputs = runtime.session.run(fetch_names, feeds)
-        results = dict(zip(fetch_names, outputs))
-        if observers:
-            self._notify_inference(
-                self._node_id, runtime.resource_id, feeds, results,
-                time.perf_counter_ns() - started,
+        ``holder`` keeps the binding in ``_binding`` (the node itself, or a policy stage): it is
+        made at the first inference, again when the input's length changes and after a reset."""
+        binding = holder._binding
+        if binding is None or binding.input_size != input_array.size:
+            holder._binding = binding = _Binding(
+                self, runtime, recurrent_states, constant_inputs, input_array.size,
             )
-        return self._copy_outputs(
-            runtime, results, recurrent_states, output_buffer
-        )
+        if binding.output_size != output_buffer.size:
+            output_buffer = np.zeros(binding.output_size, dtype=_FLOAT32_DTYPE)
+        return self._run_bound(binding, input_array, output_buffer)
 
-    def _copy_outputs(self, runtime, results, recurrent_states, output_buffer):
-        output_label = f'ONNX output "{runtime.output_name}" for node {self._node_id}'
-        output_data = numeric_tensor_data(results.get(runtime.output_name), output_label)
-        if output_data.size != output_buffer.size:
-            output_buffer = np.zeros(output_data.size, dtype=_FLOAT32_DTYPE)
-        output_buffer[:] = output_data.ravel()
-
-        for state in recurrent_states:
-            state_label = f'ONNX output "{state.output_name}" for node {self._node_id}'
-            state_data = numeric_tensor_data(results.get(state.output_name), state_label)
-            if state_data.size != state.buffer.size:
+    def _run_bound(self, binding, input_array, output_buffer):
+        """Input in, run, outputs out, each array checked once: the whole inference."""
+        node, resource, step = self._node_id, binding.resource_id, self._step_count
+        timings, observers = self.inference_timings, self.inference_observers
+        if binding.simple:
+            # One compiled copy of the input and the recurrent state into the session's buffers
+            # (nothing written unless both are finite), then one of the outputs out.
+            states = binding.states
+            state, state_in, state_out = (states[0][0], states[0][1], states[0][3]) if states else (
+                None, _NO_STATE, _NO_STATE)
+            state_buffer = state.buffer if state is not None else _NO_STATE
+            bad = binding.feed(input_array, binding.input, state_buffer, state_in)
+            if bad:
+                if bad < (1 << 32):
+                    raise ValueError(
+                        f'[ModelProcessor] node {node} model {resource} input "{binding.input_name}" '
+                        f"is not finite at index {bad - 1} (step {step})"
+                    )
                 raise ValueError(
-                    f'[ModelProcessor] Recurrent state output "{state.output_name}" length '
-                    f"{state_data.size} does not match input \"{state.input_name}\" length "
-                    f"{state.buffer.size}"
+                    f'[ModelProcessor] node {node} model {resource} input "{state.input_name}" '
+                    f"is not finite at index {bad - (1 << 32)} (step {step})"
                 )
-            state.buffer[:] = state_data.ravel()
+            started = time.perf_counter_ns() if (timings or observers) else None
+            binding.bound.run()
+            elapsed = time.perf_counter_ns() - started if started is not None else 0
+            for listen in timings:
+                listen(node, resource, elapsed)
+            bad = binding.drain(binding.output, output_buffer, state_out, state_buffer)
+            if bad:
+                if bad < (1 << 32):
+                    raise ValueError(
+                        f'[ModelProcessor] node {node} model {resource} output "{binding.output_name}" '
+                        f"is not finite at index {bad - 1} (step {step})"
+                    )
+                raise ValueError(
+                    f'[ModelProcessor] node {node} model {resource} output "{state.output_name}" '
+                    f"is not finite at index {bad - (1 << 32)} (step {step})"
+                )
+            if observers:
+                # Copies: an observer may keep the arrays, and these buffers are written again.
+                results = [(binding.output_name, binding.output, binding.output_view, binding.output_check)]
+                results += [(s.output_name, flat, target, check) for s, _so, _sv, flat, target, check in states]
+                self._notify_inference(
+                    node, resource,
+                    {name: value.copy() for name, value in binding.feeds},
+                    {name: (view if flat is None else flat).reshape(view.shape).copy()
+                     for name, flat, view, _check in results},
+                    elapsed,
+                )
+            return output_buffer
+        return self._run_bound_general(binding, input_array, output_buffer)
+
+    def _run_bound_general(self, binding, input_array, output_buffer):
+        """A strided buffer (a native NHWC tensor) or several recurrent states: array by array."""
+        node, resource, step = self._node_id, binding.resource_id, self._step_count
+        check = binding.nonfinite
+        bad = check(input_array)
+        if bad >= 0:
+            raise ValueError(
+                f'[ModelProcessor] node {node} model {resource} input "{binding.input_name}" '
+                f"is not finite at index {bad} (step {step})"
+            )
+        if binding.input is None:
+            np.copyto(binding.input_view, input_array.reshape(binding.input_shape))
+        else:
+            binding.input[:] = input_array
+        for state, source, source_view, _target, _target_view, _check_fn in binding.states:
+            bad = check(state.buffer)
+            if bad >= 0:
+                raise ValueError(
+                    f'[ModelProcessor] node {node} model {resource} input "{state.input_name}" '
+                    f"is not finite at index {bad} (step {step})"
+                )
+            if source is None:
+                np.copyto(source_view, state.buffer.reshape(source_view.shape))
+            else:
+                source[:] = state.buffer
+        bound = binding.bound
+        timings, observers = self.inference_timings, self.inference_observers
+        # Time the run alone, after gating, control decimation and the checks: only a
+        # successful model call is an inference.
+        started = time.perf_counter_ns() if (timings or observers) else None
+        bound.run()
+        elapsed = time.perf_counter_ns() - started if started is not None else 0
+        for listen in timings:
+            listen(node, resource, elapsed)
+        results = binding.results
+        for name, flat, view, check_fn in results:
+            bad = check_fn(flat if flat is not None else view)
+            if bad >= 0:
+                raise ValueError(
+                    f'[ModelProcessor] node {node} model {resource} output "{name}" '
+                    f"is not finite at index {bad} (step {step})"
+                )
+        if observers:
+            # Copies: an observer may keep the arrays, and these buffers are written again.
+            self._notify_inference(
+                node, resource,
+                {name: value.copy() for name, value in binding.feeds},
+                {name: (view if flat is None else flat).reshape(view.shape).copy()
+                 for name, flat, view, _check in results},
+                elapsed,
+            )
+        if binding.output is None:
+            np.copyto(output_buffer, binding.output_view.reshape(-1))
+        else:
+            output_buffer[:] = binding.output
+        for state, _source, _source_view, target, target_view, _check_fn in binding.states:
+            state.buffer[:] = target if target is not None else target_view.reshape(-1)
         return output_buffer
-
-
-def _ordered_unique(names):
-    seen = set()
-    ordered = []
-    for name in names:
-        if name not in seen:
-            seen.add(name)
-            ordered.append(name)
-    return ordered
 
 
 def _name_index(names, target, field, node_id):

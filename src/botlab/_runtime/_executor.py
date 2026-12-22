@@ -792,10 +792,11 @@ class PlanExecutor:
 
     def _holds_intact(self):
         """Whether the held constants can stay held: every reader class still has
-        the ``compute`` that was audited, every reader a replacement on which
-        would run now still its own (inside ``available_metrics`` the loop is
-        off and that is every reader), and the observation accessors the
-        originals (a fill goes through them whenever it does copy)."""
+        the ``compute`` that was audited (a wrapper set on a class while the plan runs
+        counts, at the next step), every reader a replacement on which would run now still
+        its own (inside ``available_metrics`` the loop is off and that is every reader), and
+        the observation accessors the originals (a fill goes through them whenever it does
+        copy)."""
         watched = self._held_readers if self._program is None else self._held_watched
         return (
             all(_COMPUTE[cls] is vars(cls).get("compute") for cls in self._held_classes)

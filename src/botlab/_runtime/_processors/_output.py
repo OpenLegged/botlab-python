@@ -38,6 +38,7 @@ from collections import deque
 
 import numpy as np
 
+from .._checks import nonfinite
 from ._motion_reference import MotionReferenceProcessor, MotionSampleProcessor
 from ._output_common import (
     _first_bad_index,
@@ -157,6 +158,9 @@ class ActionProcessor:
 # ---------------------------------------------------------------------------
 
 
+_nonfinite = nonfinite()
+
+
 class ActionHookProcessor:
     """The single per-plan action hook boundary between policy and output.
 
@@ -190,6 +194,18 @@ class ActionHookProcessor:
             return
 
         result = run(source)
+        if result is source:
+            # The hook left the action alone (a modifier that only watches hands back what
+            # it was given): the input is checked as it is, once, and copied.
+            if type(source) is np.ndarray and source.dtype == np.float32 and source.flags.c_contiguous:
+                bad = _nonfinite(source)
+            else:
+                finite = np.isfinite(np.asarray(source, dtype=np.float64))
+                bad = _first_bad_index(~finite) if not finite.all() else -1
+            if bad >= 0:
+                raise _processor_error("ActionHookProcessor", f"input[{bad}] must be finite")
+            self.output_buffers[0][:] = source
+            return
         if result is None or not hasattr(result, "__len__"):
             raise _processor_error(
                 "ActionHookProcessor", "run must return an array-like value"
@@ -201,7 +217,9 @@ class ActionHookProcessor:
                 f"input length {self._expected_length}",
             )
         try:
-            values = np.asarray(result, dtype=np.float64)
+            # Read as float32 at once: a double rounds to the same float32 whether it goes
+            # through a float64 array or not, and the output is float32.
+            values = np.asarray(result, dtype=np.float32)
         except (TypeError, ValueError):
             raise _processor_error(
                 "ActionHookProcessor", "run must return an array-like value"
@@ -210,11 +228,15 @@ class ActionHookProcessor:
             raise _processor_error(
                 "ActionHookProcessor", "run must return an array-like value"
             )
-        finite = np.isfinite(values)
-        if not finite.all():
+        if values.flags.c_contiguous:
+            bad = _nonfinite(values)
+        else:
+            finite = np.isfinite(values)
+            bad = _first_bad_index(~finite) if not finite.all() else -1
+        if bad >= 0:
             raise _processor_error(
                 "ActionHookProcessor",
-                f"run result[{_first_bad_index(~finite)}] must be finite",
+                f"run result[{bad}] must be finite",
             )
         self.output_buffers[0][:] = values
 

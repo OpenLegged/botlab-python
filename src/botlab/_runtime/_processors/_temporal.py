@@ -67,6 +67,38 @@ def _is_number_like(raw):
     return isinstance(raw, (int, float, np.integer, np.floating)) and not isinstance(raw, bool)
 
 
+class _Counters:
+    """The counters a processor and the compiled loop share.
+
+    A processor keeps them in an int64 array of its own; a loop that lowers the processor binds
+    them to its state table (``bind``), and from then on the loop's kernel and the processor's
+    properties read and write the same places: nothing is saved and returned around a call."""
+
+    __slots__ = ("array",)
+
+    def __init__(self, size):
+        self.array = np.zeros(size, dtype=np.int64)
+
+    def bind(self, place):
+        """Move what was counted so far into the loop's ``place`` and keep it there."""
+        place[:] = self.array
+        self.array = place
+
+
+class _counter:
+    """One counter, as a property over ``processor._counters``; a flag is read as a bool."""
+
+    def __init__(self, index, flag=False):
+        self.index, self.flag = index, flag
+
+    def __get__(self, processor, owner=None):
+        value = processor._counters.array[self.index]
+        return bool(value) if self.flag else int(value)
+
+    def __set__(self, processor, value):
+        processor._counters.array[self.index] = (1 if value else 0) if self.flag else value
+
+
 class HistoryProcessor:
     """Stacks recent samples of one signal into a policy history window.
 
@@ -86,6 +118,7 @@ class HistoryProcessor:
         self._slot_deltas = np.zeros(0, dtype=np.intp)
         self._frame_of = np.zeros(0, dtype=np.intp)
         self._within_of = np.zeros(0, dtype=np.intp)
+        self._counters = _Counters(3)  # cursor, step count, has a sample: shared with the loop
         self._cursor = 0
         self._sample_decimation = 1
         self._step_count = 0
@@ -192,6 +225,10 @@ class HistoryProcessor:
         ring_indices = (self._cursor + self._slot_deltas) % self._source_buffer_size
         frame_base = ring_indices * self._item_size
         self.output_buffers[0][:] = self._ring[frame_base[self._frame_of] + self._within_of]
+
+    _cursor = _counter(0)
+    _step_count = _counter(1)
+    _has_sample = _counter(2, flag=True)
 
     def reset(self):
         self._ring.fill(0.0)
@@ -321,6 +358,7 @@ class DelayProcessor:
         self._total_steps = 0
         self._ring = np.zeros(0, dtype=np.float32)
         self._fill = np.zeros(0, dtype=np.float32)
+        self._counters = _Counters(2)  # cursor, primed: shared with the loop
         self._cursor = 0
         self._prime_with_first_sample = False
         self._primed = False
@@ -383,6 +421,9 @@ class DelayProcessor:
         self._cursor = (self._cursor + 1) % slots
         read_slot = (self._cursor - delay_steps - 1 + slots) % slots
         self.output_buffers[0][:] = self._ring[read_slot * self._dim : (read_slot + 1) * self._dim]
+
+    _cursor = _counter(0)
+    _primed = _counter(1, flag=True)
 
     def reset(self):
         self._ring[:] = np.tile(self._fill, self._total_steps + 1)

@@ -371,6 +371,129 @@ def _rule(v, ints, at, reals, f, a):
     return f + rules
 
 
+@numba.njit("i8(f4[::1])", cache=True, error_model="numpy")
+def nonfinite(values):
+    """The index of the first float32 that is not finite, or -1: the check of every model input
+    and output, once each, in one call instead of NumPy's two."""
+    for k in range(values.size):
+        if not math.isfinite(values[k]):
+            return k
+    return -1
+
+
+@numba.njit("i8(f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def first_greater(low, high):
+    """The first place where ``low`` is above ``high``, or -1: the effort bounds of an action."""
+    for k in range(low.size):
+        if low[k] > high[k]:
+            return k
+    return -1
+
+
+@numba.njit("i8(f8[::1], f8[::1])", cache=True, error_model="numpy", nogil=True)
+def first_greater64(low, high):
+    """The same over float64 columns."""
+    for k in range(low.size):
+        if low[k] > high[k]:
+            return k
+    return -1
+
+
+@numba.njit("i8(f4[::1], f4[::1], f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def model_feed(source, place, state, state_place):
+    """Copy a model's input and its recurrent state into the session's buffers, refusing a value
+    that is not finite before anything is written: 0, ``1 +`` the index in the input, or
+    ``2 ** 32 +`` the index in the state."""
+    for k in range(source.size):
+        if not math.isfinite(source[k]):
+            return 1 + k
+    for k in range(state.size):
+        if not math.isfinite(state[k]):
+            return (1 << 32) + k
+    for k in range(source.size):
+        place[k] = source[k]
+    for k in range(state.size):
+        state_place[k] = state[k]
+    return 0
+
+
+@numba.njit("i8(f4[::1], f4[::1], f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def model_drain(output, place, state_output, state):
+    """Copy a model's output and its recurrent state out of the session's buffers, refusing a
+    value that is not finite before anything is written: as ``model_feed`` answers."""
+    for k in range(output.size):
+        if not math.isfinite(output[k]):
+            return 1 + k
+    for k in range(state_output.size):
+        if not math.isfinite(state_output[k]):
+            return (1 << 32) + k
+    for k in range(output.size):
+        place[k] = output[k]
+    for k in range(state_output.size):
+        state[k] = state_output[k]
+    return 0
+
+
+@numba.njit("void(f4[::1], f4[::1], f4[::1], f4[::1], f4[::1], f8[:,::1])",
+            cache=True, error_model="numpy", nogil=True)
+def pd_frame(target, kps, kds, effort_min, effort_max, frame):
+    """Copy a substep-PD view's five float32 columns into a fresh float64 frame, (5, n)."""
+    for k in range(frame.shape[1]):
+        frame[0, k] = target[k]
+        frame[1, k] = kps[k]
+        frame[2, k] = kds[k]
+        frame[3, k] = effort_min[k]
+        frame[4, k] = effort_max[k]
+
+
+#: What :func:`pd_check` answers, in the high bits of its result.
+PD_NONFINITE, PD_BOUNDS, PD_CTRL_INDEX, PD_QPOS_INDEX, PD_QVEL_INDEX, PD_DUPLICATE = range(1, 7)
+
+
+@numba.njit("i8(f8[:,::1], i8[::1], i8[::1], i8[::1], i8, i8, i8)",
+            cache=True, error_model="numpy", nogil=True)
+def pd_check(frame, ctrl_indices, qpos_indices, qvel_indices, nu, nq, nv):
+    """Check a substep-PD frame as ``check_output`` does, in one pass. 0, or ``(code, column,
+    index)`` packed as ``code << 56 | column << 48 | index``: every value finite (columns 0-4),
+    effortMin never above effortMax (column 3), every index in range (a ctrl index below ``nu``,
+    a qpos index below ``nq``, a qvel index below ``nv``: column 3, 4, 5 of the answer), and no
+    actuator named twice. The index columns are as long as the frame."""
+    count = frame.shape[1]
+    for k in range(count):
+        for c in range(5):
+            if not math.isfinite(frame[c, k]):
+                return (PD_NONFINITE << 56) | (c << 48) | k
+    for k in range(count):
+        if frame[3, k] > frame[4, k]:
+            return (PD_BOUNDS << 56) | k
+    for k in range(count):
+        index = ctrl_indices[k]
+        if index < 0 or index >= nu:
+            return (PD_CTRL_INDEX << 56) | k
+    for k in range(count):
+        index = qpos_indices[k]
+        if index < 0 or index >= nq:
+            return (PD_QPOS_INDEX << 56) | k
+    for k in range(count):
+        index = qvel_indices[k]
+        if index < 0 or index >= nv:
+            return (PD_QVEL_INDEX << 56) | k
+    for a in range(count):
+        for b in range(a + 1, count):
+            if ctrl_indices[a] == ctrl_indices[b]:
+                return (PD_DUPLICATE << 56) | b
+    return 0
+
+
+@numba.njit("i8(f8[::1])", cache=True, error_model="numpy")
+def nonfinite64(values):
+    """The same over float64: the state as it enters (``qpos`` / ``qvel``)."""
+    for k in range(values.size):
+        if not math.isfinite(values[k]):
+            return k
+    return -1
+
+
 @numba.njit(
     "i8(i8[:,::1], i8, i8, i8[::1], f8[::1], f4[::1], f4[::1], i8[::1], f8, f8)",
     cache=True, error_model="numpy",

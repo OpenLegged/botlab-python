@@ -1211,3 +1211,63 @@ class RegistryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionHookFastPathsTest(unittest.TestCase):
+    """What the hook hands back is read the shortest way that gives the same bits: the action
+    itself when it was left alone (checked once, as it is), a float32 array as it is, anything
+    else converted to float32 at once; NaN, +inf and -inf are refused on each of them."""
+
+    def _processor(self, hook):
+        processor = _output.ActionHookProcessor()
+        processor.init({}, [3])
+        processor.run = hook
+        return processor
+
+    def test_an_untouched_action_is_checked_once_and_copied(self):
+        source = np.array([0.25, -0.5, 1.0], np.float32)
+
+        def watch(action):
+            return action  # watched, not changed
+
+        processor = self._processor(watch)
+        processor.compute([source])
+        np.testing.assert_array_equal(processor.output_buffers[0], source)
+        output = processor.output_buffers[0]
+        source[:] = 7.0
+        np.testing.assert_array_equal(output, [0.25, -0.5, 1.0])  # the output is the node's own
+        for value in (float("nan"), float("inf"), float("-inf")):
+            bad = np.array([0.0, value, 0.0], np.float32)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"input\[1\] must be finite"):
+                self._processor(watch).compute([bad])
+        # A source that is not a float32 array is checked the same way.
+        processor = self._processor(lambda action: action)
+        processor.compute([[0.5, 0.25, 1.0]])
+        np.testing.assert_array_equal(processor.output_buffers[0], [0.5, 0.25, 1.0])
+
+    def test_a_float32_result_is_read_as_it_is(self):
+        result = np.array([1.5, -2.0, 3.0], np.float32)
+        processor = self._processor(lambda action: result)
+        processor.compute([np.zeros(3, np.float32)])
+        np.testing.assert_array_equal(processor.output_buffers[0], result)
+        self.assertIs(processor.output_buffers[0].dtype, np.dtype(np.float32))
+
+    def test_every_other_result_rounds_to_the_same_float32_as_before(self):
+        rng = np.random.default_rng(11)
+        doubles = rng.uniform(-1e3, 1e3, 3)
+        for result in (doubles, doubles.tolist(), doubles.astype(np.float64), [1, 2, 3]):
+            with self.subTest(kind=type(result).__name__):
+                processor = self._processor(lambda action, result=result: result)
+                processor.compute([np.zeros(3, np.float32)])
+                np.testing.assert_array_equal(
+                    processor.output_buffers[0].view(np.uint32),
+                    np.asarray(np.asarray(result, dtype=np.float64), dtype=np.float32).view(np.uint32))
+
+    def test_a_non_finite_result_is_refused_by_its_place(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            for result in (np.array([0.0, value, 0.0], np.float32), [0.0, value, 0.0],
+                           np.array([0.0, value, 0.0]), np.array([0.0, value, 0.0], np.float64),
+                           np.array([0.0, 9.0, value, 9.0, 0.0, 9.0], np.float32)[::2]):
+                with self.subTest(value=value, kind=type(result).__name__), \
+                        self.assertRaisesRegex(ValueError, r"run result\[1\] must be finite"):
+                    self._processor(lambda action, result=result: result).compute([np.zeros(3, np.float32)])

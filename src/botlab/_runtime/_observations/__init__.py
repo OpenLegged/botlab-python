@@ -80,6 +80,7 @@ Requires the runtime extras (``numpy``, ``mujoco``).
 
 import math
 from collections.abc import Mapping
+from operator import is_ as is_same
 
 import numpy as np
 
@@ -269,6 +270,9 @@ class ObservationProcessor:
         self._constant_buffer = None
 
     def set_data_all(self, outputs):
+        current = self.output_buffers
+        if len(current) == len(outputs) and all(map(is_same, current, outputs)):
+            return  # the same buffers are this node's outputs already: nothing to set again
         self.output_buffers = [None] * len(outputs)
         for slot, data in enumerate(outputs):
             self.set_output_data(slot, data)

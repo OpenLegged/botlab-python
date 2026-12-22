@@ -29,6 +29,9 @@ from .._host import (
     physics_steps_per_control_tick,
 )
 from ..sdk._runtime_types import Frame
+from ._checks import numpy_nonfinite
+from ._command_input import reset_input_state, set_input_snapshot
+from ._observations import clear_pose_velocity_states
 from ._physics_ctrl import (
     compose_scoped_actions,
     controller_action,
@@ -36,7 +39,7 @@ from ._physics_ctrl import (
     sensor_snapshot,
     single_pd_payload,
 )
-from ._processors._model import InferenceObservable
+from ._processors._model import InferenceObservable, ModelProcessor
 
 _DISPLAY_POLL_SECONDS = 0.005
 _STATS_INTERVAL_SECONDS = 1.0
@@ -165,11 +168,16 @@ class PooledModelRuntime(InferenceObservable):
         self._pool = pool
         self._path_resolver = path_resolver
         self.inference_observers = []
+        self.inference_timings = []
+        #: ``(session, dims)`` -> the session's binding for that shape: a model asked for the
+        #: same shape again runs on the buffers it bound the first time.
+        self._bound = {}
 
     async def predict(self, resource_id, values):
         import botlab_host
         import numpy as np
 
+        from ._checks import checker
         from ._processors._model import input_tensor_dims_from_metadata
 
         source = botlab_host.resourceSource(resource_id)
@@ -186,18 +194,50 @@ class PooledModelRuntime(InferenceObservable):
         dims = input_tensor_dims_from_metadata(
             metadata, f'input "{primary.name}"', int(array.size)
         )
-        feeds = {primary.name: array.reshape(dims)}
-        observers = self.inference_observers
-        if observers:
-            started = time.perf_counter_ns()
-        outputs = session.run(None, feeds)
-        if observers:
-            names = [output.name for output in session.get_outputs()]
-            self._notify_inference(
-                None, resource_id, feeds, dict(zip(names, outputs, strict=True)),
-                time.perf_counter_ns() - started,
+        key = (session, tuple(dims))
+        binding = self._bound.get(key)
+        if binding is None:
+            bound = session.bind({primary.name: tuple(dims)})
+            ports, checks, tensors = session.get_outputs(), [], []
+            for port in ports:
+                value = bound.outputs[port.name]
+                # Each check reads its own tensor: the compiled one a contiguous float32
+                # array, NumPy's anything else (an integer or float64 output, a strided view).
+                flat = value.reshape(-1) if value.flags.c_contiguous else None
+                checks.append(checker(flat) if flat is not None else numpy_nonfinite)
+                tensors.append((port.name, value, flat))
+            self._bound[key] = binding = (bound, checks, tensors)
+        bound, checks, tensors = binding
+        buffer = bound.inputs[primary.name]
+        check = checker(array)
+        bad = check(array)
+        if bad >= 0:
+            raise ValueError(
+                f'[Model.predict] resource "{resource_id}" input "{primary.name}" is not '
+                f"finite at index {bad}"
             )
-        return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()
+        buffer[...] = array.reshape(buffer.shape)
+        timings, observers = self.inference_timings, self.inference_observers
+        started = time.perf_counter_ns() if (timings or observers) else None
+        bound.run()
+        elapsed = time.perf_counter_ns() - started if started is not None else 0
+        for listen in timings:
+            listen(None, resource_id, elapsed)
+        for (name, value, flat), check in zip(tensors, checks):
+            bad = check(flat if flat is not None else value)
+            if bad >= 0:
+                raise ValueError(
+                    f'[Model.predict] resource "{resource_id}" output "{name}" is not '
+                    f"finite at index {bad}"
+                )
+        if observers:
+            # Copies: an observer may keep the arrays, and the buffers are written again.
+            self._notify_inference(
+                None, resource_id, {primary.name: buffer.copy()},
+                {name: value.copy() for name, value, _flat in tensors},
+                elapsed,
+            )
+        return np.asarray(tensors[0][1], dtype=np.float32).ravel().tolist()
 
 
 def _marks_filled(method, binding):
@@ -246,10 +286,12 @@ class LocalRuntimeSession:
         # handed to the registered scene event receiver, if any, and readable
         # back through ``Simulation.scene_events`` for the rest of the step.
         self._scene_events = []
+        self._claimed = None
         self._scene_event_receiver = None
         self._registry = registry
         self._path_resolver = path_resolver
         self._executor = None
+        self._compiled_plans = None
         self._groups = []
         self._plan_nodes = None
         self._plan_output = {}
@@ -303,6 +345,7 @@ class LocalRuntimeSession:
         # Latest processed RGB preview per sensor (float32 HWC); nothing renders it.
         self._rgb_previews = {}
         self._control_hz = control_hz
+        self._dt = 1.0 / control_hz
         self._physics_hz = physics_hz
         self._loop = asyncio.new_event_loop()
         self._closed = False
@@ -345,6 +388,9 @@ class LocalRuntimeSession:
         )
 
     def _record_inference_time(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        self._record_inference_elapsed(node_id, resource_id, elapsed_ns)
+
+    def _record_inference_elapsed(self, node_id, resource_id, elapsed_ns):
         self._step_inference_calls += 1
         self._step_inference_ns = elapsed_ns
 
@@ -379,7 +425,11 @@ class LocalRuntimeSession:
             return
         if self._report is not None and self._report.records_io:
             target.add_inference_observer(recorder)
-        target.add_inference_observer(self._record_inference_time)
+        if isinstance(target, (ModelProcessor, PooledModelRuntime)):
+            # The step's count and time need no arrays, so none are copied for them.
+            target.add_inference_timing(self._record_inference_elapsed)
+        else:
+            target.add_inference_observer(self._record_inference_time)
         for observer in self._inference_observers:
             target.add_inference_observer(observer)
 
@@ -465,6 +515,7 @@ class LocalRuntimeSession:
             except Exception as error:
                 errors.append(error)
         self._groups = []
+        self._compiled_plans = None
         try:
             from ._processors._python import clear_graph_computations
 
@@ -538,6 +589,7 @@ class LocalRuntimeSession:
         self._executor = executor
         self._plan_nodes = nodes
         self._plan_output = plan.get("output") or {}
+        self._compiled_plans = None
         self._plan_robot_id = plan.get("robot")
         self._modifier = modifier
         # The plan changed: its static key declarations are this session's from
@@ -908,6 +960,7 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._compiled_plans = None
         self._rebuild_declared_user_input_keys()
         # Every plan's robot is driven through its layout: resolve them once.
         self._layouts = {
@@ -1706,6 +1759,24 @@ class LocalRuntimeSession:
         controller group member's node ids carry their owner
         (``"<robot>:<id>"``), matching its bindings; a single plan keeps its
         plan-local ids."""
+        plans = self._compiled_plans
+        if plans is None or not self._plans_current(plans):
+            plans = self._compiled_plans = self._describe_plans()
+        return plans
+
+    def _plans_current(self, plans):
+        """Whether the cached descriptions still show the registered plans (by identity of
+        what they were made from), so that a plan replaced or edited in place is described again."""
+        if self._groups:
+            return len(plans) == len(self._groups) and all(
+                plan["executor"] is entry["executor"] and plan["nodes"] is entry["nodes"]
+                and plan["output"] is entry["output"] for plan, entry in zip(plans, self._groups))
+        return (bool(plans) and plans[0]["executor"] is self._executor
+                and plans[0]["nodes"] is self._plan_nodes and plans[0]["output"] is self._plan_output)
+
+    def _describe_plans(self):
+        """What :meth:`compiled_plans` answers, made once per registered controller (the step
+        reads it every control period)."""
         if self._groups:
             return tuple(
                 {
@@ -2066,8 +2137,10 @@ class LocalRuntimeSession:
         commands = None
         try:
             for name, value in (inputs.parameters or {}).items():
-                previous[name] = self._fill_parameters(name)
-                state.set_parameter(name, value)
+                current = self._fill_parameters(name)
+                if current != value:  # the page's slider already is the parameter's value: nothing to set
+                    previous[name] = current
+                    state.set_parameter(name, value)
             if inputs.commands is not None:
                 # The same validation the display socket applies to the page.
                 self._step_samples = parse_input_snapshot(inputs.commands)
@@ -2106,15 +2179,12 @@ class LocalRuntimeSession:
 
     def _evaluate(self, inputs):
         """Run the controller once against a snapshot; rebuild once on reset."""
-        from ._command_input import reset_input_state, set_input_snapshot
-        from ._observations import clear_pose_velocity_states
-
         plans = self.compiled_plans()
         if not plans and not self.has_custom_controller:
             raise RuntimeError(
                 "local runtime has no controller; call Simulation.run() before running"
             )
-        dt = 1.0 / self._control_hz
+        dt = self._dt
         self._current_step = inputs.index
         self._defer_reset = inputs.reset is not None
         # Bound methods are created per attribute access: compare by equality.
@@ -2198,10 +2268,17 @@ class LocalRuntimeSession:
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
             readback=self.command_readback() if self._command_node_ids else {},
-            claimed_keys=sorted(
-                self._queried_keys | self._declared_user_input_key_codes
-            ),
+            claimed_keys=self._claimed_keys(),
         )
+
+    def _claimed_keys(self):
+        """The keys the page claims, sorted: made again only when a controller asked about a
+        new key or the declared ones were rebuilt (``_rebuild_declared_user_input_keys``)."""
+        declared = self._declared_user_input_key_codes
+        if (self._claimed is None or self._claimed[0] != len(self._queried_keys)
+                or self._claimed[1] is not declared):
+            self._claimed = (len(self._queried_keys), declared, sorted(self._queried_keys | declared))
+        return self._claimed[2]
 
     def _collect_declared_user_input_keys(self):
         """Collect the ``obs-user-input`` key codes of the registered plans.
