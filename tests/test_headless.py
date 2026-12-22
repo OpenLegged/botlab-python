@@ -674,6 +674,21 @@ def test_option_switch_reset_discards_old_history_and_restarts_clock(pendulum_pr
         assert run.step().frame.index == 0
 
 
+@pytest.mark.parametrize("edit", ["action[0] += 0.25", "action[:] = [x + 0.25 for x in action]"])
+def test_a_modify_hook_may_edit_the_action_in_place_and_return_it(pendulum_project, edit):
+    path = pendulum_project / "controller.py"
+    text = path.read_text().replace(
+        "def create_controller(sim):",
+        f"def modify(action, frame):\n    {edit}\n    return action\n\n\ndef create_controller(sim):")
+    plain = path.read_text()
+    with open_headless(pendulum_project) as run:
+        expected = run.step().action.copy()
+    path.write_text(text.replace(".action()", ".action(modify=modify)"))
+    assert path.read_text() != plain
+    with open_headless(pendulum_project) as run:
+        assert run.step().action.tolist() == (expected + 0.25).tolist()
+
+
 @pytest.mark.parametrize("limited", [False, True])
 def test_compiled_motion_reset_switch_replays_fresh_run(pendulum_project, limited):
     import numpy as np

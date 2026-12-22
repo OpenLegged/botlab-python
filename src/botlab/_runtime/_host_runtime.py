@@ -1120,12 +1120,9 @@ class LocalRuntimeSession:
             # close over the frame the loop publishes before each step and
             # drive awaitables on the session loop.
             def run(action, _modifier=modifier):
-                values = list(action)
-                result = _modifier(values, self._current_frame)
+                result = _modifier(list(action), self._current_frame)
                 if inspect.isawaitable(result):
                     return self._loop.run_until_complete(result)
-                if result is values:  # watched, not changed: the action as it is
-                    return action
                 return result
 
             processor.run = run
