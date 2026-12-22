@@ -598,6 +598,8 @@ class ObservationProgram:
         if result:
             raise self._error(result)
         for number, node, view, _touch, _mapped in self._commands:
+            if number in self._skipped:  # fill_observation reports that one, and readopt notes it
+                continue
             data = view.tobytes()
             if data != self._last.get(node):
                 self._last[node] = data
@@ -625,11 +627,14 @@ class ObservationProgram:
     def readopt(self):
         """After ``fill_observation`` filled the rows left to it: their vectors go into the
         program's buffers, which stay the processors' own, and where the compiled loop reads them."""
-        extra, values = self.extra, self.values
+        extra, values, commands = self.extra, self.values, self._commands
         for number in self._skipped:
             processor, _buffers, view = self._adopted[number]
             np.copyto(view, processor.output_buffers[0])
             processor.output_buffers[0] = view
+            for _row, node, command_view, _touch, _mapped in commands:
+                if command_view is view:
+                    self._last[node] = view.tobytes()  # what fill_observation reported
             copies = self.code[number, self._k.EXTRA]
             if copies >= 0 and extra is not values:
                 for d in range(self.ints[copies]):

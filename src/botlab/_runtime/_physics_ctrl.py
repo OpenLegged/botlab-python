@@ -178,7 +178,9 @@ def _scoped_indices(robot_id, layout, view, cache=None):
         base = layout[offset]
         local = view.get(key)
         if local is not None:
-            local = np.asarray(local, dtype=np.int64).ravel()
+            # The plan's own index arrays are int64 vectors already: nothing is made of them.
+            if type(local) is not np.ndarray or local.dtype != np.int64 or local.ndim != 1:
+                local = np.asarray(local, dtype=np.int64).ravel()
             if local.size != dimension:
                 raise ValueError(
                     f"[botlab] {robot_id} substep PD {key} must contain "

@@ -286,10 +286,12 @@ class LocalRuntimeSession:
         # handed to the registered scene event receiver, if any, and readable
         # back through ``Simulation.scene_events`` for the rest of the step.
         self._scene_events = []
+        self._claimed = None
         self._scene_event_receiver = None
         self._registry = registry
         self._path_resolver = path_resolver
         self._executor = None
+        self._compiled_plans = None
         self._groups = []
         self._plan_nodes = None
         self._plan_output = {}
@@ -343,6 +345,7 @@ class LocalRuntimeSession:
         # Latest processed RGB preview per sensor (float32 HWC); nothing renders it.
         self._rgb_previews = {}
         self._control_hz = control_hz
+        self._dt = 1.0 / control_hz
         self._physics_hz = physics_hz
         self._loop = asyncio.new_event_loop()
         self._closed = False
@@ -512,6 +515,7 @@ class LocalRuntimeSession:
             except Exception as error:
                 errors.append(error)
         self._groups = []
+        self._compiled_plans = None
         try:
             from ._processors._python import clear_graph_computations
 
@@ -585,6 +589,7 @@ class LocalRuntimeSession:
         self._executor = executor
         self._plan_nodes = nodes
         self._plan_output = plan.get("output") or {}
+        self._compiled_plans = None
         self._plan_robot_id = plan.get("robot")
         self._modifier = modifier
         # The plan changed: its static key declarations are this session's from
@@ -955,6 +960,7 @@ class LocalRuntimeSession:
                 entry["executor"].dispose()
             raise
         self._groups = groups
+        self._compiled_plans = None
         self._rebuild_declared_user_input_keys()
         # Every plan's robot is driven through its layout: resolve them once.
         self._layouts = {
@@ -1114,9 +1120,12 @@ class LocalRuntimeSession:
             # close over the frame the loop publishes before each step and
             # drive awaitables on the session loop.
             def run(action, _modifier=modifier):
-                result = _modifier(list(action), self._current_frame)
+                values = list(action)
+                result = _modifier(values, self._current_frame)
                 if inspect.isawaitable(result):
                     return self._loop.run_until_complete(result)
+                if result is values:  # watched, not changed: the action as it is
+                    return action
                 return result
 
             processor.run = run
@@ -1753,6 +1762,15 @@ class LocalRuntimeSession:
         controller group member's node ids carry their owner
         (``"<robot>:<id>"``), matching its bindings; a single plan keeps its
         plan-local ids."""
+        plans = self._compiled_plans
+        if plans is None:
+            plans = self._describe_plans()
+            self._compiled_plans = plans
+        return plans
+
+    def _describe_plans(self):
+        """What :meth:`compiled_plans` answers, made once per registered controller (the step
+        reads it every control period)."""
         if self._groups:
             return tuple(
                 {
@@ -2158,7 +2176,7 @@ class LocalRuntimeSession:
             raise RuntimeError(
                 "local runtime has no controller; call Simulation.run() before running"
             )
-        dt = 1.0 / self._control_hz
+        dt = self._dt
         self._current_step = inputs.index
         self._defer_reset = inputs.reset is not None
         # Bound methods are created per attribute access: compare by equality.
@@ -2242,10 +2260,17 @@ class LocalRuntimeSession:
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
             readback=self.command_readback() if self._command_node_ids else {},
-            claimed_keys=sorted(
-                self._queried_keys | self._declared_user_input_key_codes
-            ),
+            claimed_keys=self._claimed_keys(),
         )
+
+    def _claimed_keys(self):
+        """The keys the page claims, sorted: made again only when a controller asked about a
+        new key or the declared ones were rebuilt (``_rebuild_declared_user_input_keys``)."""
+        declared = self._declared_user_input_key_codes
+        if (self._claimed is None or self._claimed[0] != len(self._queried_keys)
+                or self._claimed[1] is not declared):
+            self._claimed = (len(self._queried_keys), declared, sorted(self._queried_keys | declared))
+        return self._claimed[2]
 
     def _collect_declared_user_input_keys(self):
         """Collect the ``obs-user-input`` key codes of the registered plans.
