@@ -203,7 +203,8 @@ def test_unsupported_bindings_stay_with_fill_observation_in_order(model):
     try:
         supported = _make("obs-dof-pos", {"dim": 3}, 0)
         command = {"nodeId": "cmd", "type": "obs-commands",
-                   "data": {"dim": 3, "values": [0.0, 0.0, 0.0], "parameterNames": []},
+                   "data": {"dim": 3, "values": [0.0, 0.0, 0.0], "parameterNames": [],
+                            "commandMode": "keyboard"},  # a physical-input mode: fill_observation's
                    "processor": ObservationProcessor(), "qposOffset": 0, "qvelOffset": 0}
         command["processor"].init({"nodeId": "cmd", "dim": 3})
         tail = _make("obs-dof-vel", {"dim": 3}, 1)

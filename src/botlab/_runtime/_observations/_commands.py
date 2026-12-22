@@ -374,6 +374,9 @@ def _object_command_vector(raw, dim):
 
 
 _pose_velocity_state_by_node = {}
+#: The same state where the observation program keeps it (``botlab._runtime._observe``): node
+#: id -> its three floats (centerY, targetX, wasForwardActive), which a reset zeroes.
+_compiled_pose_states = {}
 
 # Discrete command injection (node id -> values): the headless counterpart of
 # the browser's CLI/AI command channel (``runtimeIoCommands``). Physical
@@ -412,8 +415,13 @@ def clear_pose_velocity_states(node_id=None):
     """
     if node_id is None:
         _pose_velocity_state_by_node.clear()
+        for state in _compiled_pose_states.values():
+            state[:] = 0.0
         return
     _pose_velocity_state_by_node.pop(node_id, None)
+    state = _compiled_pose_states.get(node_id)
+    if state is not None:
+        state[:] = 0.0
 
 
 def _pose_velocity_command_vector(config, node_id, output, context):
