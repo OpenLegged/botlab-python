@@ -399,6 +399,41 @@ def first_greater64(low, high):
     return -1
 
 
+@numba.njit("i8(f4[::1], f4[::1], f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def model_feed(source, place, state, state_place):
+    """Copy a model's input and its recurrent state into the session's buffers, refusing a value
+    that is not finite before anything is written: 0, ``1 +`` the index in the input, or
+    ``2 ** 32 +`` the index in the state."""
+    for k in range(source.size):
+        if not math.isfinite(source[k]):
+            return 1 + k
+    for k in range(state.size):
+        if not math.isfinite(state[k]):
+            return (1 << 32) + k
+    for k in range(source.size):
+        place[k] = source[k]
+    for k in range(state.size):
+        state_place[k] = state[k]
+    return 0
+
+
+@numba.njit("i8(f4[::1], f4[::1], f4[::1], f4[::1])", cache=True, error_model="numpy", nogil=True)
+def model_drain(output, place, state_output, state):
+    """Copy a model's output and its recurrent state out of the session's buffers, refusing a
+    value that is not finite before anything is written: as ``model_feed`` answers."""
+    for k in range(output.size):
+        if not math.isfinite(output[k]):
+            return 1 + k
+    for k in range(state_output.size):
+        if not math.isfinite(state_output[k]):
+            return (1 << 32) + k
+    for k in range(output.size):
+        place[k] = output[k]
+    for k in range(state_output.size):
+        state[k] = state_output[k]
+    return 0
+
+
 @numba.njit("void(f4[::1], f4[::1], f4[::1], f4[::1], f4[::1], f8[:,::1])",
             cache=True, error_model="numpy", nogil=True)
 def pd_frame(target, kps, kds, effort_min, effort_max, frame):

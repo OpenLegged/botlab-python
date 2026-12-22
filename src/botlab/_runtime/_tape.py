@@ -181,7 +181,8 @@ class _Tables:
         return self.reads[id(processor), slot][2]
 
     def keep_state(self, processor, *names):
-        """Counters live on the processor, where ``reset`` finds them. The loop borrows them per call."""
+        """Counters live on the processor, where ``reset`` finds them: the loop's state table is
+        bound to them (``TapeUnit.bind``), so both count in the same places."""
         offset = self.state_size
         self.state_size += len(names)
         self.borrowed.append((processor, names, offset))
@@ -683,6 +684,9 @@ class TapeUnit:
         self._state_base = self._state_range.start
         self._state = state[self._state_range]
         self._limits = [(reals[offset:offset + array.size], array) for offset, array in self._limits]
+        # The counters the kernel counts with are the processors' own from here on.
+        for processor, names, offset in self._borrowed:
+            processor._counters.bind(state[offset:offset + len(names)])
         # Read afresh every step (``_live``, (processor, slot, offset, length)) and copied in
         # one call per contiguous stretch (``_copies``); what the observation program writes
         # itself (``_fed``) is copied by no one.
@@ -780,11 +784,7 @@ class TapeUnit:
         time, index = (math.nan, math.nan) if frame is None else (float(frame.time), float(frame.index))
         begin, end = self._range
         while begin < end:
-            if self._borrowed:
-                self._save_state()
             stopped = self._run(self._code, begin, end, *self._tables, time, index)
-            if self._borrowed:
-                self._return_state()
             if stopped < 0:
                 break
             # The processor of this row's step decides: it raises, or computes what the loop would not.
@@ -805,23 +805,7 @@ class TapeUnit:
             return False
         return True
 
-    def _save_state(self):
-        for processor, names, offset in self._borrowed:
-            position = offset - self._state_base
-            for name in names:
-                self._state[position] = getattr(processor, name)
-                position += 1
 
-    def _return_state(self):
-        for processor, names, offset in self._borrowed:
-            position = offset - self._state_base
-            for name in names:
-                value = self._state[position]
-                setattr(processor, name, bool(value) if name in _FLAGS else int(value))
-                position += 1
-
-
-_FLAGS = ("_has_sample", "_primed")
 
 
 def _is_branching(item):

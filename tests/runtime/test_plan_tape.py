@@ -152,8 +152,8 @@ def test_a_rejected_node_raises_alone_and_later_state_stays(monkeypatch):
         errors = step_both(pair, index)
         assert errors[0] == errors[1] and (errors[0] is None) == np.isfinite(value)
         assert outputs(pair[0]) == outputs(pair[1])
-        states = [vars(executor.get_processor("history")) for executor in pair]
-        assert states[0]["_step_count"] == states[1]["_step_count"]
+        steps = [executor.get_processor("history")._step_count for executor in pair]
+        assert steps[0] == steps[1]  # the loop counts in the processor's own counter
 
 
 def test_plain_nodes_between_the_stretches_and_the_clock(monkeypatch):
@@ -375,3 +375,34 @@ def test_a_replaced_compute_on_a_loop_member_drops_the_hold_at_reset(monkeypatch
         np.testing.assert_array_equal(constant.output_buffers[0], [1.0, 2.0])
         fill_constant(reference)
         assert outputs(pair[0]) == outputs(pair[1])
+
+
+def test_the_loop_counts_in_the_processors_own_counters(monkeypatch):
+    """A history's counters are bound to the loop's state table: what the kernel counts is what
+    the processor's properties read, a reset zeroes both, and a plan built again without a reset
+    (the loop keeping what was counted) starts from where the processor was."""
+    nodes = [observation("x", 1), node("history", "proc-history", stackSize=2)]
+    compile_both(nodes, [edge("x", "history")], monkeypatch)
+    loop, reference = compile_both(nodes, [edge("x", "history")], monkeypatch)
+    history = loop.get_processor("history")
+    unit, = [item for item in loop._program if type(item) is _tape.TapeUnit]
+    assert unit._borrowed and history._counters.array.base is unit._state.base
+    for index in range(5):
+        for executor in (loop, reference):
+            executor.get_processor("x").output_buffers[0] = np.float32([index])
+            executor.step(None, None)
+        other = reference.get_processor("history")
+        assert history._step_count == other._step_count == index + 1
+        assert history._cursor == other._cursor and history._has_sample
+    # The plan is built again around the same processors: the counts carry over.
+    saved = loop._program
+    loop._build_program()
+    unit, = [item for item in loop._program if type(item) is _tape.TapeUnit]
+    assert loop._program is not saved and history._counters.array.base is unit._state.base
+    counted = (history._cursor, history._has_sample)
+    assert (history._step_count, history._has_sample) == (5, True)
+    loop.get_processor("x").output_buffers[0] = np.float32([9])
+    loop.step(None, None)
+    assert history._step_count == 6 and (history._cursor, history._has_sample) != counted
+    loop.reset()
+    assert (history._step_count, history._cursor, history._has_sample) == (0, 0, False)

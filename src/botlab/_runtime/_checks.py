@@ -27,6 +27,30 @@ def first_greater(dtype=np.float32):
     return greater
 
 
+def model_io():
+    """``(feed, drain)``: the compiled copies of a model's input into, and output out of, its
+    session's buffers, each refusing what is not finite before anything is written (0, ``1 +``
+    the index in the vector, or ``2 ** 32 +`` the index in the recurrent state)."""
+    kernel = _tape.kernel()
+    if kernel is not None:
+        return kernel.model_feed, kernel.model_drain
+
+    def copy(source, place, state, state_place):
+        bad = numpy_nonfinite(source)
+        if bad >= 0:
+            return 1 + bad
+        if state.size:
+            bad = numpy_nonfinite(state)
+            if bad >= 0:
+                return (1 << 32) + bad
+        place[:] = source
+        if state.size:
+            state_place[:] = state
+        return 0
+
+    return copy, copy
+
+
 def pd_frame():
     """A function ``(target, kps, kds, effort_min, effort_max, frame)`` copying five float32
     columns into a float64 ``(5, n)`` frame (compiled, else NumPy)."""

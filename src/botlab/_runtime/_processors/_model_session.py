@@ -177,6 +177,11 @@ class OnnxSessionPool:
             return self._session_factory(model_bytes, providers)
         return _default_session_factory(model_bytes, providers, config)
 
+    def peek(self, resource_id):
+        """The session loaded for ``resource_id``, or None: looked up, never loaded. What a node
+        asks every step to know whether the session it runs on is still the pool's."""
+        return self._sessions.get(resource_id)
+
     def session_info(self):
         """Snapshot at policy startup, never in the control loop."""
         return {key: _session_info(session) for key, session in self._sessions.items()}

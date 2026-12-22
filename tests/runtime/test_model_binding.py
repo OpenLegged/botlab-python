@@ -187,3 +187,53 @@ class CompiledCheckTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelCopiesTest(unittest.TestCase):
+    """The compiled copies in and out of a session's buffers refuse what is not finite before
+    writing anything, and the NumPy ones answer the same."""
+
+    def _copies(self):
+        kernel = _tape.kernel()
+        if kernel is None:
+            self.skipTest("Numba is not installed")
+        compiled = _checks.model_io()
+        original = _tape.kernel
+        _tape.kernel = lambda: None
+        try:
+            return compiled, _checks.model_io()
+        finally:
+            _tape.kernel = original
+
+    def test_feed_and_drain_refuse_nan_and_infinities_before_writing(self):
+        (feed, drain), (numpy_feed, numpy_drain) = self._copies()
+        untouched = np.full(3, 7.0, np.float32), np.full(2, 7.0, np.float32)
+        for value in NONFINITE:
+            for bad_input, expected in ((np.array([1.0, value, -0.0], np.float32), 2),
+                                        (np.array([value, 0.0, 1.0], np.float32), 1)):
+                for copy in (feed, numpy_feed, drain, numpy_drain):
+                    with self.subTest(value=value, copy=copy):
+                        place, state_place = untouched[0].copy(), untouched[1].copy()
+                        self.assertEqual(copy(bad_input, place, np.zeros(2, np.float32), state_place), expected)
+                        np.testing.assert_array_equal(place, untouched[0])  # nothing was written
+                        np.testing.assert_array_equal(state_place, untouched[1])
+            for bad_state in (np.array([value, 0.0], np.float32), np.array([0.0, value], np.float32)):
+                for copy in (feed, numpy_feed, drain, numpy_drain):
+                    with self.subTest(value=value, state=bad_state, copy=copy):
+                        place, state_place = untouched[0].copy(), untouched[1].copy()
+                        self.assertEqual(copy(np.ones(3, np.float32), place, bad_state, state_place),
+                                         (1 << 32) + int(np.flatnonzero(~np.isfinite(bad_state))[0]))
+                        np.testing.assert_array_equal(place, untouched[0])
+                        np.testing.assert_array_equal(state_place, untouched[1])
+
+    def test_feed_and_drain_copy_the_bits(self):
+        (feed, drain), (numpy_feed, numpy_drain) = self._copies()
+        source = np.array([1.0, -0.0, 3e38, -1e-40], np.float32)
+        state = np.array([-0.0, 2.5], np.float32)
+        for copy in (feed, numpy_feed, drain, numpy_drain):
+            place, state_place = np.zeros(4, np.float32), np.zeros(2, np.float32)
+            self.assertEqual(copy(source, place, state, state_place), 0)
+            np.testing.assert_array_equal(place.view(np.uint32), source.view(np.uint32))
+            np.testing.assert_array_equal(state_place.view(np.uint32), state.view(np.uint32))
+
+
