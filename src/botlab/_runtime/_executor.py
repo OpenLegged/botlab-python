@@ -371,27 +371,61 @@ def _read_inputs(step):
     return inputs
 
 
+def _run_entry(entry, frame):
+    """Run one ``(step, links, branches)`` entry of a schedule :func:`_bind_branches` bound:
+    the step, the branch its selector picks (and only that one), then the selection."""
+    step, links, branches = entry
+    if not branches:
+        _compute(step, _read_inputs(step), frame)
+        return
+    node_id, kind, selector, _links, inputs = step
+    for source, source_slot, target_slot in links:
+        inputs[target_slot] = source.output_buffers[source_slot]
+    try:
+        slot = selector.selected_slot(inputs)
+    except Exception as error:
+        raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+    if slot in branches:
+        branch, source, source_slot = branches[slot]
+        _compute(branch, _read_inputs(branch), frame)
+        inputs[slot] = source.output_buffers[source_slot]
+    try:
+        selector.compute_selected(inputs, slot)
+    except Exception as error:
+        raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+
+
 def _run_schedule(schedule, frame):
     """Run a schedule :func:`_bind_branches` bound."""
-    for step, links, branches in schedule:
-        if not branches:
-            _compute(step, _read_inputs(step), frame)
-            continue
-        node_id, kind, selector, _links, inputs = step
-        for source, source_slot, target_slot in links:
-            inputs[target_slot] = source.output_buffers[source_slot]
-        try:
-            slot = selector.selected_slot(inputs)
-        except Exception as error:
-            raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
-        if slot in branches:
-            branch, source, source_slot = branches[slot]
-            _compute(branch, _read_inputs(branch), frame)
-            inputs[slot] = source.output_buffers[source_slot]
-        try:
-            selector.compute_selected(inputs, slot)
-        except Exception as error:
-            raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+    for entry in schedule:
+        _run_entry(entry, frame)
+
+
+class _Branching:
+    """A selector that carries on-demand branches, as one item of the program.
+
+    The units never take it: Python runs it between them exactly as
+    :func:`_run_schedule` does (the branch the selector picks, and only that
+    one), so its errors and the branches' state are the schedule's own.
+    ``members`` lists the selector's step and the branches' steps as a unit
+    lists its nodes; ``sources`` are the processors read before it is done:
+    the selector's own inputs and every branch's.
+    """
+
+    def __init__(self, entry):
+        self.step, self.links, self.branches = entry
+        self.members = (self.step, *(branch for branch, _source, _slot in self.branches.values()))
+        self.sources = tuple(dict.fromkeys(
+            [source for source, _slot, _target in self.links]
+            + [source for branch in self.members[1:] for source, _slot, _target in branch[3]]
+        ))
+
+    def recheck(self):
+        """Nothing is lowered: a replaced ``compute`` runs at once, as on a plain step."""
+
+    def run(self, frame):
+        _run_entry((self.step, self.links, self.branches), frame)
+        return True
 
 
 def _trace_step(step, frame, execution_data):
@@ -464,6 +498,9 @@ class PlanExecutor:
         self._kernel_binding = KernelBinding(False, "plan not compiled yet", None)
         # The steps and grouped units the Python path runs when it is not tracing (or None).
         self._program = None
+        # What the program was built from: ``_steps`` with every on-demand branch
+        # left to the selector that carries it (a ``_Branching`` item).
+        self._items = ()
         self._id_to_index = {}
         self._observation_bindings = []
         # The obs-constant processors ``fill_observation`` holds a buffer for,
@@ -650,15 +687,43 @@ class PlanExecutor:
 
     def _build_program(self):
         """Prepare the Python path (not when a kernel runs the plan): the compiled loop where
-        Numba is installed, otherwise same-kind steps grouped with NumPy."""
+        Numba is installed, otherwise same-kind steps grouped with NumPy.
+
+        A plan with branches is built the same way from ``_program_items``: the
+        selectors stay with Python between the units, which never span one, so
+        a branch's inputs are complete before its selector and what reads the
+        selector comes after it, as in the schedule."""
         self._program = None
-        if self._kernel_plan is None and not self._has_branches:
-            self._program = _tape.build_program(self._steps, _run_plain_step)
+        if self._kernel_plan is None:
+            self._items = self._program_items()
+            self._program = _tape.build_program(self._items, _run_plain_step)
             if self._program is None:
-                self._program = _batch.build_program(self._steps)
+                self._program = _batch.build_program(self._items)
                 return
             # The compiled loop moved arrays that the descriptions guard by identity.
             self._descriptions = _describe_schedule(self._steps)
+
+    def _program_items(self):
+        """``_steps`` as the program runs them without a trace.
+
+        Without branches that is ``_steps`` itself. With branches, a step is
+        left out when a selector carries it (it runs when selected, from that
+        selector), and a selector with branches stands as a ``_Branching``
+        item where its step was."""
+        if not self._has_branches:
+            return self._steps
+        selectors, deferred = {}, set()
+        for entry in self._schedule:
+            if entry[2]:
+                selectors[id(entry[0][2])] = entry
+                deferred.update(id(branch[2]) for branch, _source, _slot in entry[2].values())
+        items = []
+        for step in self._steps:
+            if id(step[2]) in deferred:
+                continue
+            entry = selectors.get(id(step[2]))
+            items.append(_Branching(entry) if entry is not None else step)
+        return items
 
     def _hold_constants(self):
         """Mark every obs-constant node that ``fill_observation`` may fill once.
@@ -760,14 +825,19 @@ class PlanExecutor:
                 done.add(id(item[2]))
             else:
                 done.update(id(member[2]) for member in item.members)
-        for step in self._steps:
-            if id(step[2]) not in done:
-                _run_plain_step(step, frame)
+        for item in self._items:
+            if type(item) is tuple:
+                if id(item[2]) not in done:
+                    _run_plain_step(item, frame)
+            elif id(item.step[2]) not in done:
+                # The selector's branches ran with it, the selected one only.
+                _run_entry((item.step, item.links, item.branches), frame)
 
     @property
     def program_size(self):
         """``(nodes, calls)``: the nodes of the schedule and the steps and units
-        one control step runs on the Python path."""
+        one control step runs on the Python path (a selector with its branches
+        is one call)."""
         calls = len(self._steps) if self._program is None else len(self._program)
         return len(self._steps), calls
 
@@ -808,7 +878,7 @@ class PlanExecutor:
 
         saved = (self._steps, self._schedule, self._has_branches,
                  self._observation_bindings,
-                 self._kernel_plan, self._kernel_binding, self._program)
+                 self._kernel_plan, self._kernel_binding, self._program, self._items)
         self._program = None
         self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
         self._observation_bindings = [
@@ -822,7 +892,7 @@ class PlanExecutor:
         finally:
             (self._steps, self._schedule, self._has_branches,
              self._observation_bindings,
-             self._kernel_plan, self._kernel_binding, self._program) = saved
+             self._kernel_plan, self._kernel_binding, self._program, self._items) = saved
 
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.
@@ -898,6 +968,7 @@ class PlanExecutor:
         self._schedule = ()
         self._has_branches = False
         self._program = None
+        self._items = ()
         self._descriptions = ()
         self._kernel_binding = KernelBinding(False, "plan disposed", None)
         self._id_to_index = {}

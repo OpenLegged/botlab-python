@@ -576,7 +576,11 @@ _FLAGS = ("_has_sample", "_primed")
 
 
 def build_program(steps, run_step):
-    """The schedule as plain steps and :class:`TapeUnit` stretches, or ``None`` when there are none."""
+    """The schedule as plain steps and :class:`TapeUnit` stretches, or ``None`` when there are none.
+
+    An item that is not a step (a selector with its on-demand branches,
+    ``PlanExecutor._Branching``) is kept as it is: it runs by Python between the
+    stretches, which keeps a branch's inputs ahead of it and its readers after."""
     k = kernel() if ENABLED else None
     if k is None:
         return None
@@ -591,7 +595,7 @@ def build_program(steps, run_step):
         stretch.clear()
 
     for step in steps:
-        if _lower(k, trial, 0, step):
+        if type(step) is tuple and _lower(k, trial, 0, step):
             stretch.append(step)
         else:
             close()
