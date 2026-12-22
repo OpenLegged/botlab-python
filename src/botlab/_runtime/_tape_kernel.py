@@ -17,6 +17,10 @@ import numpy as np
     COPY, GATHER, SCALAR, AFFINE, VECTOR, COMPARE, LOGIC, WHERE, SELECT, CLOCK, MOTION, SPATIAL,
     HISTORY, DELAY, CLAMP, PD, ONE_HOT, RESIZE, REDUCE, RULE,
 ) = range(20)
+# Appended after the original instructions, so their numbers and ``run``'s signature stay stable.
+# Numba's cache locator stamps the hash of this whole source file, so adding or changing any
+# instruction, constant or inline helper here invalidates the cached machine code.
+DECIDE, GUARD, EMIT = range(20, 23)
 
 #: Columns of an instruction row. ``INTS``, ``REALS`` and ``STATE`` are offsets into the tables.
 OP, MEMBER, OUT, A, B, C, N, INTS, REALS, STATE = range(10)
@@ -373,7 +377,8 @@ def _rule(v, ints, at, reals, f, a):
 )
 def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index):
     """Run rows ``begin`` to ``end`` over the values ``v``. The first rejected row, or -1."""
-    for row in range(begin, end):
+    row = begin
+    while row < end:
         op, out, a, b, c, n = (code[row, OP], code[row, OUT], code[row, A], code[row, B],
                                code[row, C], code[row, N])
         i, f, s = code[row, INTS], code[row, REALS], code[row, STATE]
@@ -438,6 +443,31 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
                         break
             for k in range(n):
                 v[out + k] = v[source + k] if source >= 0 else 0.0
+        elif op == DECIDE:
+            mode = np.float64(v[a])
+            if math.isfinite(mode):
+                mode = np.trunc(mode)
+            chosen = ints[i + 1]
+            if mode == ints[i]:
+                chosen = -1
+            else:
+                for k in range(ints[i + 2]):
+                    if mode == ints[i + 3 + 2 * k]:
+                        chosen = ints[i + 4 + 2 * k]
+                        break
+            state[s] = chosen
+        elif op == GUARD:
+            if state[s] != a:
+                row = b
+                continue
+        elif op == EMIT:
+            source = state[s]
+            if source < 0:
+                for k in range(n):
+                    v[out + k] = 0.0
+            else:
+                for k in range(n):
+                    v[out + k] = v[source + k]
         elif op == CLOCK:
             x = frame_time if c else frame_index
             if not math.isfinite(x) or x < 0:
@@ -512,4 +542,5 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
                 return row
         elif not _reduce(v, c, out, a, n, ints[i]):
             return row
+        row += 1
     return -1

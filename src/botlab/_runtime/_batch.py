@@ -925,15 +925,22 @@ def build_program(steps):
     tuples in execution order. Plain steps stay in their order; each unit runs
     right after the last of its inputs is ready. ``None`` means nothing was
     worth grouping.
+
+    An item that is not a step (a selector with its on-demand branches,
+    ``PlanExecutor._Branching``: ``step`` is its own step, ``sources`` every
+    processor it reads, the branches' inputs included) is kept as it is and
+    runs in Python like a plain step, after the units that feed it.
     """
     if not ENABLED:
         return None
     count = len(steps)
-    index_of = {id(step[2]): index for index, step in enumerate(steps)}
+    index_of = {
+        id(step[2] if type(step) is tuple else step.step[2]): index for index, step in enumerate(steps)
+    }
     sources = []
     for step in steps:
         row = []
-        for source, _slot, _target in step[3]:
+        for source in ([link[0] for link in step[3]] if type(step) is tuple else step.sources):
             position = index_of.get(id(source))
             if position is None:
                 return None
@@ -948,6 +955,8 @@ def build_program(steps):
 
     groups = {}
     for index, step in enumerate(steps):
+        if type(step) is not tuple:
+            continue
         for factory in _FACTORIES:
             signature = factory.signature(step)
             if signature is not None:
