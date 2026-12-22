@@ -397,9 +397,10 @@ class SessionRecordingTest(unittest.TestCase):
         session.registerPolicyController(PLAN)
         with mock.patch("sys.stderr"):
             session.run(2)
-        # Without a report nothing records I/O: the only observer of the pool
-        # is the per-step inference timer, and a duck-typed node gets none.
-        self.assertEqual(models.inference_observers, [session._record_inference_time])
+        # Without a report nothing records I/O: the pool is only told the time of each
+        # run (a listener without the arrays), and a duck-typed node gets nothing.
+        self.assertEqual(models.inference_observers, [])
+        self.assertEqual(models.inference_timings, [session._record_inference_elapsed])
         self.assertIsNone(session._executor.get_processor("actor").inference_observer)
         self.assertEqual((session._step_inference_calls, session._step_inference_ns), (0, 0))
         self.assertEqual(session.steps_completed, 2)
@@ -428,10 +429,12 @@ class SessionRecordingTest(unittest.TestCase):
         record_inference.assert_not_called()
         record_action.assert_not_called()
         self.assertEqual((report._models, report._actions, report._robot_actions), ({}, [], {}))
-        # I/O recording is not hooked; the existing timer and the user's
-        # observer are, in that order, on the pool and on the node.
+        # I/O recording is not hooked; the existing timer and the user's observer are, in
+        # that order, on the node (a duck-typed caller: observers only); the pool takes the
+        # time through the listener and the user's observer.
         timer_and_user = [session._record_inference_time, user]
-        self.assertEqual(models.inference_observers, timer_and_user)
+        self.assertEqual(models.inference_observers, [user])
+        self.assertEqual(models.inference_timings, [session._record_inference_elapsed])
         self.assertEqual(session._executor.get_processor("actor").inference_observers, timer_and_user)
         # The monitoring of a default run is untouched: one timed inference
         # per step, seen by the user's observer.
@@ -461,7 +464,8 @@ class SessionRecordingTest(unittest.TestCase):
         expected = [session._record_inference, session._record_inference_time, user]
         actor = session._executor.get_processor("actor")
         self.assertEqual(actor.inference_observers, expected)
-        self.assertEqual(models.inference_observers, expected)
+        self.assertEqual(models.inference_observers, [session._record_inference, user])
+        self.assertEqual(models.inference_timings, [session._record_inference_elapsed])
         outputs = [session.step_native(index) for index in range(4)]
         # One inference per step, timed; the recorder's copy is not an inference.
         self.assertEqual([output.calls for output in outputs], [1] * 4)

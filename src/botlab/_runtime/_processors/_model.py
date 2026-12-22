@@ -28,7 +28,7 @@ import time
 
 import numpy as np
 
-from .._checks import nonfinite
+from .._checks import checker, nonfinite, numpy_nonfinite
 from ._model_session import _io_metadata, _normalized_provider, shared_session_pool
 from ._model_spec import (
     _coerce_number,
@@ -109,12 +109,6 @@ class _RuntimeState:
         self._binding = None
 
 
-def _nonfinite_any(values):
-    """NumPy's check over an array of any layout: a strided output (a native NHWC tensor)."""
-    bad = np.flatnonzero(~np.isfinite(values))
-    return int(bad[0]) if bad.size else -1
-
-
 class _Binding:
     """One model call over the buffers the session hands out at ``bind(shapes)``.
 
@@ -129,7 +123,7 @@ class _Binding:
     __slots__ = (
         "bound", "resource_id", "input_name", "output_name", "input_size", "output_size",
         "input", "input_view", "input_shape", "states", "feeds", "output", "output_view",
-        "output_check", "nonfinite",
+        "output_check", "nonfinite", "results",
     )
 
     def __init__(self, processor, runtime, recurrent_states, constant_inputs, input_size):
@@ -174,15 +168,10 @@ class _Binding:
         def view(array):
             return array.reshape(-1) if array.flags.c_contiguous else None
 
-        def checker(array):
-            # The compiled check reads a contiguous float32 array; anything else is NumPy's.
-            return self.nonfinite if array.dtype == _FLOAT32_DTYPE and view(array) is not None \
-                else _nonfinite_any
-
         self.input_view, self.input_shape = inputs[self.input_name], input_shape
         self.input = view(self.input_view)
         self.output_view, self.output = outputs[self.output_name], view(outputs[self.output_name])
-        self.output_check = checker(self.output_view)
+        self.output_check = checker(self.output_view) if self.output is not None else numpy_nonfinite
         self.states = []
         for state in recurrent_states:
             source, target = inputs[state.input_name], outputs[state.output_name]
@@ -193,11 +182,18 @@ class _Binding:
                     f'"{state.input_name}" has {state.buffer.size}'
                 )
             flat = view(target)
-            self.states.append((state, view(source), source, flat, target, checker(target)))
+            self.states.append((state, view(source), source, flat, target,
+                                checker(target) if flat is not None else numpy_nonfinite))
         for tensor in constant_inputs:
             value = inputs[tensor.input_name]
             (view(value) if view(value) is not None else value)[...] = tensor.buffer.reshape(value.shape)
         self.feeds = [(name, inputs[name]) for name in shapes]
+        #: Every output to check after a run, then to copy out: (name, flat view, view, check).
+        self.results = [(self.output_name, self.output, self.output_view, self.output_check)]
+        self.results += [
+            (state.output_name, flat, target, check)
+            for state, _source, _source_view, flat, target, check in self.states
+        ]
 
 
 
@@ -221,6 +217,9 @@ class InferenceObservable:
     """The observers of one ONNX caller (a ``model-onnx`` node or the
     ``Model.predict`` pool), told about every successful run.
 
+    A listener added with :meth:`add_inference_timing` is told only the wall time of each
+    run; an observer added with :meth:`add_inference_observer` gets the arrays as well.
+
     An observer is called as ``observer(node_id, resource_id, feeds, outputs,
     elapsed_ns)``: the node's id (``None`` for ``Model.predict``), the resource
     id, the exact input and output arrays and the wall time of the run alone.
@@ -243,6 +242,18 @@ class InferenceObservable:
     def inference_observer(self, observer):
         self.inference_observers = [] if observer is None else [observer]
 
+    #: Timing listeners; the class default is empty, so a subclass of its own design starts
+    #: with none and still has the attribute.
+    inference_timings = ()
+
+    def add_inference_timing(self, listener):
+        """Be told of every run without its arrays: ``listener(node_id, resource_id,
+        elapsed_ns)`` after each one. A step's inference count and time need nothing else, and
+        the arrays are not copied for such a listener."""
+        if not callable(listener):
+            raise TypeError("[botlab] an inference timing listener must be callable")
+        self.inference_timings = [*self.inference_timings, listener]
+
     def _notify_inference(self, node_id, resource_id, feeds, outputs, elapsed_ns):
         for observe in tuple(self.inference_observers):
             observe(node_id, resource_id, feeds, outputs, elapsed_ns)
@@ -260,6 +271,7 @@ class ModelProcessor(InferenceObservable):
         self.output_buffers = [np.zeros(0, dtype=_FLOAT32_DTYPE)]
         self._pool = session_pool if session_pool is not None else shared_session_pool()
         self.inference_observers = []
+        self.inference_timings = []
         self._node_id = ""
         self._resource_id = ""
         self._model_path = ""
@@ -1009,17 +1021,15 @@ class ModelProcessor(InferenceObservable):
             else:
                 source[:] = state.buffer
         bound = binding.bound
-        observers = self.inference_observers
-        if observers:
-            # Time the run alone, after gating and control decimation: only a
-            # successful ONNX call is an inference.
-            started = time.perf_counter_ns()
+        timings, observers = self.inference_timings, self.inference_observers
+        # Time the run alone, after gating, control decimation and the checks: only a
+        # successful model call is an inference.
+        started = time.perf_counter_ns() if (timings or observers) else None
         bound.run()
-        results = [(binding.output_name, binding.output, binding.output_view, binding.output_check)]
-        results += [
-            (state.output_name, target, target_view, check_fn)
-            for state, _source, _source_view, target, target_view, check_fn in binding.states
-        ]
+        elapsed = time.perf_counter_ns() - started if started is not None else 0
+        for listen in timings:
+            listen(node, resource, elapsed)
+        results = binding.results
         for name, flat, view, check_fn in results:
             bad = check_fn(flat if flat is not None else view)
             if bad >= 0:
@@ -1034,7 +1044,7 @@ class ModelProcessor(InferenceObservable):
                 {name: value.copy() for name, value in binding.feeds},
                 {name: (view if flat is None else flat).reshape(view.shape).copy()
                  for name, flat, view, _check in results},
-                time.perf_counter_ns() - started,
+                elapsed,
             )
         if binding.output is None:
             np.copyto(output_buffer, binding.output_view.reshape(-1))

@@ -678,10 +678,13 @@ class TapeUnit:
         self._held_buffers = None
 
     def _intact(self):
+        """Settled once per compile and reset (``recheck``): whether a member replaced its
+        ``compute`` and whether its class still has the one the rows were lowered from."""
         if not self._checked:
-            self._replaced = any(_overridden(member[2]) for member in self.members)
+            self._replaced = (any(_overridden(member[2]) for member in self.members)
+                              or not all(map(_original, self._classes)))
             self._checked = True
-        return not self._replaced and all(map(_original, self._classes))
+        return not self._replaced
 
     def run(self, frame):
         """Compute every member. ``False``, with nothing done, when the executor has to do it."""

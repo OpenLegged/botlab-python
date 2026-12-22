@@ -29,6 +29,9 @@ from .._host import (
     physics_steps_per_control_tick,
 )
 from ..sdk._runtime_types import Frame
+from ._checks import numpy_nonfinite
+from ._command_input import reset_input_state, set_input_snapshot
+from ._observations import clear_pose_velocity_states
 from ._physics_ctrl import (
     compose_scoped_actions,
     controller_action,
@@ -36,7 +39,7 @@ from ._physics_ctrl import (
     sensor_snapshot,
     single_pd_payload,
 )
-from ._processors._model import InferenceObservable
+from ._processors._model import InferenceObservable, ModelProcessor
 
 _DISPLAY_POLL_SECONDS = 0.005
 _STATS_INTERVAL_SECONDS = 1.0
@@ -165,12 +168,16 @@ class PooledModelRuntime(InferenceObservable):
         self._pool = pool
         self._path_resolver = path_resolver
         self.inference_observers = []
+        self.inference_timings = []
+        #: ``(session, dims)`` -> the session's binding for that shape: a model asked for the
+        #: same shape again runs on the buffers it bound the first time.
+        self._bound = {}
 
     async def predict(self, resource_id, values):
         import botlab_host
         import numpy as np
 
-        from ._checks import nonfinite
+        from ._checks import checker
         from ._processors._model import input_tensor_dims_from_metadata
 
         source = botlab_host.resourceSource(resource_id)
@@ -187,9 +194,22 @@ class PooledModelRuntime(InferenceObservable):
         dims = input_tensor_dims_from_metadata(
             metadata, f'input "{primary.name}"', int(array.size)
         )
-        bound = session.bind({primary.name: tuple(dims)})
-        check = nonfinite()
+        key = (session, tuple(dims))
+        binding = self._bound.get(key)
+        if binding is None:
+            bound = session.bind({primary.name: tuple(dims)})
+            ports, checks, tensors = session.get_outputs(), [], []
+            for port in ports:
+                value = bound.outputs[port.name]
+                # Each check reads its own tensor: the compiled one a contiguous float32
+                # array, NumPy's anything else (an integer or float64 output, a strided view).
+                flat = value.reshape(-1) if value.flags.c_contiguous else None
+                checks.append(checker(flat) if flat is not None else numpy_nonfinite)
+                tensors.append((port.name, value, flat))
+            self._bound[key] = binding = (bound, checks, tensors)
+        bound, checks, tensors = binding
         buffer = bound.inputs[primary.name]
+        check = checker(array)
         bad = check(array)
         if bad >= 0:
             raise ValueError(
@@ -197,26 +217,27 @@ class PooledModelRuntime(InferenceObservable):
                 f"finite at index {bad}"
             )
         buffer[...] = array.reshape(buffer.shape)
-        observers = self.inference_observers
-        started = time.perf_counter_ns() if observers else 0
+        timings, observers = self.inference_timings, self.inference_observers
+        started = time.perf_counter_ns() if (timings or observers) else None
         bound.run()
-        ports = session.get_outputs()
-        outputs = [bound.outputs[port.name] for port in ports]
-        for port, value in zip(ports, outputs):
-            bad = check(value.reshape(-1))
+        elapsed = time.perf_counter_ns() - started if started is not None else 0
+        for listen in timings:
+            listen(None, resource_id, elapsed)
+        for (name, value, flat), check in zip(tensors, checks):
+            bad = check(flat if flat is not None else value)
             if bad >= 0:
                 raise ValueError(
-                    f'[Model.predict] resource "{resource_id}" output "{port.name}" is not '
+                    f'[Model.predict] resource "{resource_id}" output "{name}" is not '
                     f"finite at index {bad}"
                 )
         if observers:
             # Copies: an observer may keep the arrays, and the buffers are written again.
             self._notify_inference(
                 None, resource_id, {primary.name: buffer.copy()},
-                {port.name: value.copy() for port, value in zip(ports, outputs)},
-                time.perf_counter_ns() - started,
+                {name: value.copy() for name, value, _flat in tensors},
+                elapsed,
             )
-        return np.asarray(outputs[0], dtype=np.float32).ravel().tolist()
+        return np.asarray(tensors[0][1], dtype=np.float32).ravel().tolist()
 
 
 def _marks_filled(method, binding):
@@ -364,6 +385,9 @@ class LocalRuntimeSession:
         )
 
     def _record_inference_time(self, node_id, resource_id, feeds, outputs, elapsed_ns):
+        self._record_inference_elapsed(node_id, resource_id, elapsed_ns)
+
+    def _record_inference_elapsed(self, node_id, resource_id, elapsed_ns):
         self._step_inference_calls += 1
         self._step_inference_ns = elapsed_ns
 
@@ -398,7 +422,11 @@ class LocalRuntimeSession:
             return
         if self._report is not None and self._report.records_io:
             target.add_inference_observer(recorder)
-        target.add_inference_observer(self._record_inference_time)
+        if isinstance(target, (ModelProcessor, PooledModelRuntime)):
+            # The step's count and time need no arrays, so none are copied for them.
+            target.add_inference_timing(self._record_inference_elapsed)
+        else:
+            target.add_inference_observer(self._record_inference_time)
         for observer in self._inference_observers:
             target.add_inference_observer(observer)
 
@@ -2125,9 +2153,6 @@ class LocalRuntimeSession:
 
     def _evaluate(self, inputs):
         """Run the controller once against a snapshot; rebuild once on reset."""
-        from ._command_input import reset_input_state, set_input_snapshot
-        from ._observations import clear_pose_velocity_states
-
         plans = self.compiled_plans()
         if not plans and not self.has_custom_controller:
             raise RuntimeError(

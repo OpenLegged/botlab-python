@@ -1928,3 +1928,84 @@ class ImuSensorsNodeRobotTest(unittest.TestCase):
         # Without a reference the plan's robot decides, as before.
         self.assertIs(self.captured("g1"), True)
         self.assertIs(self.captured("robot"), False)
+
+
+class PooledModelBindingTest(unittest.TestCase):
+    """``Model.predict`` binds once per shape and reads every output type."""
+
+    def tearDown(self):
+        botlab_host.project_state().reset()
+
+    def _runtime(self, session):
+        botlab_host.project_state().reset("/project")
+        botlab_host.declareResource("model", "actor", "models/actor.onnx", None, None, {})
+
+        class Pool:
+            def get(self, resource_id, path):
+                return session
+
+        return _host_runtime.PooledModelRuntime(pool=Pool())
+
+    def test_predict_binds_once_per_shape(self):
+        class Input:
+            name, shape = "input", [1, 2]
+
+        class Bound:
+            inputs = {"input": np.zeros((1, 2), np.float32)}
+            outputs = {"output": np.zeros((1, 2), np.float32)}
+            runs = 0
+
+            def run(self):
+                self.outputs["output"][...] = self.inputs["input"] * 2
+                Bound.runs += 1
+
+        class Session:
+            binds = 0
+
+            def get_inputs(self):
+                return [Input()]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="output")]
+
+            def bind(self, shapes):
+                Session.binds += 1
+                return Bound()
+
+        runtime = self._runtime(Session())
+        for _ in range(3):
+            self.assertEqual(asyncio.run(runtime.predict("actor", [1.0, 2.0])), [2.0, 4.0])
+        self.assertEqual((Session.binds, Bound.runs), (1, 3))
+
+    def test_predict_reads_an_integer_output_without_the_float32_check(self):
+        class Input:
+            name, shape = "input", [1, 2]
+
+        class Bound:
+            inputs = {"input": np.zeros((1, 2), np.float32)}
+            outputs = {"code": np.zeros((1, 2), np.int64), "hidden": np.zeros((1, 2), np.float64)}
+
+            def run(self):
+                self.outputs["code"][...] = self.inputs["input"].astype(np.int64) + 1
+                self.outputs["hidden"][...] = self.inputs["input"]
+
+        bound = Bound()
+
+        class Session:
+            def get_inputs(self):
+                return [Input()]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="code"), SimpleNamespace(name="hidden")]
+
+            def bind(self, shapes):
+                return bound
+
+        runtime = self._runtime(Session())
+        self.assertEqual(asyncio.run(runtime.predict("actor", [1.0, 2.0])), [2.0, 3.0])
+        bound.outputs["code"][0, 1] = 2 ** 40  # an integer past float32: still finite, kept as it is
+        self.assertEqual(asyncio.run(runtime.predict("actor", [1.0, 2.0])), [2.0, 3.0])
+        bound.outputs["hidden"][0, 0] = np.nan
+        with self.assertRaises(ValueError) as ctx:
+            asyncio.run(runtime.predict("actor", [1.0, 2.0]))
+        self.assertIn('output "hidden" is not finite at index 0', str(ctx.exception))
