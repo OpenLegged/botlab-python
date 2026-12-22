@@ -20,6 +20,7 @@ Numba is optional (``botlab-python[fast]``). Without it ``_batch`` groups the no
 import logging
 import math
 import os
+from copy import copy
 from functools import partial
 from operator import is_not
 
@@ -169,12 +170,14 @@ class _Tables:
         self.state_size += 1
         return offset
 
-    def bind(self):
+    def bind(self, undo=None):
         """Allocate everything and move the adopted arrays: ``(code, ints, reals, table, values, state)``."""
         values = np.zeros(self.size, dtype=np.float32)
         for holder, name, array, offset in self._adopted:
             view = values[offset:offset + array.size]
             view[:] = array
+            if undo is not None:
+                undo(holder, name, array, view)
             if isinstance(holder, list):
                 holder[name] = view
             else:
@@ -669,6 +672,16 @@ class TapeUnit:
             self._held = [(processor, slot) for processor, slot, *_ in self._held]
             self._held_buffers = None  # nothing copied in yet
 
+    def without_observations(self, needed):
+        """Share the compiled tables when only passive, unlinked sources disappear."""
+        unit = copy(self)
+        unit.members = [m for m in self.members if id(m[2]) in needed]
+        if not unit.members:
+            return None
+        unit.recheck()
+        unit.drop_holds()
+        return unit
+
     def recheck(self):
         """Look for a replaced ``compute`` again at the next step (after compiling and every reset)."""
         self._checked = False
@@ -751,7 +764,7 @@ def _is_branching(item):
     return type(item) is not tuple and hasattr(item, "branches") and hasattr(item, "step")
 
 
-def build_program(steps, run_step):
+def build_program(steps, run_step, undo=None):
     """The schedule as plain steps and :class:`TapeUnit` stretches, or ``None`` when there are none.
 
     A selector with its on-demand branches (``PlanExecutor._Branching``) is lowered into the
@@ -790,7 +803,7 @@ def build_program(steps, run_step):
     units = [item for item in program if type(item) is TapeUnit]
     if not units:
         return None
-    tables = t.bind()
+    tables = t.bind(undo)
     for unit in units:
         unit.bind(k.run, *tables)
     return program

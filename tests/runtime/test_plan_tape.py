@@ -4,6 +4,8 @@ Each case compiles one graph twice, with the loop and node by node, and compares
 buffer as raw bytes after every step.
 """
 
+from operator import is_
+
 import numpy as np
 import pytest
 
@@ -198,6 +200,108 @@ def test_descriptions_hold_after_the_loop_took_the_arrays():
     steps = executor.description.steps
     assert len(steps) == len(nodes)
     assert all(step.unsupported is None and step.still_described() for step in steps)
+
+
+@pytest.mark.parametrize("name", ["history", "delay", "pd", "pd-gains"])
+def test_nested_reductions_restore_the_enclosing_buffers_and_keep_state(monkeypatch, name):
+    kind, widths, data = CASES[name]
+    nodes, edges = graph(kind, widths, **data)
+    # Removing a also drops a computation (rebuild). Removing only b
+    # inside it must reuse the enclosing tables, even on exceptional exit.
+    nodes.extend([observation("a", 1), observation("b", 1),
+                  node("ma", "proc-math", operation="affine", scale=1.0, offset=0.0)])
+    edges.append(edge("a", "ma"))
+    pair = compile_both(nodes, edges, monkeypatch)
+    loop, reference = pair
+    op = loop.get_processor("op")
+    metrics = [loop.get_processor(key) for key in ("copy", "ma", "b")]
+    rng = np.random.default_rng(9)
+
+    def bindings():
+        state = (op._ring,) if name in ("history", "delay") else (op._target_dof_pos,)
+        if name == "pd-gains":
+            state += (op._controller._kps, op._controller._kds)
+        return (loop._program, op.output_buffers[0], *state)
+
+    def advance(index):
+        assert any(isinstance(item, _tape.TapeUnit) for item in loop._program)
+        assert all(step.still_described() for step in loop.description.steps if step.unsupported is None)
+        for slot, width in enumerate(widths):
+            sample = rng.random(width).astype(np.float32)
+            for executor in pair:
+                executor.get_processor(f"x{slot}").output_buffers[0][:] = sample
+        assert step_both(pair, index) == [None, None]
+        assert outputs(loop) == outputs(reference)
+
+    whole = bindings()
+    advance(0)
+    with loop.available_metrics({"a"}, metrics) as outer:
+        assert id(metrics[1]) not in outer and id(metrics[2]) in outer
+        enclosing = bindings()
+        assert enclosing[1] is not whole[1]
+        advance(1)
+        with pytest.raises(RuntimeError, match="sample rejected"):
+            # Request the original set again. The outer context has already dropped a.
+            with loop.available_metrics({"b"}, metrics) as inner:
+                assert inner == outer - {id(metrics[2])}
+                assert all(map(is_, enclosing[1:], bindings()[1:]))
+                assert {step.node_id for step in loop.description.steps}.isdisjoint({"a", "b"})
+                advance(2)
+                raise RuntimeError("sample rejected")
+        assert all(map(is_, enclosing, bindings()))
+        assert outputs(loop) == outputs(reference)
+        advance(3)
+    assert all(map(is_, whole, bindings()))
+    assert outputs(loop) == outputs(reference)
+    advance(4)
+
+
+def test_a_failed_rebuild_restores_the_compiled_buffers(monkeypatch):
+    kind, widths, data = CASES["history"]
+    nodes, edges = graph(kind, widths, **data)
+    # Dropping this computation requires a new schedule and new buffer views.
+    nodes.extend([observation("spare", 1), node("discard", "proc-math", operation="add", value=1.0)])
+    edges.append(edge("spare", "discard"))
+    pair = compile_both(nodes, edges, monkeypatch)
+    loop, reference = pair
+    op = loop.get_processor("op")
+    program, output, ring = loop._program, op.output_buffers[0], op._ring
+    assert step_both(pair, 0) == [None, None]
+
+    def fail_bind(*args):
+        # At this point the reduced tables already own the processor's arrays.
+        assert op.output_buffers[0] is not output and op._ring is not ring
+        raise RuntimeError("bind failed")
+
+    monkeypatch.setattr(_tape.TapeUnit, "bind", fail_bind)
+    with pytest.raises(RuntimeError, match="bind failed"):
+        with loop.available_metrics({"spare"}, [loop.get_processor("copy")]):
+            pytest.fail("incomplete schedule was made active")
+    assert loop._program is program and op.output_buffers[0] is output and op._ring is ring
+    assert all(step.still_described() for step in loop.description.steps if step.unsupported is None)
+    for executor in pair:
+        executor.get_processor("x0").output_buffers[0].fill(0.5)
+    assert step_both(pair, 1) == [None, None]
+    assert outputs(loop) == outputs(reference)
+
+
+def test_pruning_a_passive_observation_shares_the_motion_table(monkeypatch):
+    kind, widths, data = CASES["motion-joint_position-linear-True"]
+    nodes, edges = graph(kind, widths, **data)
+    nodes.insert(0, observation("spare", 1))
+    pair = compile_both(nodes, edges, monkeypatch)
+    loop = pair[0]
+    original = next(u for u in loop._program if type(u) is _tape.TapeUnit)
+    assert original._tables[2].size > 0
+    monkeypatch.setattr(_tape, "build_program", lambda *args: pytest.fail("recompiled motion table"))
+    with loop.available_metrics({"spare"}, [loop.get_processor("copy")]):
+        reduced = next(u for u in loop._program if type(u) is _tape.TapeUnit)
+        assert reduced._tables is original._tables
+        assert all(step[0] != "spare" for step in reduced.members)
+        assert step_both(pair, 0) == [None, None]
+        assert outputs(loop) == outputs(pair[1])
+    assert step_both(pair, 1) == [None, None]
+    assert outputs(loop) == outputs(pair[1])
 
 
 def test_a_host_can_keep_the_loop_from_loading(monkeypatch):
