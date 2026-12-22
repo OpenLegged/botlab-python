@@ -250,47 +250,67 @@ def _write_command_mapping(output, mapping, label):
     output[int(index)] = value
 
 
-def _command_key_list(raw, label):
-    """``commandKeyList``: every mapping key normalizes like a binding key."""
+def _command_key_list(raw, mapping, field):
+    """``commandKeyList``: every mapping key normalizes like a binding key.
+
+    ``raw`` is a declaration, so the normalized codes are remembered by what
+    it says (``mapping`` / ``field`` name it in errors, see
+    ``_command_key_codes``); an invalid key still fails the step that first
+    reads it, with the same message."""
     if raw is None or raw == "":
         return ()
     if isinstance(raw, str):
-        keys = [part for part in re.split(r"[\s,]+", raw) if part]
+        keys = raw
     elif isinstance(raw, (list, tuple)):
-        keys = [str(value).strip() for value in raw if str(value).strip()]
+        keys = tuple(str(value).strip() for value in raw if str(value).strip())
     else:
-        raise _error("mujocoObservations", f"{label} must be a string or string array")
-    return _command_key_codes(tuple(keys), label)
+        raise _error(
+            "mujocoObservations",
+            f"commandMappings[{mapping}].{field} must be a string or string array",
+        )
+    return _command_key_codes(keys, mapping, field)
 
 
 @lru_cache(maxsize=1024)
-def _command_key_codes(keys, label):
-    """The mappings are read every control step and their key names do not change."""
+def _command_key_codes(keys, mapping, field):
+    """The mappings are read every control step and their key names do not
+    change: ``keys`` is remembered as declared, a space / comma separated
+    string or a tuple of names. ``mapping`` is the mapping's place in
+    ``commandMappings`` and ``field`` the gate it declares (``keys`` /
+    ``anyKeys``): together they name it in errors,
+    ``commandMappings[<mapping>].<field>[<index>]``."""
     from .._command_input import normalize_command_key_code
 
+    if isinstance(keys, str):
+        keys = [part for part in re.split(r"[\s,]+", keys) if part]
     return tuple(
-        normalize_command_key_code(key, f"{label}[{index}]") for index, key in enumerate(keys)
+        normalize_command_key_code(key, f"commandMappings[{mapping}].{field}[{index}]")
+        for index, key in enumerate(keys)
     )
 
 
-def _local_command_mapping_active(mapping, label):
-    """``commandMappingActive`` against the forwarded key / gamepad snapshot."""
-    from .._command_input import gamepad_button_pressed, pressed_keys
+def _local_command_mapping_active(mapping, index, pressed):
+    """``commandMappingActive`` against the forwarded key / gamepad snapshot.
 
-    all_keys = _command_key_list(_first_present(mapping, ("keys", "allKeys")), f"{label}.keys")
+    ``index`` is the mapping's place in ``commandMappings`` (it names the
+    mapping in errors) and ``pressed`` the pressed-key set, read once per
+    mapped vector: nothing samples the page's input while its mappings are
+    checked. A gamepad button trigger reads the pad snapshot itself."""
+    all_keys = _command_key_list(_first_present(mapping, ("keys", "allKeys")), index, "keys")
     any_keys = _command_key_list(
-        _first_present(mapping, ("key", "anyKey", "anyKeys")),
-        f"{label}.anyKeys",
+        _first_present(mapping, ("key", "anyKey", "anyKeys")), index, "anyKeys"
     )
-    pressed = pressed_keys()
     if all_keys and not all(key in pressed for key in all_keys):
         return False
     if any_keys and not any(key in pressed for key in any_keys):
         return False
     # 手柄按钮触发器（gamepad.yaml 的 mappings）：与键盘和弦同一张映射表。
     button = mapping.get("button")
-    if isinstance(button, str) and button and not gamepad_button_pressed(button):
-        return False
+    if isinstance(button, str) and button:
+        from .._command_input import gamepad_button_pressed
+
+        if not gamepad_button_pressed(button):
+            return False
     return True
 
 
@@ -308,12 +328,15 @@ def _mapped_command_vector(config, output, context, node_id=None):
     if not isinstance(raw_mappings, (list, tuple)):
         raise _error("mujocoObservations", "commandMappings must be an array")
 
+    from .._command_input import pressed_keys
+
+    pressed = pressed_keys()
     for i, mapping in enumerate(raw_mappings):
-        label = f"commandMappings[{i}]"
         if not isinstance(mapping, dict):
-            raise _error("mujocoObservations", f"{label} must be an object")
-        if not _local_command_mapping_active(mapping, label):
+            raise _error("mujocoObservations", f"commandMappings[{i}] must be an object")
+        if not _local_command_mapping_active(mapping, i, pressed):
             continue
+        label = f"commandMappings[{i}]"
         ranges = [
             *_parse_root_x_ranges(
                 _first_present(mapping, ("rootXRange", "rootRange")), f"{label}.rootXRange"

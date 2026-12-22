@@ -9,6 +9,11 @@ The order of the schedule does not change and the results are the processors' ow
 processor would reject an input, the loop stops before that node and the processor itself runs,
 so the error, and the state left behind, are its own as well.
 
+A unit reads its inputs from the processors' current buffers at every step, into one block. The
+one exception is a constant the plan holds (``PlanExecutor._hold_constants``: nothing downstream
+writes into it, so ``fill_observation`` leaves its buffer in place): its part of the block is
+written only when the buffer object changes.
+
 Numba is optional (``botlab-python[fast]``). Without it ``_batch`` groups the nodes with NumPy.
 """
 
@@ -16,6 +21,7 @@ import logging
 import math
 import os
 from functools import partial
+from operator import is_not
 
 import numpy as np
 
@@ -87,15 +93,21 @@ class _Tables:
         self.start_unit()
 
     def start_unit(self, members=()):
-        """Give the outputs this unit reads from nodes outside the loop one block of ``values``."""
+        """Give the outputs this unit reads from nodes outside the loop one block of ``values``.
+
+        A held constant (``ObservationProcessor._constant_hold``: filled once until a
+        reset or a replay's ``set_data``) comes after every other read, so that
+        ``run`` copies the rest in without touching its part of the block."""
         inside = {id(member[2]) for member in members if type(member[2]) is not ObservationProcessor}
         self.reads = {}  # (id(processor), slot) -> (processor, slot, offset, length)
-        for member in members:
-            for processor, slot, _ in member[3]:
-                key = (id(processor), slot)
-                if key not in self.reads and id(processor) not in inside and id(processor) not in self._outputs:
-                    length = len(processor.output_buffers[slot])
-                    self.reads[key] = (processor, slot, self._reserve(length), length)
+        for held in (False, True):
+            for member in members:
+                for processor, slot, _ in member[3]:
+                    key = (id(processor), slot)
+                    if (key not in self.reads and id(processor) not in inside
+                            and id(processor) not in self._outputs and _is_held(processor) == held):
+                        length = len(processor.output_buffers[slot])
+                        self.reads[key] = (processor, slot, self._reserve(length), length)
         self.live = []  # (offset in reals, the array to copy there before every call)
         self.borrowed = []  # (processor, attribute names), in the order of the state table
 
@@ -449,6 +461,10 @@ def _is_signal(buffer):
     return type(buffer) is np.ndarray and buffer.dtype == _FLOAT32 and buffer.ndim == 1 and buffer.size > 0
 
 
+def _is_held(processor):
+    return getattr(processor, "_constant_hold", False)
+
+
 class TapeUnit:
     """A stretch of consecutive nodes run by one call of the compiled loop."""
 
@@ -461,7 +477,11 @@ class TapeUnit:
             if not _lower(k, t, number, member):
                 raise RuntimeError(f"[botlab] node {member[0]!r} changed while its plan was compiled")
         self._range = (begin, len(t.rows))
-        self._reads, self._limits, self._borrowed = list(t.reads.values()), t.live, t.borrowed
+        reads = list(t.reads.values())
+        # Held constants keep one buffer; everything else is read afresh every step.
+        self._held = [read for read in reads if _is_held(read[0])]
+        self._live = [read for read in reads if not _is_held(read[0])]
+        self._limits, self._borrowed = t.live, t.borrowed
         size = sum(len(names) for _, names in self._borrowed)
         self._state = slice(t.state_size - size, t.state_size)
         self._classes = {type(member[2]) for member in members}
@@ -472,15 +492,25 @@ class TapeUnit:
         self._run, self._code, self._tables = run, code, tables
         self._state = state[self._state]
         self._limits = [(reals[offset:offset + array.size], array) for offset, array in self._limits]
-        if self._reads:
-            first, last = self._reads[0], self._reads[-1]
+        # Each part of the block is contiguous: ``start_unit`` reserves the held reads last.
+        if self._live:
+            first, last = self._live[0], self._live[-1]
             self._block = values[first[2]:last[2] + last[3]]
-            self._lengths = [length for *_, length in self._reads]
-            self._reads = [(processor, slot) for processor, slot, *_ in self._reads]
+            self._lengths = [length for *_, length in self._live]
+            self._live = [(processor, slot) for processor, slot, *_ in self._live]
+        if self._held:
+            first, last = self._held[0], self._held[-1]
+            self._held_block = values[first[2]:last[2] + last[3]]
+            self._held = [(processor, slot) for processor, slot, *_ in self._held]
+            self._held_buffers = None  # nothing copied in yet
 
     def recheck(self):
         """Look for a replaced ``compute`` again at the next step (after compiling and every reset)."""
         self._checked = False
+
+    def drop_holds(self):
+        """The executor stopped holding these constants: copy them in again at the next run."""
+        self._held_buffers = None
 
     def _intact(self):
         if not self._checked:
@@ -492,14 +522,18 @@ class TapeUnit:
         """Compute every member. ``False``, with nothing done, when the executor has to do it."""
         if not self._intact():
             return False
-        if self._reads:
-            buffers = [processor.output_buffers[slot] for processor, slot in self._reads]
-            if list(map(len, buffers)) != self._lengths:
+        if self._live:
+            buffers = [processor.output_buffers[slot] for processor, slot in self._live]
+            if list(map(len, buffers)) != self._lengths or not self._copy_in(buffers, self._block):
                 return False
-            try:
-                np.concatenate(buffers, out=self._block, casting="no")
-            except (TypeError, ValueError):  # Not one-dimensional float32: the processors decide.
-                return False
+        if self._held:
+            buffers = [processor.output_buffers[slot] for processor, slot in self._held]
+            # A held constant keeps its buffer until a reset or a replay's set_data
+            # hands it another: only then is its part of the block written again.
+            if self._held_buffers is None or any(map(is_not, buffers, self._held_buffers)):
+                if not self._copy_in(buffers, self._held_block):
+                    return False
+                self._held_buffers = buffers
         for view, limits in self._limits:
             view[:] = limits
         time, index = (math.nan, math.nan) if frame is None else (float(frame.time), float(frame.index))
@@ -516,6 +550,14 @@ class TapeUnit:
             number = self._code[stopped, 1]
             self._run_step(self.members[number], frame)
             begin = self._first_row_after(number)
+        return True
+
+    @staticmethod
+    def _copy_in(buffers, block):
+        try:
+            np.concatenate(buffers, out=block, casting="no")
+        except (TypeError, ValueError):  # Not one-dimensional float32: the processors decide.
+            return False
         return True
 
     def _return_state(self):

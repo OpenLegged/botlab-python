@@ -11,6 +11,7 @@ pytest.importorskip("numba")
 
 from botlab._runtime import _batch, _tape
 from botlab._runtime._executor import PlanExecutor
+from botlab._runtime._observations import fill_observation
 from botlab._runtime._processors import build_registry
 from tests.runtime.test_plan_batching import (
     edge,
@@ -204,3 +205,172 @@ def test_a_host_can_keep_the_loop_from_loading(monkeypatch):
     monkeypatch.setattr(_tape, "_kernel", None)
     monkeypatch.setenv("BOTLAB_COMPILED_LOOP", "0")
     assert _tape.kernel() is None
+
+
+HELD_GRAPH = (
+    [node("k", "obs-constant", values=[1.0, 2.0], dim=2), observation("x", 2),
+     node("add", "proc-vector-math", operation="add"),
+     node("copy", "proc-math", operation="affine", scale=1.0, offset=0.0),
+     node("drop", "out-scope")],
+    [edge("k", "add"), edge("x", "add", 0, 1), edge("add", "copy"), edge("k", "drop")],
+)
+
+
+def replace_writing(processor, value):
+    """A ``compute`` set on the instance that writes into its input, then computes."""
+    original = processor.compute
+
+    def compute(inputs):
+        inputs[0].fill(value)
+        original(inputs)
+
+    processor.compute = compute
+
+
+def reading_unit(executor):
+    """The loop unit that reads the constant: where the executor's topological order
+    puts the plain ``drop`` step decides how the stretch is cut, never which
+    unit reads ``k`` and ``x`` from outside."""
+    return next(
+        item for item in executor._program
+        if type(item) is _tape.TapeUnit and any(processor is executor.get_processor("k")
+                                                for processor, _slot in item._held)
+    )
+
+
+def fill_constant(executor):
+    binding = next(b for b in executor.observation_bindings if b["type"] == "obs-constant")
+    fill_observation(binding, {})
+
+
+@pytest.fixture
+def concatenations(monkeypatch):
+    """How many times anything concatenated in the test: the loop's input copies."""
+    copies = []
+    concatenate = np.concatenate
+
+    def counting(*args, **kwargs):
+        copies.append(1)
+        return concatenate(*args, **kwargs)
+
+    monkeypatch.setattr(np, "concatenate", counting)
+    return copies
+
+
+def test_a_held_constant_is_copied_into_the_loop_once_per_buffer(monkeypatch, concatenations):
+    """The executor holds a constant nothing downstream writes into (``test_constant_hold``):
+    the loop copies it into its block when its buffer object changes, and only then."""
+    pair = compile_both(*HELD_GRAPH, monkeypatch)
+    loop, reference = pair
+    unit = reading_unit(loop)
+    constant = loop.get_processor("k")
+    assert constant._constant_hold
+    assert unit._held == [(constant, 0)] and unit._live == [(loop.get_processor("x"), 0)]
+    for executor in pair:
+        fill_constant(executor)
+    for index in range(4):
+        for executor in pair:
+            executor.get_processor("x").output_buffers[0] = np.float32([index, -index])
+        del concatenations[:]
+        assert step_both(pair, index) == [None, None]
+        # The first step copies the constant in with the live input; after that the
+        # live input alone: the constant still is the buffer copied in before.
+        assert len(concatenations) == (2 if index == 0 else 1)
+        assert outputs(pair[0]) == outputs(pair[1])
+    seen = unit._held_buffers
+    # A driver replaces the buffer with its own sample: copied in again that step.
+    for executor in pair:
+        executor.get_processor("k").output_buffers[0] = np.float32([9.0, -4.0])
+    del concatenations[:]
+    assert step_both(pair, 4) == [None, None]
+    assert len(concatenations) == 2 and unit._held_buffers is not seen
+    np.testing.assert_array_equal(loop.get_processor("add").output_buffers[0], [12.0, -7.0])  # [9, -4] + x [3, -3]
+    assert outputs(pair[0]) == outputs(pair[1])
+    del concatenations[:]
+    step_both(pair, 5)
+    assert len(concatenations) == 1
+    # The next fill restores the declaration into another buffer, then a reset
+    # does the same: one more copy each, the same bits as the processors.
+    for index in (6, 7):
+        for executor in pair:
+            if index == 7:
+                executor.reset()
+            fill_constant(executor)
+        del concatenations[:]
+        assert step_both(pair, index) == [None, None]
+        assert len(concatenations) == 2
+        assert outputs(pair[0]) == outputs(pair[1])
+
+
+def test_a_replaced_compute_on_a_plain_reader_drops_the_hold_at_once(monkeypatch):
+    """A step runs a plain reader's replacement as soon as it is set: the executor
+    stops holding the constant at that step, and the loop reads every buffer again."""
+    pair = compile_both(*HELD_GRAPH, monkeypatch)
+    loop, reference = pair
+    unit = reading_unit(loop)
+    constant = loop.get_processor("k")
+    assert loop._held_watched == (loop.get_processor("drop"),)  # the members of the loop are not watched
+    for executor in pair:
+        fill_constant(executor)
+    assert step_both(pair, 0) == [None, None]
+    first = constant.output_buffers[0]
+    for executor in pair:
+        replace_writing(executor.get_processor("drop"), -1.0)
+    fill_constant(loop)
+    assert constant.output_buffers[0] is first  # nothing has looked yet
+    assert step_both(pair, 1) == [None, None]
+    assert loop._held is None and not constant._constant_hold
+    assert unit._held_buffers == [first]  # copied in again that step, before the sink wrote
+    assert outputs(pair[0]) == outputs(pair[1])
+    np.testing.assert_array_equal(constant.output_buffers[0], [-1.0, -1.0])  # as ever after such a step
+    for index in range(2, 5):
+        for executor in pair:
+            executor.get_processor("x").output_buffers[0] = np.float32([index, 1.0])
+            fill_constant(executor)
+        before = unit._held_buffers
+        assert step_both(pair, index) == [None, None]
+        assert unit._held_buffers is not before  # a fresh copy at every fill, each read
+        assert outputs(pair[0]) == outputs(pair[1])
+
+
+def test_a_replaced_compute_on_a_loop_member_drops_the_hold_at_reset(monkeypatch):
+    """The loop keeps to its rows until the next reset (``test_a_replaced_compute_is_honoured``
+    is the batch counterpart): until then the replaced ``compute`` touches nothing, and
+    the reset, from which the plain steps run it, drops the hold first."""
+    pair = compile_both(*HELD_GRAPH, monkeypatch)
+    loop, reference = pair
+    constant = loop.get_processor("k")
+    for executor in pair:
+        fill_constant(executor)
+    assert step_both(pair, 0) == [None, None]
+    for executor in pair:
+        replace_writing(executor.get_processor("add"), 8.0)
+    for index in (1, 2):
+        for executor in pair:
+            fill_constant(executor)
+        assert step_both(pair, index) == [None, None]
+    # The loop kept to its rows; the reference ran the replacement, which wrote
+    # into the copy that step's fill had handed out before adding it.
+    np.testing.assert_array_equal(loop.get_processor("add").output_buffers[0], [1.0, 2.0])
+    np.testing.assert_array_equal(reference.get_processor("add").output_buffers[0], [8.0, 8.0])
+    assert loop._held == [constant] and constant._constant_hold
+    np.testing.assert_array_equal(constant.output_buffers[0], [1.0, 2.0])  # nothing wrote into it
+    for executor in pair:
+        executor.reset()
+    assert loop._held is None and not constant._constant_hold
+    for index in (3, 4, 5):
+        for executor in pair:
+            fill_constant(executor)
+        buffers = [constant.output_buffers[0]]
+        assert step_both(pair, index) == [None, None]
+        # From the reset on the loop hands over to the steps (``recheck``), so the
+        # replacement runs and writes into that step's copy...
+        np.testing.assert_array_equal(constant.output_buffers[0], [8.0, 8.0])
+        assert reading_unit(loop)._held_buffers is None  # ... and the loop is not used again
+        # ... and every fill is a fresh copy again.
+        fill_constant(loop)
+        buffers.append(constant.output_buffers[0])
+        assert len(set(map(id, buffers))) == 2
+        np.testing.assert_array_equal(constant.output_buffers[0], [1.0, 2.0])
+        fill_constant(reference)
+        assert outputs(pair[0]) == outputs(pair[1])

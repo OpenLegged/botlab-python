@@ -42,12 +42,36 @@ from dataclasses import replace
 
 from .._compat import zip
 from . import _batch, _tape
+from ._observations import SET_DATA, SET_OUTPUT_DATA, ObservationProcessor
 from ._plan_description import (
     PLAN_DESCRIPTION_VERSION,
     PlanDescription,
     PlanLink,
     describe_step,
 )
+from ._processors._math import (
+    PhaseClockProcessor,
+    SignalFilterProcessor,
+    SignalNoiseProcessor,
+)
+from ._processors._model import ModelProcessor
+from ._processors._modes import ModeSwitchProcessor, StateMachineProcessor
+from ._processors._motion_reference import MotionReferenceProcessor
+from ._processors._output import (
+    ActionHookProcessor,
+    ActionProcessor,
+    ControlMergeProcessor,
+    ScopeProcessor,
+)
+from ._processors._parts import (
+    DemuxProcessor,
+    OneHotIndexProcessor,
+    RerouteProcessor,
+    SignalLabelProcessor,
+)
+from ._processors._policy_input import PolicyInputProcessor
+from ._processors._python import PythonComputationProcessor
+from ._processors._signal_sampling import SampleHoldProcessor, SignalDropoutProcessor
 
 SIGNAL_SEND_NODE_TYPE = "proc-signal-send"
 SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
@@ -55,6 +79,26 @@ SIGNAL_RECEIVE_NODE_TYPE = "proc-signal-receive"
 SINK_NODE_TYPES = frozenset({"out-mujoco", "out-scope", "out-logger"})
 
 _PORT_PATTERN = "^(?P<direction>{direction})-(?P<slot>\\d+)$"
+
+# Readers that never write into a buffer they read: the classes the compiled loop
+# lowers (``_tape._LOWERINGS``: pure functions of their inputs into buffers of
+# their own) and the other built-ins audited the same way. A constant every reader
+# of which is one of these is held by ``fill_observation`` after its first fill.
+_READONLY_READERS = frozenset((
+    *_tape._LOWERINGS,
+    PhaseClockProcessor, SignalFilterProcessor, SignalNoiseProcessor,
+    ModeSwitchProcessor, StateMachineProcessor,
+    MotionReferenceProcessor, ActionProcessor, ControlMergeProcessor, ScopeProcessor,
+    DemuxProcessor, OneHotIndexProcessor, SampleHoldProcessor, SignalDropoutProcessor,
+    PolicyInputProcessor,
+))
+# Built-ins that hand an input buffer to code this package does not vouch for:
+# the project's ``compute()`` or action hook, or a model session's feeds with the
+# observers'. A constant one of these reads is copied again at every fill.
+_PROJECT_READERS = frozenset((PythonComputationProcessor, ActionHookProcessor, ModelProcessor))
+# Whose output is their input: the readers of these read the very same buffer.
+_PASS_THROUGH_READERS = (RerouteProcessor, SignalLabelProcessor)
+_COMPUTE = {cls: cls.compute for cls in (*_READONLY_READERS, *_PASS_THROUGH_READERS)}
 
 
 def slot_from_port_id(port, direction):
@@ -396,6 +440,11 @@ def _run_plain_step(step, frame):
         raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
 
 
+def _own_compute(processor):
+    """The processor still runs the ``compute`` of its class (not one set on it)."""
+    return "compute" not in vars(processor)
+
+
 class PlanExecutor:
     """Compiles a plan once and executes it across control steps."""
 
@@ -417,6 +466,11 @@ class PlanExecutor:
         self._program = None
         self._id_to_index = {}
         self._observation_bindings = []
+        # The obs-constant processors ``fill_observation`` holds a buffer for,
+        # the readers that made it safe, their classes and the readers whose
+        # replaced ``compute`` would run at once (``step`` looks at those);
+        # None holds nothing.
+        self._held = self._held_readers = self._held_classes = self._held_watched = None
 
     @property
     def observation_bindings(self):
@@ -581,7 +635,9 @@ class PlanExecutor:
             self._observed_node_ids = frozenset(observed_node_ids)
             self._descriptions = _describe_schedule(self._steps)
             self._bind_kernel()
+            self._hold_constants()
             self._build_program()
+            self._watch_held_readers()
         except Exception:
             try:
                 self.dispose()
@@ -603,6 +659,93 @@ class PlanExecutor:
                 return
             # The compiled loop moved arrays that the descriptions guard by identity.
             self._descriptions = _describe_schedule(self._steps)
+
+    def _hold_constants(self):
+        """Mark every obs-constant node that ``fill_observation`` may fill once.
+
+        That is safe when every reader of the node's buffer leaves it alone: a
+        built-in of ``_READONLY_READERS`` running the ``compute`` of its class,
+        directly or through the pass-through nodes whose output is their input.
+        A ``compute()`` node, an action hook, a class of the project's own or a
+        replaced ``compute`` keeps the constant on a fresh copy at every fill.
+
+        Which nodes read which is settled here, at compile. A reader's
+        ``compute`` can still be replaced while the plan runs: ``step`` and
+        ``reset`` look for that and drop the holds. Belongs to this executor;
+        lives until it is disposed.
+        """
+        self._held = self._held_readers = self._held_classes = self._held_watched = None
+        readers = {}
+        for _node_id, _kind, processor, links, _inputs in self._steps:
+            for source, _slot, _target in links:
+                readers.setdefault(id(source), []).append(processor)
+        held, checked, classes = [], set(), set()
+        for _node_id, kind, processor, _links, _inputs in self._steps:
+            if (kind != "obs-constant" or type(processor) is not ObservationProcessor
+                    or "set_data" in vars(processor) or "set_output_data" in vars(processor)):
+                continue
+            frontier, seen, safe = [processor], {id(processor)}, True
+            while safe and frontier:
+                for reader in readers.get(id(frontier.pop()), ()):
+                    cls = type(reader)
+                    if not _own_compute(reader):
+                        safe = False
+                    elif cls in _PASS_THROUGH_READERS or cls in _READONLY_READERS:
+                        checked.add(reader)
+                        classes.add(cls)
+                        if cls in _PASS_THROUGH_READERS and id(reader) not in seen:
+                            seen.add(id(reader))
+                            frontier.append(reader)
+                    else:
+                        safe = False
+            if safe:
+                processor._constant_hold = True
+                held.append(processor)
+        if held:
+            self._held, self._held_readers, self._held_classes = held, checked, classes
+
+    def _watch_held_readers(self):
+        """The held readers ``step`` looks at for a replaced ``compute`` every step.
+
+        A plain step or a NumPy unit runs a replacement as soon as it is set.
+        The compiled loop keeps to its rows until the next reset, and ``reset``
+        looks at every reader again: its members need no look per step.
+        """
+        lowered = {
+            id(member[2])
+            for item in self._program or ()
+            if type(item) is _tape.TapeUnit
+            for member in item.members
+        }
+        self._held_watched = (
+            tuple(reader for reader in self._held_readers if id(reader) not in lowered)
+            if self._held_readers else ()
+        )
+
+    def _holds_intact(self):
+        """Whether the held constants can stay held: every reader class still has
+        the ``compute`` that was audited, every reader a replacement on which
+        would run now still its own (inside ``available_metrics`` the loop is
+        off and that is every reader), and the observation accessors the
+        originals (a fill goes through them whenever it does copy)."""
+        watched = self._held_readers if self._program is None else self._held_watched
+        return (
+            all(_COMPUTE[cls] is vars(cls).get("compute") for cls in self._held_classes)
+            and all(map(_own_compute, watched))
+            and ObservationProcessor.set_data is SET_DATA
+            and ObservationProcessor.set_output_data is SET_OUTPUT_DATA
+        )
+
+    def _drop_holds(self):
+        """A reader changed its ``compute``: back to a fresh copy at every fill,
+        from the next one; the loop copies the buffers in again from now on."""
+        for processor in self._held:
+            processor._constant_hold = False
+            processor._constant_buffer = None
+        self._held = self._held_readers = self._held_classes = self._held_watched = None
+        for item in self._program or ():
+            if type(item) is _tape.TapeUnit:
+                item.drop_holds()
 
     def _run_rest(self, program, position, frame):
         """Run what ``program[position:]`` has not done, node by node in schedule order.
@@ -688,6 +831,8 @@ class PlanExecutor:
         the TS engine only exposes it through computeAsync; here it is an
         explicit channel for the same processors (e.g. proc-clock).
         """
+        if self._held_readers is not None and not self._holds_intact():
+            self._drop_holds()
         if self._kernel_plan is not None:
             return self._kernel_plan.run(frame, execution_data)
         program = self._program
@@ -718,6 +863,17 @@ class PlanExecutor:
         for item in self._program or ():
             if type(item) is not tuple:
                 item.recheck()
+        # The loop runs a member's replaced ``compute`` from now on: every reader
+        # is looked at again. So is a held constant whose accessors were replaced
+        # on the instance: it is filled through them again, like one that never held.
+        if self._held and (
+            not all(map(_own_compute, self._held_readers))
+            or any(
+                "set_data" in vars(processor) or "set_output_data" in vars(processor)
+                for processor in self._held
+            )
+        ):
+            self._drop_holds()
 
     def dispose(self):
         errors = []
@@ -746,6 +902,7 @@ class PlanExecutor:
         self._kernel_binding = KernelBinding(False, "plan disposed", None)
         self._id_to_index = {}
         self._observation_bindings = []
+        self._held = self._held_readers = self._held_classes = self._held_watched = None
 
         if len(errors) == 1:
             raise errors[0]
