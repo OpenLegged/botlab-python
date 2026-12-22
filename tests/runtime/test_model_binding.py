@@ -138,26 +138,26 @@ class BoundInferenceTest(TestModelProcessorFakes):
         class Strided(_FakeSession):
             def bind(self, shapes):
                 bound = super().bind(shapes)
-                transposed = np.zeros((2, 1), np.float32).T  # (1, 2), not contiguous
-                bound.inputs["obs"], bound.outputs["out"] = transposed, np.zeros((2, 1), np.float32).T
+                transposed = np.zeros((2, 2), np.float32).T  # (2, 2), not contiguous
+                bound.inputs["obs"], bound.outputs["out"] = transposed, np.zeros((2, 2), np.float32).T
                 return bound
 
         def twice(names, feeds):
-            return [feeds["obs"].reshape(1, 2) * 2.0]
+            return [feeds["obs"] * 2.0]
 
         session = Strided(
-            inputs=[_FakeNodeArg("obs", [1, 2])], outputs=[_FakeNodeArg("out", [1, 2])],
+            inputs=[_FakeNodeArg("obs", [2, 2])], outputs=[_FakeNodeArg("out", [2, 2])],
             output_fn=twice,
         )
-        processor = self.init_processor(session, [2])
-        processor.compute([np.ones(2, np.float32)])
+        processor = self.init_processor(session, [4])
+        processor.compute([np.arange(4, dtype=np.float32)])
         self.assertIsNone(processor.binding.input)
         self.assertIsNone(processor.binding.output)
-        np.testing.assert_array_equal(processor.output_buffers[0], [2.0, 2.0])
-        session._output_fn = lambda names, feeds: [np.array([[np.nan, 1.0]], np.float32)]
+        np.testing.assert_array_equal(processor.output_buffers[0], [0.0, 2.0, 4.0, 6.0])
+        session._output_fn = lambda names, feeds: [np.array([[1.0, np.nan], [np.inf, -np.inf]], np.float32)]
         with self.assertRaises(ValueError) as ctx:
-            processor.compute([np.ones(2, np.float32)])
-        self.assertIn('output "out" is not finite at index 0', str(ctx.exception))
+            processor.compute([np.ones(4, np.float32)])
+        self.assertIn('output "out" is not finite at index 1', str(ctx.exception))
 
 
 class CompiledCheckTest(unittest.TestCase):
