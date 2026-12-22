@@ -403,6 +403,48 @@ class SpatialMathProcessorTest(unittest.TestCase):
             atol=1e-6,
         )
 
+    def test_one_batch_matches_the_array_path(self):
+        rng = np.random.default_rng(5)
+        for operation in (
+            "relative_position", "relative_quaternion", "quat_to_tangent_normal",
+            "quat_multiply", "quat_rotate", "quat_rotate_inverse",
+        ):
+            widths = [width for _, width, _ in _math._SPATIAL_SPECS[operation][1]]
+            for _ in range(200):
+                values = [rng.normal(size=width).astype(np.float32) for width in widths]
+                with self.subTest(operation=operation):
+                    # Two equal batches take the array path.
+                    twice = self.run_operation(
+                        operation, [2 * width for width in widths],
+                        *(np.tile(value, 2) for value in values),
+                    )
+                    one = self.run_operation(operation, widths, *values)
+                    np.testing.assert_array_equal(np.tile(one, 2), twice)
+
+    def test_one_batch_keeps_the_input_errors(self):
+        for quaternion, message in (
+            ((0, 0, 0, 0), "must not contain a zero quaternion"),
+            ((math.nan, 0, 0, 0), "must contain finite numbers"),
+        ):
+            for operation, dims, extra in (
+                ("quat_multiply", [4, 4], [(1, 0, 0, 0)]),
+                ("quat_rotate", [4, 3], [(1, 0, 0)]),
+                ("quat_to_tangent_normal", [4], []),
+            ):
+                with self.subTest(operation=operation, message=message):
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.run_operation(operation, dims, quaternion, *extra)
+
+    def test_batched_matrices_match_each_quaternion(self):
+        rng = np.random.default_rng(6)
+        rows = rng.normal(size=(3, 4)).astype(np.float32)
+        for operation in ("quat_to_matrix", "quat_to_rotation6d", "quat_to_tangent_normal"):
+            with self.subTest(operation=operation):
+                np.testing.assert_array_equal(
+                    self.run_operation(operation, [12], rows.ravel()),
+                    np.concatenate([self.run_operation(operation, [4], row) for row in rows]),
+                )
+
     def test_singleton_batch_broadcast(self):
         np.testing.assert_allclose(
             self.run_operation(

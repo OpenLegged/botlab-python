@@ -125,18 +125,22 @@ def _lcg_uniforms(state, count):
 
 def _quat_rotate(quaternion, norm_squared, vectors, inverse):
     """Rotate (batch, 3) vectors by wxyz quaternions; tolerates non-unit input."""
-    w = quaternion[:, 0]
-    x, y, z = quaternion[:, 1], quaternion[:, 2], quaternion[:, 3]
+    w, x, y, z = quaternion.T
     if inverse:
         x, y, z = -x, -y, -z
-    axis = np.stack([x, y, z], axis=1)
-    tangent = 2.0 * np.cross(axis, vectors)
-    return vectors + (w[:, None] * tangent + np.cross(axis, tangent)) / norm_squared[:, None]
+    vx, vy, vz = vectors.T
+    # Two cross products, by component: np.cross spends more on its axes than
+    # on a batch this small.
+    tx, ty, tz = 2.0 * (y * vz - z * vy), 2.0 * (z * vx - x * vz), 2.0 * (x * vy - y * vx)
+    rx = vx + (w * tx + (y * tz - z * ty)) / norm_squared
+    ry = vy + (w * ty + (z * tx - x * tz)) / norm_squared
+    rz = vz + (w * tz + (x * ty - y * tx)) / norm_squared
+    return np.stack([rx, ry, rz], axis=1)
 
 
 def _quat_matrix(quaternion, norm_squared):
     """Row-major (batch, 3, 3) rotation matrices; scales by 2 / normSquared."""
-    scale = (2.0 / norm_squared)[:, None]
+    scale = 2.0 / norm_squared
     w, x, y, z = quaternion[:, 0], quaternion[:, 1], quaternion[:, 2], quaternion[:, 3]
     xx, yy, zz = x * x * scale, y * y * scale, z * z * scale
     xy, xz, yz = x * y * scale, x * z * scale, y * z * scale

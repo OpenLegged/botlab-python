@@ -12,6 +12,12 @@ the explicit error shapes. Differences are deliberate and documented:
   dispose?) exactly like INodeProcessor;
 - stdlib only: buffers are opaque to the scheduler (processors own numpy).
 
+Branches nobody selected are not computed: a stateless processor marked
+``on_demand`` whose every reader is a data input of a selector (a processor
+with ``selected_slot`` and ``compute_selected``) runs only when that selector picks it. A project that
+samples ten motions and selects one pays for one. Observed nodes and
+``execution_data`` traces still see every node computed.
+
 The schedule is bound once at compile: every step keeps its processor and the
 ``(source processor, source slot, target slot)`` links to read inputs from.
 A processor may replace its output buffers, so each step still reads the
@@ -261,6 +267,102 @@ class KernelBinding:
         return f"<KernelBinding {state} reason={self.reason!r}>"
 
 
+def _bind_branches(steps, observed_node_ids):
+    """Bind ``steps`` to the schedule Python runs without a trace.
+
+    Returns ``(step, links, branches)`` entries in execution order. A
+    ``passive`` processor (its ``compute`` does nothing) has none. An
+    on-demand step is left out too: its selector carries it in ``branches``,
+    by input slot, as ``(step, source, source slot)``, and ``links`` are the
+    inputs read whichever slot is selected."""
+    readers = {}
+    for _node_id, _kind, processor, links, _inputs in steps:
+        for source, _source_slot, target_slot in links:
+            readers.setdefault(id(source), []).append((processor, target_slot))
+
+    deferred = {}
+    for step in steps:
+        node_id, _kind, processor, _links, _inputs = step
+        reads = readers.get(id(processor))
+        if (reads and node_id not in observed_node_ids
+                and getattr(processor, "on_demand", False)
+                and all(slot in getattr(reader, "selectable_slots", ()) for reader, slot in reads)):
+            deferred[id(processor)] = step
+
+    schedule = []
+    for step in steps:
+        _node_id, _kind, processor, links, inputs = step
+        if id(processor) in deferred or getattr(processor, "passive", False):
+            continue
+        branches = {}
+        for source, source_slot, target_slot in links:
+            if id(source) in deferred:
+                # Connected and of the right size, whether or not it has run.
+                inputs[target_slot] = source.output_buffers[source_slot]
+                branches[target_slot] = (deferred[id(source)], source, source_slot)
+        schedule.append(
+            (step, tuple(link for link in links if id(link[0]) not in deferred), branches),
+        )
+    return tuple(schedule)
+
+
+def _compute(step, inputs, frame):
+    node_id, kind, processor, _links, _inputs = step
+    try:
+        if frame is not None and getattr(processor, "uses_frame", False):
+            processor.compute(inputs, frame)
+        else:
+            processor.compute(inputs)
+    except Exception as error:
+        raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+
+
+def _read_inputs(step):
+    """One step's current source buffers, by input slot."""
+    _node_id, _kind, _processor, links, inputs = step
+    if not links:
+        return []
+    for source, source_slot, target_slot in links:
+        inputs[target_slot] = source.output_buffers[source_slot]
+    return inputs
+
+
+def _run_schedule(schedule, frame):
+    """Run a schedule :func:`_bind_branches` bound."""
+    for step, links, branches in schedule:
+        if not branches:
+            _compute(step, _read_inputs(step), frame)
+            continue
+        node_id, kind, selector, _links, inputs = step
+        for source, source_slot, target_slot in links:
+            inputs[target_slot] = source.output_buffers[source_slot]
+        try:
+            slot = selector.selected_slot(inputs)
+        except Exception as error:
+            raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+        if slot in branches:
+            branch, source, source_slot = branches[slot]
+            _compute(branch, _read_inputs(branch), frame)
+            inputs[slot] = source.output_buffers[source_slot]
+        try:
+            selector.compute_selected(inputs, slot)
+        except Exception as error:
+            raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+
+
+def _trace_step(step, frame, execution_data):
+    """Compute one step and record its inputs and outputs."""
+    node_id, _kind, processor, links, _inputs = step
+    inputs = _read_inputs(step)
+    for _source, _source_slot, target_slot in links:
+        execution_data[f"{node_id}_in-{target_slot}"] = inputs[target_slot]
+        if target_slot == 0:
+            execution_data[f"{node_id}_in"] = inputs[0]
+    _compute(step, inputs, frame)
+    for slot, output in enumerate(processor.output_buffers):
+        execution_data[_output_execution_key(node_id, slot)] = output
+
+
 def _describe_schedule(steps):
     """Describe ``(node_id, kind, processor, links, inputs)`` steps, links
     pointing at the description of the step they read from."""
@@ -303,6 +405,10 @@ class PlanExecutor:
         # ``(node_id, kind, processor, links, inputs)`` in execution order;
         # ``links`` are ``(source processor, source slot, target slot)``.
         self._steps = ()
+        # What Python runs of ``_steps``, as :func:`_bind_branches` bound it.
+        self._schedule = ()
+        self._has_branches = False
+        self._observed_node_ids = frozenset()
         # The description of every step, made once at compile.
         self._descriptions = ()
         self._kernel_plan = None
@@ -337,6 +443,8 @@ class PlanExecutor:
 
     def _bind_kernel(self):
         """Hand the schedule that runs now to the registered kernel."""
+        self._schedule = _bind_branches(self._steps, self._observed_node_ids)
+        self._has_branches = any(branches for _step, _links, branches in self._schedule)
         kernel = registered_plan_kernel()
         self._kernel_plan = None
         if kernel is None:
@@ -470,6 +578,7 @@ class PlanExecutor:
             # An in-flight call owns this schedule even if a callback disposes
             # the executor. Only the input lists and processor state can change.
             self._steps = tuple(steps)
+            self._observed_node_ids = frozenset(observed_node_ids)
             self._descriptions = _describe_schedule(self._steps)
             self._bind_kernel()
             self._build_program()
@@ -487,7 +596,7 @@ class PlanExecutor:
         """Prepare the Python path (not when a kernel runs the plan): the compiled loop where
         Numba is installed, otherwise same-kind steps grouped with NumPy."""
         self._program = None
-        if self._kernel_plan is None:
+        if self._kernel_plan is None and not self._has_branches:
             self._program = _tape.build_program(self._steps, _run_plain_step)
             if self._program is None:
                 self._program = _batch.build_program(self._steps)
@@ -554,7 +663,8 @@ class PlanExecutor:
             yield needed
             return
 
-        saved = (self._steps, self._observation_bindings,
+        saved = (self._steps, self._schedule, self._has_branches,
+                 self._observation_bindings,
                  self._kernel_plan, self._kernel_binding, self._program)
         self._program = None
         self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
@@ -567,7 +677,8 @@ class PlanExecutor:
             self._bind_kernel()
             yield needed
         finally:
-            (self._steps, self._observation_bindings,
+            (self._steps, self._schedule, self._has_branches,
+             self._observation_bindings,
              self._kernel_plan, self._kernel_binding, self._program) = saved
 
     def step(self, execution_data=None, frame=None):
@@ -588,26 +699,16 @@ class PlanExecutor:
                     self._run_rest(program, position, frame)
                     return
             return
-        for node_id, kind, processor, links, inputs in self._steps:
-            if not links:
-                inputs = []
-            for source, source_slot, target_slot in links:
-                buffer = source.output_buffers[source_slot]
-                inputs[target_slot] = buffer
-                if execution_data is not None:
-                    execution_data[f"{node_id}_in-{target_slot}"] = buffer
-                    if target_slot == 0:
-                        execution_data[f"{node_id}_in"] = buffer
-            try:
-                if frame is not None and getattr(processor, "uses_frame", False):
-                    processor.compute(inputs, frame)
-                else:
-                    processor.compute(inputs)
-            except Exception as error:
-                raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
-            if execution_data is not None:
-                for slot, output in enumerate(processor.output_buffers):
-                    execution_data[_output_execution_key(node_id, slot)] = output
+        if execution_data is not None:
+            # A trace records every node, selected or not.
+            for step in self._steps:
+                _trace_step(step, frame, execution_data)
+            return
+        if self._has_branches:
+            _run_schedule(self._schedule, frame)
+            return
+        for step in self._steps:
+            _run_plain_step(step, frame)
 
     def reset(self):
         for compiled in self._compiled_nodes:
@@ -638,6 +739,8 @@ class PlanExecutor:
                     errors.append(error)
         self._compiled_nodes = []
         self._steps = ()
+        self._schedule = ()
+        self._has_branches = False
         self._program = None
         self._descriptions = ()
         self._kernel_binding = KernelBinding(False, "plan disposed", None)

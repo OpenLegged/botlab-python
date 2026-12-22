@@ -176,6 +176,8 @@ class ModeSelectProcessor:
         self._dim = 0
         self._passive_mode = 0
         self._slot_modes = []
+        self.selectable_slots = range(0)
+        self._slot_by_mode = {}
 
     def init(self, config, input_dims):
         mode_dim = _dim_at(input_dims, 0)
@@ -208,6 +210,11 @@ class ModeSelectProcessor:
             config.get("passiveMode"), 0, "passiveMode", _MODE_SELECT
         )
         self._slot_modes = _slot_modes_from_config(config)
+        # Every input but the mode itself is read only when it is selected.
+        self._slot_by_mode = {}
+        for index, slot_mode in enumerate(self._slot_modes):
+            self._slot_by_mode.setdefault(slot_mode, index + 2)
+        self.selectable_slots = range(1, len(input_dims))
         connected_data_slots = max(0, len(input_dims) - 2)
         if connected_data_slots > len(self._slot_modes):
             _fail(
@@ -217,7 +224,8 @@ class ModeSelectProcessor:
             )
         self.output_buffers[0] = np.zeros(self._dim, dtype=np.float32)
 
-    def compute(self, inputs):
+    def selected_slot(self, inputs):
+        """The input slot this step copies (1 is hold), or None when passive."""
         mode_input = _input_at(inputs, 0)
         hold = _input_at(inputs, 1)
         if mode_input is None or hold is None:
@@ -226,23 +234,23 @@ class ModeSelectProcessor:
             _fail(_MODE_SELECT, "input dimensions changed after init")
 
         mode = _trunc(float(mode_input[0]))
-        output = self.output_buffers[0]
         if mode == self._passive_mode:
-            output[:] = 0.0
-            return
+            return None
+        slot = self._slot_by_mode.get(mode, 1)
+        return 1 if slot >= len(inputs) or inputs[slot] is None else slot
 
-        for slot in range(2, min(len(inputs), 2 + len(self._slot_modes))):
-            if mode != self._slot_modes[slot - 2]:
-                continue
-            source = inputs[slot]
-            if source is None:
-                break
-            if len(source) != self._dim:
-                _fail(_MODE_SELECT, "input dimensions changed after init")
-            output[:] = source
-            return
+    def compute(self, inputs):
+        self.compute_selected(inputs, self.selected_slot(inputs))
 
-        output[:] = hold
+    def compute_selected(self, inputs, slot):
+        """Copy the input :meth:`selected_slot` answered for these inputs."""
+        if slot is None:
+            self.output_buffers[0][:] = 0.0
+            return
+        source = inputs[slot]
+        if len(source) != self._dim:
+            _fail(_MODE_SELECT, "input dimensions changed after init")
+        self.output_buffers[0][:] = source
 
 
 # ---------------------------------------------------------------------------

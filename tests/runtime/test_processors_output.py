@@ -1112,6 +1112,18 @@ class MotionSampleProcessorTest(unittest.TestCase):
         result = weight_a[:, None] * a + weight_b[:, None] * b
         return (result / np.linalg.norm(result, axis=1, keepdims=True)).reshape(-1)
 
+    def test_one_quaternion_matches_the_array_path(self):
+        rng = np.random.default_rng(12)
+        one, many = np.zeros(4, np.float32), np.zeros(8, np.float32)
+        for index in range(2000):
+            a = rng.normal(size=4).astype(np.float32)
+            # Cover arbitrary, nearly parallel, antipodal and identical rows.
+            b = [rng.normal(size=4), a + 1e-3 * rng.normal(size=4), -a, a][index % 4].astype(np.float32)
+            blend = 0.0 if index % 3 == 0 else float(rng.random())
+            _motion_reference._slerp_quaternions(one, a, b, blend)
+            _motion_reference._slerp_quaternions(many, np.tile(a, 2), np.tile(b, 2), blend)
+            np.testing.assert_allclose(np.tile(one, 2), many, rtol=0, atol=1e-7)
+
     def test_frame_view_matches_the_per_tick_indexing_it_replaced(self):
         rng = np.random.default_rng(11)
         frames, dofs, bodies = 5, 3, 2
