@@ -619,8 +619,38 @@ def _assert_quaternions(motion):
         )
 
 
+def _unit(w, x, y, z):
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    return w / norm, x / norm, y / norm, z / norm
+
+
+def _slerp_one(first, second, blend):
+    """:func:`_slerp_quaternions` for one quaternion, in Python floats."""
+    aw, ax, ay, az = _unit(*first)
+    bw, bx, by, bz = _unit(*second)
+    dot = aw * bw + ax * bx + ay * by + az * bz
+    if dot < 0:
+        dot, bw, bx, by, bz = -dot, -bw, -bx, -by, -bz
+    dot = min(dot, 1.0)
+    if dot > 0.9995:
+        weight_a, weight_b = 1.0 - blend, blend
+    else:
+        theta = math.acos(dot)
+        sin_theta = math.sqrt(max(1.0 - dot * dot, 0.0))
+        weight_a = math.sin((1.0 - blend) * theta) / sin_theta
+        weight_b = math.sin(blend * theta) / sin_theta
+    return _unit(weight_a * aw + weight_b * bw, weight_a * ax + weight_b * bx,
+                 weight_a * ay + weight_b * by, weight_a * az + weight_b * bz)
+
+
 def _slerp_quaternions(output, first, second, blend):
-    """Vectorized shortest-path SLERP mirroring the TS ``writeSlerp``."""
+    """Shortest-path SLERP mirroring the TS ``writeSlerp``; ``blend`` is one
+    number, or one for each quaternion."""
+    if first.size == 4 and not isinstance(blend, np.ndarray):
+        # One quaternion is the common selection; numpy's per-call overhead
+        # on four numbers costs far more than the arithmetic.
+        output[:] = _slerp_one(first.tolist(), second.tolist(), blend)
+        return
     a = first.reshape(-1, 4).astype(np.float64)
     b = second.reshape(-1, 4).astype(np.float64)
     a = a / np.linalg.norm(a, axis=1, keepdims=True)
@@ -656,6 +686,9 @@ def _unit_quaternion_rows(rows):
 
 class MotionSampleProcessor:
     """Per-frame sampling of absolute motion channels at a time signal."""
+
+    # A pure function of the time input: skipping an unread step loses nothing.
+    on_demand = True
 
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]

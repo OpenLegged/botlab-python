@@ -793,6 +793,75 @@ class PlanExecutorIntegrationTest(unittest.TestCase):
         executor.step()
         self.assertEqual(sink.received[-1].tolist(), [0.0, 0.0])
 
+    def branch_executor(self, observed=(), read_directly=False, fails=True):
+        """Three on-demand sources, one selected by the scripted command."""
+        class Branch(ConstantSource):
+            on_demand = True
+
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def compute(self, inputs):
+                self.calls += 1
+                if self.fails:
+                    raise ValueError("branch failed")
+
+            def init(self, config, input_dims):
+                super().init(config, input_dims)
+                self.fails = config.get("fails", False)
+
+        registry = {**_modes.REGISTRY, "test-source": ScriptedSource, "branch": Branch,
+                    "out-scope": CaptureSink}
+        nodes = [
+            {"id": "command", "type": "test-source", "data": {"values": [1, 2, 9, -1, 3]}},
+            {"id": "a", "type": "branch", "data": {"values": [1.0]}},
+            {"id": "b", "type": "branch", "data": {"values": [2.0]}},
+            {"id": "c", "type": "branch", "data": {"values": [3.0], "fails": fails}},
+            {"id": "select", "type": "proc-mode-select",
+             "data": {"passiveMode": -1, "slotModes": [1, 2, 3]}},
+            {"id": "sink", "type": "out-scope", "data": {}},
+        ]
+        edges = [
+            {"id": f"e{slot}", "source": source, "target": "select", "targetPort": f"in-{slot}"}
+            for slot, source in enumerate(("command", "a", "a", "b", "c"))
+        ] + [{"id": "out", "source": "select", "target": "sink"}]
+        if read_directly:
+            nodes.append({"id": "other", "type": "out-scope", "data": {}})
+            edges.append({"id": "direct", "source": "b", "target": "other"})
+        executor = _executor.PlanExecutor(registry)
+        executor.compile(nodes, edges, observed_node_ids=observed)
+        return executor
+
+    def test_only_the_selected_branch_is_computed(self):
+        executor = self.branch_executor()
+        counts = []
+        for _ in range(4):  # slot a, slot b, no match (hold is a), passive
+            executor.step()
+            counts.append([executor.get_processor(node).calls for node in "abc"])
+        self.assertEqual(counts, [[1, 0, 0], [1, 1, 0], [2, 1, 0], [2, 1, 0]])
+        self.assertEqual(
+            [v.tolist() for v in executor.get_processor("sink").received], [[1], [2], [1], [0]],
+        )
+        with self.assertRaisesRegex(ValueError, r"Node c \(branch\) compute failed: branch failed"):
+            executor.step()
+
+    def test_branches_read_elsewhere_are_always_computed(self):
+        for options in ({"observed": ("b",)}, {"read_directly": True}):
+            with self.subTest(**options):
+                executor = self.branch_executor(**options)
+                executor.step()
+                self.assertEqual(
+                    [executor.get_processor(node).calls for node in "abc"], [1, 1, 0],
+                )
+
+    def test_a_trace_computes_every_branch(self):
+        executor = self.branch_executor(fails=False)
+        trace = {}
+        executor.step(trace)
+        self.assertEqual([executor.get_processor(node).calls for node in "abc"], [1, 1, 1])
+        self.assertTrue({"a", "b", "c"} <= trace.keys())
+
 
 if __name__ == "__main__":
     unittest.main()

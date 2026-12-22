@@ -502,7 +502,7 @@ class WhereProcessor:
         condition = inputs[0] if len(inputs) > 0 else None
         when_true = inputs[1] if len(inputs) > 1 else None
         when_false = inputs[2] if len(inputs) > 2 else None
-        if condition is None or len(condition) != 1 or not np.isfinite(condition[0]):
+        if condition is None or len(condition) != 1 or not math.isfinite(condition[0]):
             raise _processor_error(
                 "WhereProcessor", "condition input must be a finite scalar"
             )
@@ -629,7 +629,7 @@ class CompareProcessor:
         right = inputs[1] if len(inputs) > 1 else None
         if left is None or len(left) != 1:
             raise _processor_error("CompareProcessor", "left input must remain scalar")
-        if not np.isfinite(left[0]):
+        if not math.isfinite(left[0]):
             raise _processor_error("CompareProcessor", "left input must be finite")
         if self._constant is not None:
             right_value = self._constant

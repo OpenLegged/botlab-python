@@ -199,6 +199,8 @@ class ObservationProcessor:
     """
 
     is_observation = True
+    # ``compute`` does nothing, so an untraced step does not call it.
+    passive = True
 
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
