@@ -479,6 +479,102 @@ _SPATIAL_OPERATIONS = (
     "relative_quaternion",
 )
 
+#: Spatial operations evaluated as float64 scalars when the batch is one. Each repeats its batch
+#: formula below operation for operation, so the two give the same bits; the batch path stays for
+#: larger batches, and for the two operations that call libm (``quat_heading``, ``quat_slerp``).
+_SCALAR_OPERATIONS = frozenset({
+    "quat_multiply", "quat_inverse", "quat_rotate", "quat_rotate_inverse", "quat_to_matrix",
+    "quat_to_rotation6d", "quat_to_tangent_normal", "relative_position", "relative_quaternion",
+})
+
+
+def _spatial_scalar(operation, inputs, label):
+    """``SpatialMathProcessor.compute`` for one batch, as Python floats.
+
+    Reading a float32 element as a Python float widens it exactly, as ``astype(np.float64)``
+    does. The checks run slot by slot in the batch path's order, with its messages.
+    """
+    def quaternion(slot, name):
+        w, x, y, z = (float(value) for value in inputs[slot])
+        if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise _error(label, f"{name} must contain finite numbers")
+        norm_squared = w * w + x * x + y * y + z * z
+        if not math.isfinite(norm_squared) or norm_squared == 0.0:
+            raise _error(label, f"{name} must not contain a zero quaternion")
+        return w, x, y, z, norm_squared
+
+    def vector(slot, name):
+        values = tuple(float(value) for value in inputs[slot])
+        if not all(math.isfinite(value) for value in values):
+            raise _error(label, f"{name} must contain finite numbers")
+        return values
+
+    def rotate(w, x, y, z, norm_squared, v0, v1, v2):
+        # v + (w * t + axis x t) / |q|^2 with t = 2 * axis x v, as _quat_rotate writes it.
+        t0 = 2.0 * (y * v2 - z * v1)
+        t1 = 2.0 * (z * v0 - x * v2)
+        t2 = 2.0 * (x * v1 - y * v0)
+        return (
+            v0 + (w * t0 + (y * t2 - z * t1)) / norm_squared,
+            v1 + (w * t1 + (z * t0 - x * t2)) / norm_squared,
+            v2 + (w * t2 + (x * t1 - y * t0)) / norm_squared,
+        )
+
+    def rotate_inverse(w, x, y, z, norm_squared, v0, v1, v2):
+        return rotate(w, -x, -y, -z, norm_squared, v0, v1, v2)
+
+    def product(aw, ax, ay, az, bw, bx, by, bz):
+        return (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        )
+
+    if operation == "quat_multiply":
+        aw, ax, ay, az, _ = quaternion(0, "first quaternion")
+        bw, bx, by, bz, _ = quaternion(1, "second quaternion")
+        result = product(aw, ax, ay, az, bw, bx, by, bz)
+    elif operation == "quat_inverse":
+        w, x, y, z, norm_squared = quaternion(0, "quaternion")
+        result = (w * 1.0 / norm_squared, x * -1.0 / norm_squared,
+                  y * -1.0 / norm_squared, z * -1.0 / norm_squared)
+    elif operation == "quat_rotate":
+        w, x, y, z, norm_squared = quaternion(0, "quaternion")
+        result = rotate(w, x, y, z, norm_squared, *vector(1, "vector"))
+    elif operation == "quat_rotate_inverse":
+        w, x, y, z, norm_squared = quaternion(0, "quaternion")
+        result = rotate_inverse(w, x, y, z, norm_squared, *vector(1, "vector"))
+    elif operation in ("quat_to_matrix", "quat_to_rotation6d", "quat_to_tangent_normal"):
+        w, x, y, z, norm_squared = quaternion(0, "quaternion")
+        scale = 2.0 / norm_squared
+        xx, yy, zz = x * x * scale, y * y * scale, z * z * scale
+        xy, xz, yz = x * y * scale, x * z * scale, y * z * scale
+        wx, wy, wz = w * x * scale, w * y * scale, w * z * scale
+        matrix = (
+            1.0 - yy - zz, xy - wz, xz + wy,
+            xy + wz, 1.0 - xx - zz, yz - wx,
+            xz - wy, yz + wx, 1.0 - xx - yy,
+        )
+        if operation == "quat_to_rotation6d":
+            result = (matrix[0], matrix[1], matrix[3], matrix[4], matrix[6], matrix[7])
+        elif operation == "quat_to_tangent_normal":
+            result = (matrix[0], matrix[3], matrix[6], matrix[2], matrix[5], matrix[8])
+        else:
+            result = matrix
+    elif operation == "relative_position":
+        p0, p1, p2 = vector(0, "position")
+        o0, o1, o2 = vector(1, "origin")
+        w, x, y, z, norm_squared = quaternion(2, "orientation")
+        result = rotate_inverse(w, x, y, z, norm_squared, p0 - o0, p1 - o1, p2 - o2)
+    else:  # relative_quaternion
+        ow, ox, oy, oz, _ = quaternion(0, "orientation")
+        rw, rx, ry, rz, norm_squared = quaternion(1, "reference")
+        result = product(rw * 1.0 / norm_squared, rx * -1.0 / norm_squared,
+                         ry * -1.0 / norm_squared, rz * -1.0 / norm_squared,
+                         ow, ox, oy, oz)
+    return result
+
 
 class SpatialMathProcessor:
     """Quaternion / spatial operations on wxyz data (proc-spatial-math)."""
@@ -535,6 +631,14 @@ class SpatialMathProcessor:
 
         output = self.output_buffers[0]
         operation = self._operation
+        if self._batch_count == 1 and operation in _SCALAR_OPERATIONS:
+            # One batch is a few dozen scalar operations; through NumPy the same formula is some
+            # forty array calls a step. _spatial_scalar keeps this path's bits.
+            output[:] = _spatial_scalar(operation, inputs, label)
+            # Checked after the cast: a finite float64 can still overflow float32.
+            if not all(map(math.isfinite, output.tolist())):
+                raise _error(label, f"{operation} result must be finite")
+            return
 
         def quaternion(slot, name):
             values = inputs[slot].reshape(-1, 4).astype(np.float64)

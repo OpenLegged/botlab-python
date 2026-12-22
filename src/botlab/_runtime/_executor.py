@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from .._compat import zip
+from ._batch import build_program
 from ._plan_description import (
     PLAN_DESCRIPTION_VERSION,
     PlanDescription,
@@ -277,6 +278,22 @@ def _describe_schedule(steps):
     )
 
 
+def _run_plain_step(step, frame):
+    """Run one ``(node_id, kind, processor, links, inputs)`` step without a trace."""
+    node_id, kind, processor, links, inputs = step
+    if not links:
+        inputs = []
+    for source, source_slot, target_slot in links:
+        inputs[target_slot] = source.output_buffers[source_slot]
+    try:
+        if frame is not None and getattr(processor, "uses_frame", False):
+            processor.compute(inputs, frame)
+        else:
+            processor.compute(inputs)
+    except Exception as error:
+        raise ValueError(f"Node {node_id} ({kind}) compute failed: {error}") from error
+
+
 class PlanExecutor:
     """Compiles a plan once and executes it across control steps."""
 
@@ -290,6 +307,8 @@ class PlanExecutor:
         self._descriptions = ()
         self._kernel_plan = None
         self._kernel_binding = KernelBinding(False, "plan not compiled yet", None)
+        # The steps and grouped units the Python path runs when it is not tracing (or None).
+        self._program = None
         self._id_to_index = {}
         self._observation_bindings = []
 
@@ -453,6 +472,7 @@ class PlanExecutor:
             self._steps = tuple(steps)
             self._descriptions = _describe_schedule(self._steps)
             self._bind_kernel()
+            self._build_program()
         except Exception:
             try:
                 self.dispose()
@@ -462,6 +482,36 @@ class PlanExecutor:
                     f"{dispose_error}"
                 ) from dispose_error
             raise
+
+    def _build_program(self):
+        """Group same-kind steps for the Python path (not when a kernel runs the plan)."""
+        self._program = None
+        if self._kernel_plan is None:
+            self._program = build_program(self._steps)
+
+    def _run_rest(self, program, position, frame):
+        """Run what ``program[position:]`` has not done, node by node in schedule order.
+
+        A unit that cannot take its inputs hands over here: everything before it
+        ran, and any order of the rest that respects the schedule is valid, so the
+        schedule's own gives the nodes' own errors in the nodes' own order.
+        """
+        done = set()
+        for item in program[:position]:
+            if type(item) is tuple:
+                done.add(id(item[2]))
+            else:
+                done.update(id(member[2]) for member in item.members)
+        for step in self._steps:
+            if id(step[2]) not in done:
+                _run_plain_step(step, frame)
+
+    @property
+    def program_size(self):
+        """``(nodes, calls)``: the nodes of the schedule and the steps and units
+        one control step runs on the Python path."""
+        calls = len(self._steps) if self._program is None else len(self._program)
+        return len(self._steps), calls
 
     def get_processor(self, node_id):
         index = self._id_to_index.get(node_id)
@@ -499,7 +549,8 @@ class PlanExecutor:
             return
 
         saved = (self._steps, self._observation_bindings,
-                 self._kernel_plan, self._kernel_binding)
+                 self._kernel_plan, self._kernel_binding, self._program)
+        self._program = None
         self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
         self._observation_bindings = [
             b for b in self._observation_bindings if id(b["processor"]) in needed
@@ -511,7 +562,7 @@ class PlanExecutor:
             yield needed
         finally:
             (self._steps, self._observation_bindings,
-             self._kernel_plan, self._kernel_binding) = saved
+             self._kernel_plan, self._kernel_binding, self._program) = saved
 
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.
@@ -522,6 +573,15 @@ class PlanExecutor:
         """
         if self._kernel_plan is not None:
             return self._kernel_plan.run(frame, execution_data)
+        program = self._program
+        if program is not None and execution_data is None:
+            for position, item in enumerate(program):
+                if type(item) is tuple:
+                    _run_plain_step(item, frame)
+                elif not item.run():
+                    self._run_rest(program, position, frame)
+                    return
+            return
         for node_id, kind, processor, links, inputs in self._steps:
             if not links:
                 inputs = []
@@ -569,6 +629,7 @@ class PlanExecutor:
                     errors.append(error)
         self._compiled_nodes = []
         self._steps = ()
+        self._program = None
         self._descriptions = ()
         self._kernel_binding = KernelBinding(False, "plan disposed", None)
         self._id_to_index = {}

@@ -463,6 +463,109 @@ class SpatialMathProcessorTest(unittest.TestCase):
         self.assertIn("input dimensions changed after init", str(ctx.exception))
 
 
+class SpatialMathScalarPathTest(unittest.TestCase):
+    """A batch of one takes the scalar path. It must give the batch path's bits and errors."""
+
+    # operation -> input dims of one batch.
+    OPERATIONS = {
+        "quat_inverse": [4],
+        "quat_to_matrix": [4],
+        "quat_to_rotation6d": [4],
+        "quat_to_tangent_normal": [4],
+        "quat_multiply": [4, 4],
+        "relative_quaternion": [4, 4],
+        "quat_rotate": [4, 3],
+        "quat_rotate_inverse": [4, 3],
+        "relative_position": [3, 3, 4],
+    }
+
+    def compute(self, operation, batches, rows):
+        processor = init_processor(
+            _math.SpatialMathProcessor,
+            {"operation": operation},
+            [dim * batches for dim in self.OPERATIONS[operation]],
+        )
+        processor.compute([row.copy() for row in rows])
+        return processor.output_buffers[0]
+
+    def random_row(self, rng, width, scale):
+        # Non-unit values, signed zeros and subnormals included: the scalar path must not
+        # normalize, reassociate or drop a sign that the batch path keeps.
+        values = rng.normal(size=width).astype(np.float32)
+        choice = rng.integers(4, size=width)
+        values[choice == 0] = np.float32(0.0)
+        values[choice == 1] = np.float32(-0.0)
+        values[choice == 2] = np.float32(1.4012985e-45)  # the smallest float32 subnormal
+        row = (values * np.float32(scale)).astype(np.float32)
+        # A zero or underflowing quaternion is refused; keep every row away from that.
+        if not (np.square(row[:4]).sum(dtype=np.float32) > np.float32(1e-30)):
+            row[0] = np.float32(0.5) * np.float32(scale)
+        return row
+
+    def reference(self, operation, first, second):
+        """What the NumPy formula gives for the first row: a second row beside it, except for
+        the matrix encodings, whose batch formula (_quat_matrix) is written for one row."""
+        if operation not in ("quat_to_matrix", "quat_to_rotation6d", "quat_to_tangent_normal"):
+            return self.compute(operation, 2, [np.concatenate(pair) for pair in zip(first, second)])
+        q = first[0].astype(np.float64).reshape(1, 4)
+        flat = _math._quat_matrix(q, (q * q).sum(axis=1)).reshape(-1, 9)
+        columns = {
+            "quat_to_matrix": [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "quat_to_rotation6d": [0, 1, 3, 4, 6, 7],
+            "quat_to_tangent_normal": [0, 3, 6, 2, 5, 8],
+        }[operation]
+        return flat[:, columns].reshape(-1).astype(np.float32)
+
+    def test_one_batch_equals_the_batch_formula(self):
+        rng = np.random.default_rng(7)
+        for operation, dims in self.OPERATIONS.items():
+            for scale in (1.0, 1e-18, 1e6, 1e9):
+                first = [self.random_row(rng, width, scale) for width in dims]
+                second = [self.random_row(rng, width, scale) for width in dims]
+                # A zero quaternion is refused by both paths alike; these rows are never all zero.
+                single = self.compute(operation, 1, first)
+                expected = self.reference(operation, first, second)
+                width = len(single)
+                np.testing.assert_array_equal(
+                    single, expected[:width], err_msg=f"{operation} at scale {scale}"
+                )
+
+    def test_a_result_past_float32_is_refused(self):
+        # Finite in float64, infinite once written to the float32 output.
+        big, tiny = f32(1e25, 0, 0, 0), f32(1e-20, 0, 0, 0)
+        far = f32(3e38, 0, 0)
+        for operation, rows in (
+            ("quat_inverse", [f32(1e-40, 0, 0, 0)]),
+            ("quat_multiply", [big, big]),
+            ("relative_quaternion", [big, tiny]),
+            ("relative_position", [far, -far, f32(1, 0, 0, 0)]),
+        ):
+            with self.subTest(operation=operation), np.errstate(over="ignore"):
+                with self.assertRaisesRegex(ValueError, f"{operation} result must be finite"):
+                    self.compute(operation, 1, rows)
+
+    def test_refusals_match_the_batch_path(self):
+        for operation, dims in self.OPERATIONS.items():
+            for slot, width in enumerate(dims):
+                for bad in (float("nan"), float("inf")):
+                    rows = [f32(*([0.3] * size)) for size in dims]
+                    rows[slot][width - 1] = bad
+                    with self.assertRaises(ValueError) as single:
+                        self.compute(operation, 1, rows)
+                    with self.assertRaises(ValueError) as batched:
+                        self.compute(
+                            operation, 2,
+                            [np.concatenate((row, f32(*([0.7] * len(row))))) for row in rows],
+                        )
+                    self.assertEqual(str(single.exception), str(batched.exception))
+                if width == 4:  # every 4-wide slot of these operations is a quaternion
+                    rows = [f32(*([0.3] * size)) for size in dims]
+                    rows[slot][:] = 0.0
+                    with self.assertRaises(ValueError) as single:
+                        self.compute(operation, 1, rows)
+                    self.assertIn("must not contain a zero quaternion", str(single.exception))
+
+
 class ClampProcessorTest(unittest.TestCase):
     def test_exact_and_fine_limits_match_float64_clipping_bit_for_bit(self):
         for low, high in (
