@@ -17,6 +17,7 @@ import struct
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1351,3 +1352,597 @@ def test_gateway_and_agent_dial_with_no_compression_and_the_whole_frame_budget(m
     assert seen["compression"] is None and seen["max_size"] == MAX_FRAME_BYTES
     assert seen["host"] == "127.0.0.1" and seen["port"] == 50060 and seen["shutdown"]
     capsys.readouterr()
+
+
+# -- the codec against what the previous one answered -------------------------
+# The frames and answers below were taken from the codec before the per-frame
+# hot path was redone (dev at f1ef2e8): two frames of special floats byte for
+# byte, sixteen seeded commands by digest, and one damaged frame for each kind
+# of refusal with its complete message.
+
+BROKEN = "[omo] what came from the peer is not an OMOB v1 frame: "
+
+# qpos = [-0.0, nan, inf], qvel = [-inf, 0.0], stamp/sequence/generation kept.
+EDGE_STATE_FRAME = bytes.fromhex(
+    "4f4d4f4201000120070000003802000048afbc9af2d77a3e02000000c801000000000700800000008700"
+    "000008010000021f02000200000003000000020000000300000000000000000000000900000009000000"
+    "0e0000001700000024000000090000000000000000000000000000003b0000000a000000450000000300"
+    "0000e4bbbfe79c9fe599a873746f7020636f6d6d616e6420397373737373737373737373737373737373"
+    "7373737373737373737373737373737373737373696d756c6174696f6e7061646a6f696e747371706f73"
+    "7176656c696e707574735f76616c6964706172616d657465727373696d5f646174612e6374726c73696d"
+    "5f646174612e787175617400480000000600020202000000030000000000000000000000e80100001800"
+    "00004e0000000400020103000000000000000000000000000000000200000c0000005200000004000201"
+    "020000000000000000000000000000001002000008000000560000000c00000102000000000000000000"
+    "0000000000001802000002000000620000000a0002010300000000000000000000000000000020020000"
+    "0c0000006c0000000d000201020000000000000000000000000000003002000008000000790000000e00"
+    "03010400000000000000000000000000000038020000200000009a99993e000000bf00004441cdcccc3d"
+    "0ad723bc00002040000000800000c07f0000807f00000000000080ff0000000001000000000000000000"
+    "003f000080be0000e040000000000000803e0000003f000000000000f03f000000000000000000000000"
+    "000000000000000000000000"
+)
+
+# target = [-0.0, nan, inf, -inf, 1.5], kps = [0.0, -0.0], seq 99, stamp -0.0,
+# generation 7.
+EDGE_COMMAND_FRAME = bytes.fromhex(
+    "4f4d4f420100022063000000640200000000000000000000070000001002000000000900700000009d00"
+    "00001001000001000f037b14ae47e17aa43f050000000000000003000000030000000100000004000000"
+    "0300000007000000030000000200000005000000000000000000000073696d736f6d6f72756e6374726c"
+    "7375627374657050642e7461726765747375627374657050642e6b70737375627374657050642e6b6473"
+    "7375627374657050642e6566666f72744d696e7375627374657050642e6566666f72744d617873756273"
+    "74657050642e6374726c496e64696365737375627374657050642e71706f73496e646963657373756273"
+    "74657050642e7176656c496e64696365730000000a000000040002010200000000000000000000000000"
+    "000030020000080000000e00000010000201050000000000000000000000000000003802000014000000"
+    "1e0000000d0002010200000000000000000000000000000050020000080000002b0000000d0002010100"
+    "000000000000000000000000000058020000040000003800000013000201010000000000000000000000"
+    "0000000060020000040000004b0000001300020101000000000000000000000000000000680200000400"
+    "00005e000000150004010100000000000000000000000000000070020000040000007300000015000401"
+    "010000000000000000000000000000007802000004000000880000001500040101000000000000000000"
+    "00000000000080020000040000000000003e000080be000000800000c07f0000807f000080ff0000c03f"
+    "0000000000000000000000800000803f00000000000080c0000000000000804000000000010000000000"
+    "0000010000000000000001000000"
+)
+
+
+def _mutated(frame: str, *edits: tuple[int, str, int]) -> bytes:
+    raw = bytearray(golden_frames()[frame])
+    for at, kind, value in edits:
+        if kind == "u8":
+            raw[at] = value
+        elif kind == "u16":
+            struct.pack_into("<H", raw, at, value)
+        elif kind == "u32":
+            struct.pack_into("<I", raw, at, value)
+        elif kind == "or":
+            raw[at] |= value
+        elif kind == "trim":
+            raw = raw[:value]
+        elif kind == "append":
+            raw = raw + bytes([value])
+        else:
+            raise AssertionError(kind)
+    return bytes(raw)
+
+
+DAMAGED_CASES = [
+    (
+        "bad magic",
+        "state",
+        ((0, "u8", 0x00),),
+        omob.OmoWireError,
+        "[omo] what came from the peer is not an OMOB v1 frame: its first bytes are "
+        "00 4d 4f 42, not 4f 4d 4f 42. An OMO that still speaks the JSON wire on "
+        "this pipe is not supported",
+    ),
+    ("bad version", "state", ((4, "u8", 2),), omob.OmoWireBroken, BROKEN + "version 2, not 1"),
+    (
+        "bad header size",
+        "state",
+        ((7, "u8", 33),),
+        omob.OmoWireBroken,
+        BROKEN + "a header of 33 bytes, not 32",
+    ),
+    (
+        "unknown type",
+        "state",
+        ((6, "u8", 0xEE),),
+        omob.OmoWireBroken,
+        BROKEN + "type 0xee is not defined",
+    ),
+    (
+        "reserved flags",
+        "state",
+        ((5, "u8", 0x80),),
+        omob.OmoWireBroken,
+        BROKEN + "the state's flags 0x80 set bits v1 reserves",
+    ),
+    (
+        "delta flag",
+        "state",
+        ((5, "u8", 0x04),),
+        omob.OmoWireBroken,
+        BROKEN + "the state sets DELTA, which v1 does not carry",
+    ),
+    (
+        "keep on data plane",
+        "state",
+        ((5, "u8", 0x01),),
+        omob.OmoWireBroken,
+        BROKEN + "the state sets KEEP, which only the control plane latches",
+    ),
+    (
+        "more on command",
+        "command",
+        ((5, "u8", 0x02),),
+        omob.OmoWireBroken,
+        BROKEN + "the command sets MORE, which only a split sensor sample sets",
+    ),
+    (
+        "frame too large",
+        "state",
+        ((12, "u32", 0x3000000),),
+        omob.OmoFrameTooLarge,
+        "[omo] state frame of 50331680 bytes exceeds the 48 MiB gateway limit. "
+        "Reduce camera resolution or observation size, then reset.",
+    ),
+    (
+        "meta not a multiple of 8",
+        "state",
+        ((28, "u32", 41),),
+        omob.OmoWireBroken,
+        BROKEN + "the state's meta_size 41 is not a multiple of 8",
+    ),
+    (
+        "meta ends before fixed meta",
+        "state",
+        ((28, "u32", 40),),
+        omob.OmoWireBroken,
+        BROKEN + "the meta block of 40 bytes ends before the fixed meta does",
+    ),
+    (
+        "meta over payload",
+        "state",
+        ((28, "u32", 999999),),
+        omob.OmoWireBroken,
+        BROKEN + "the state's meta_size 999999 exceeds its payload",
+    ),
+    (
+        "meta on control frame",
+        "info",
+        ((28, "u32", 8),),
+        omob.OmoWireBroken,
+        BROKEN + "the info is control plane and carries a meta_size of 8",
+    ),
+    (
+        "short header",
+        "state",
+        ((0, "trim", 31),),
+        omob.OmoWireBroken,
+        BROKEN + "a frame of 31 bytes is shorter than its header",
+    ),
+    (
+        "truncated frame",
+        "state",
+        ((0, "trim", 599),),
+        omob.OmoWireBroken,
+        BROKEN + "the state is 599 bytes long and says 600",
+    ),
+    (
+        "trailing byte",
+        "state",
+        ((0, "append", 0),),
+        omob.OmoWireBroken,
+        BROKEN + "the state is 601 bytes long and says 600",
+    ),
+    (
+        "meta flags",
+        "state",
+        ((32, "u8", 1),),
+        omob.OmoWireBroken,
+        BROKEN + "meta_flags 0x1 sets bits v1 does not define",
+    ),
+    (
+        "string table outside meta",
+        "state",
+        ((40, "u32", 10000),),
+        omob.OmoWireBroken,
+        BROKEN + "the string table lies outside the meta block",
+    ),
+    (
+        "descriptor table unaligned",
+        "state",
+        ((44, "u32", 265),),
+        omob.OmoWireBroken,
+        BROKEN + "the descriptor table lies outside the meta block or is not aligned",
+    ),
+    (
+        "descriptor dtype",
+        "state",
+        ((264 + 6, "u8", 99),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0 has dtype 99 and rank 2",
+    ),
+    (
+        "descriptor rank zero",
+        "state",
+        ((264 + 7, "u8", 0),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0 has dtype 2 and rank 0",
+    ),
+    (
+        "descriptor dimension past rank",
+        "state",
+        ((264 + 16, "u32", 1),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0 sets a dimension past its rank",
+    ),
+    (
+        "descriptor byte length",
+        "state",
+        ((264 + 28, "u32", 20),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0 is 20 bytes; its 2x3 of dtype 2 take 24",
+    ),
+    (
+        "descriptor offset unaligned",
+        "state",
+        ((264 + 24, "u32", 489),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0 lies outside the frame's data area or is not 8-byte aligned",
+    ),
+    (
+        "descriptor overlap",
+        "state",
+        ((264 + 32 + 24, "u32", 488),),
+        omob.OmoWireBroken,
+        BROKEN + "section 1 overlaps the section before it",
+    ),
+    (
+        "duplicate section name",
+        "state",
+        ((264 + 32, "u32", 72), (264 + 32 + 4, "u16", 6)),
+        omob.OmoWireBroken,
+        BROKEN + 'section "joints" is described twice',
+    ),
+    (
+        "section name not UTF-8",
+        "state",
+        ((128 + 72, "u8", 0xFF),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0's name is not UTF-8",
+    ),
+    (
+        "section name outside table",
+        "state",
+        ((264, "u32", 200),),
+        omob.OmoWireBroken,
+        BROKEN + "section 0's name lies outside the string table",
+    ),
+    (
+        "state reserved bits",
+        "state",
+        ((49, "u8", 0x80),),
+        omob.OmoWireBroken,
+        BROKEN + "STATE sets reserved bits",
+    ),
+    (
+        "state controls flag",
+        "state",
+        ((49, "or", 0x20),),
+        omob.OmoWireBroken,
+        BROKEN + "STATE flags, control_count and controls block disagree",
+    ),
+    (
+        "state has no target",
+        "state",
+        ((72, "u32", 0xFFFFFFFF), (76, "u32", 0)),
+        omob.OmoWireBroken,
+        BROKEN + "STATE names no target",
+    ),
+    (
+        "command reserved bits",
+        "command",
+        ((50, "or", 0x20),),
+        omob.OmoWireBroken,
+        BROKEN + "COMMAND sets reserved bits",
+    ),
+    (
+        "sensor has no entries",
+        "sensor",
+        ((48, "u16", 0),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR has no entries or sets reserved fields",
+    ),
+    (
+        "sensor entries unaligned",
+        "sensor",
+        ((52, "u32", 65),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entries_off is not aligned, or its entries lie outside the meta block",
+    ),
+    (
+        "sensor entry kind",
+        "sensor",
+        ((112 + 8, "u8", 99),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 0 has kind 99 and flags 0",
+    ),
+    (
+        "sensor entry flags",
+        "sensor",
+        ((112 + 10, "u8", 0x80),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 0 has kind 0 and flags 128",
+    ),
+    (
+        "sensor entry reserved",
+        "sensor",
+        ((112 + 11, "u8", 1),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 0 has kind 0 and flags 0",
+    ),
+    (
+        "sensor entry past descriptors",
+        "sensor",
+        ((112 + 40, "u32", 99),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 0 points past the descriptor table",
+    ),
+    (
+        "sensor entry same section twice",
+        "sensor",
+        ((112 + 48 + 40, "u32", 0),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entries point at one section twice",
+    ),
+    (
+        "sensor entry no id",
+        "sensor",
+        ((112, "u32", 0xFFFFFFFF), (116, "u32", 0)),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 0 names no sensor",
+    ),
+    (
+        "sensor entry wrong shape",
+        "sensor",
+        ((292, "u8", 0),),
+        omob.OmoWireBroken,
+        BROKEN + "SENSOR entry 3 is not a jpeg section of 2x1",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "label,frame,edits,error,message",
+    DAMAGED_CASES,
+    ids=[case[0] for case in DAMAGED_CASES],
+)
+def test_a_damaged_frame_is_refused_with_the_same_answer(label, frame, edits, error, message):
+    with pytest.raises(error) as refused:
+        omob.decode_omo_frame(_mutated(frame, *edits))
+    assert str(refused.value) == message
+    assert type(refused.value) is error
+
+
+def test_a_frame_read_as_another_type_is_refused():
+    with pytest.raises(omob.OmoWireBroken) as refused:
+        omob.decode_omo_state_frame(golden_frames()["command"])
+    assert (
+        str(refused.value)
+        == BROKEN + "a frame of type 0x02 was read as type 0x01"
+    )
+
+
+def test_special_float_frames_stay_byte_for_byte_the_same():
+    state = omob.decode_omo_state_frame(EDGE_STATE_FRAME)
+    assert bytes(omob.encode_omo_state_frame(state)) == EDGE_STATE_FRAME
+    assert state.qpos.view(np.uint32).tolist() == [0x80000000, 0x7FC00000, 0x7F800000]
+    assert state.qvel.view(np.uint32).tolist() == [0xFF800000, 0x00000000]
+
+    command = omob.decode_omo_command_frame(EDGE_COMMAND_FRAME)
+    assert bytes(omob.encode_omo_command_frame(command)) == EDGE_COMMAND_FRAME
+    assert command.sequence == 99 and command.generation == 7
+    assert command.stamp == 0.0
+    pd = command.output.substep_pd
+    assert pd["target"].view(np.uint32).tolist() == [
+        0x80000000,
+        0x7FC00000,
+        0x7F800000,
+        0xFF800000,
+        0x3FC00000,
+    ]
+    assert pd["kps"].view(np.uint32).tolist() == [0x00000000, 0x80000000]
+
+
+def _random_command(seed: int) -> dict[str, Any]:
+    """A command of seeded shapes and words, many of them NaN, inf or -0.0."""
+    import random
+
+    rng = random.Random(seed)
+
+    def floats(count: int) -> np.ndarray:
+        specials = (0x80000000, 0x80000001, 0x7FC00000, 0x7F800000, 0xFF800000, 0)
+        words = [
+            specials[rng.randrange(len(specials))]
+            if rng.randrange(5) == 0
+            else rng.getrandbits(32)
+            for _ in range(count)
+        ]
+        return np.frombuffer(struct.pack(f"<{count}I", *words), dtype="<f4").astype(np.float32)
+
+    def indices(count: int) -> np.ndarray:
+        choices = (-0x80000000, -1, 0, 1, 0x7FFFFFFF)
+        values = [
+            choices[rng.randrange(len(choices))]
+            if rng.randrange(4) == 0
+            else rng.randrange(-5000, 5000)
+            for _ in range(count)
+        ]
+        return np.array(values, dtype=np.int32)
+
+    def count() -> int:
+        return rng.randrange(0, 7)
+
+    pd = {
+        "target": floats(count()),
+        "kps": floats(count()),
+        "kds": floats(count()),
+        "effortMin": floats(count()),
+        "effortMax": floats(count()),
+        "ctrlIndices": indices(count()),
+        "qposIndices": indices(count()),
+        "qvelIndices": indices(count()),
+    }
+    return {
+        "kind": "control",
+        "mode": "substep_pd",
+        "target_id": "sim",
+        "session": "session-" + str(seed),
+        "controller": "ctrl",
+        "task": "task",
+        "sequence": seed,
+        "stamp": float(seed) / 4.0 - 3.0,
+        "generation": seed + 1,
+        "expires_at": (seed + 0.5) if seed % 2 else None,
+        "output": {"substep_pd": pd},
+    }
+
+
+RANDOM_COMMAND_SHA256 = (
+    "ef122f3ccc1528e8568769547799a7ad321b7e1f716ce7a7f27c248b2f1ca040",
+    "d3395e544e594cf62136aed73689440ea5dc75f8142dc7f1552f75f8ab133d0e",
+    "0b37d0b28009ce4dcc167ba34dba3730ec61c8789a561830b3eb30d07539e8cf",
+    "d804c2077515e4ce272dfe674e26e8714038de1bbaccf36888504652a1b53fde",
+    "b08e738206119389cb1dea6ade50219fd92f7d847fff16df89096066e942dec6",
+    "c86abf7da31dbed530433a5b819451ac71db314e54b3b1dfa45551e455853ca9",
+    "63600160050c6fd81135c58889950e9f942ead866e01576f5c18f1e55bd5e67a",
+    "77b3d88e88da8f0ff4d932d2777450c4eaaede7eae8e0ed903e078e7df4ff239",
+    "4384856c2bfcb03fa5d5ef16011faf35536488e2071018b8d59257d809c40639",
+    "b60eee916e82b0fd091f32cb388f7bc9966e01cb2aa0c515f5e22d70dbd36f01",
+    "74ce3b649af115c2246f4bb289b4d482cc5c1aacf95e931da1e7f8e82afde375",
+    "2d21cc7e305a393766858df67d2df7be28cbcbe07bab63893f51f70ab962e2c5",
+    "0789807a3c2fb4fc9f939199aa3a6ec33b5dcb16d8a2fe1bba1e7d69c6fcb88d",
+    "3afdca665b14e6b52d78113452df4e65963448d4ba913e027a1d074fdc8ec8f2",
+    "ecfc63e0e34d85fbac886774125490f6e490a2e6d126f8f5a4ada0f1641a6ad1",
+    "7beb773bf6234ca99a8a0c12f6a721362eb417c60e882426e1f8efdaf3e2406d",
+)
+
+
+def test_seeded_random_commands_encode_exactly_as_the_previous_codec():
+    for seed, expected_digest in enumerate(RANDOM_COMMAND_SHA256, start=1):
+        command = _random_command(seed)
+        frame = omob.encode_omo_command_frame(command)
+        assert hashlib.sha256(bytes(frame)).hexdigest() == expected_digest, seed
+        decoded = omob.decode_omo_command_frame(frame)
+        for field, values in command["output"]["substep_pd"].items():
+            assert decoded.output.substep_pd[field].tobytes() == values.tobytes(), (seed, field)
+        assert decoded.sequence == seed and decoded.generation == seed + 1
+        assert decoded.expires_at == ((seed + 0.5) if seed % 2 else float("inf"))
+        assert bytes(omob.encode_omo_command_frame(decoded)) == bytes(frame)
+
+
+def test_a_layout_is_laid_out_once_and_the_frame_is_still_right():
+    """The command a robot gets every step keeps its layout: a later frame of
+    that layout is written from the laid-out one, byte for byte, with new numbers."""
+    command = {
+        "kind": "control",
+        "mode": "substep_pd",
+        "target_id": "sim",
+        "session": "s" * 36,
+        "controller": "c",
+        "task": "t",
+        "sequence": 1,
+        "stamp": 2.5,
+        "generation": 3,
+        "expires_at": 9.0,
+        "output": {
+            "substep_pd": {
+                "target": np.array([1, -0.0, np.nan], dtype=np.float32),
+                "kps": [1.5, 2.5, 3.5],
+            }
+        },
+    }
+    omob._LAYOUTS.clear()
+    first = omob.encode_omo_command_frame(command)
+    assert len(omob._LAYOUTS) == 1
+    command.update(sequence=2, stamp=3.5, generation=4, expires_at=10.5)
+    command["output"]["substep_pd"]["target"][0] = 0.5
+    second = omob.encode_omo_command_frame(command)
+    assert omob.read_omo_wire_header(second, len(second)).seq == 2
+    # The header and the fixed meta are written afresh, not taken from the cache.
+    assert bytes(first[:32]) != bytes(second[:32])
+    assert bytes(first[48 : 48 + omob.COMMAND_META_BYTES]) != bytes(
+        second[48 : 48 + omob.COMMAND_META_BYTES]
+    )
+    decoded = omob.decode_omo_command_frame(second)
+    assert decoded.sequence == 2 and decoded.stamp == 3.5 and decoded.generation == 4
+    assert decoded.expires_at == 10.5
+    assert decoded.output.substep_pd["target"].view(np.uint32).tolist() == [
+        0x3F000000,
+        0x80000000,
+        0x7FC00000,
+    ]
+    # A different shape is a different layout; the table stays bounded.
+    for size in range(1, 25):
+        command["output"]["substep_pd"]["target"] = np.zeros(size, dtype=np.float32)
+        frame = omob.encode_omo_command_frame(command)
+        assert omob.decode_omo_command_frame(frame).output.substep_pd["target"].shape == (size,)
+    assert len(omob._LAYOUTS) <= omob._LAYOUTS_MAX
+    # The per-frame numbers are still checked on the laid-out path, in the same order.
+    plan = omob._Plan()
+    omob._LAYOUTS.clear()
+    omob._Writer(omob.OMO_COMMAND, seq=1, stamp=0.0, generation=1, flags=0, plan=plan)
+    assert len(omob._LAYOUTS) == 1
+    with pytest.raises(ValueError, match="flags 300 is not a u8"):
+        omob._Writer(omob.OMO_COMMAND, seq=1, stamp=0.0, generation=1, flags=300, plan=plan)
+    with pytest.raises(ValueError, match="sequence -1 is not a u32"):
+        omob._Writer(omob.OMO_COMMAND, seq=-1, stamp=0.0, generation=1, flags=0, plan=plan)
+    with pytest.raises(ValueError, match="generation -1 is not a u32"):
+        omob._Writer(omob.OMO_COMMAND, seq=1, stamp=0.0, generation=-1, flags=0, plan=plan)
+
+
+def test_layout_cache_is_safe_across_encode_threads():
+    commands = []
+    for size in range(1, 26):
+        commands.append(
+            {
+                "kind": "control",
+                "mode": "substep_pd",
+                "target_id": "sim",
+                "sequence": size,
+                "stamp": float(size),
+                "generation": size,
+                "output": {
+                    "substep_pd": {
+                        "target": np.full(size, size + 0.5, dtype=np.float32),
+                        "kps": np.array([size, -0.0], dtype=np.float32),
+                    }
+                },
+            }
+        )
+    expected = [bytes(omob.encode_omo_command_frame(command)) for command in commands]
+    assert len(omob._LAYOUTS) <= omob._LAYOUTS_MAX
+    omob._LAYOUTS.clear()
+    workers = 8
+    barrier = threading.Barrier(workers)
+    failures: list[tuple[int, int, str]] = []
+
+    def work(worker: int) -> None:
+        barrier.wait()
+        for turn in range(60):
+            index = (worker * 7 + turn) % len(commands)
+            frame = bytes(omob.encode_omo_command_frame(commands[index]))
+            if frame != expected[index]:
+                failures.append((worker, index, "bytes"))
+                continue
+            decoded = omob.decode_omo_command_frame(frame)
+            target = decoded.output.substep_pd["target"]
+            if target.shape != (index + 1,) or target[0] != index + 1.5:
+                failures.append((worker, index, "decode"))
+
+    threads = [threading.Thread(target=work, args=(worker,)) for worker in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not failures
+    assert len(omob._LAYOUTS) <= omob._LAYOUTS_MAX

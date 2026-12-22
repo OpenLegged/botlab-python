@@ -34,6 +34,7 @@ import threading
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -144,6 +145,25 @@ U16_STRUCT = struct.Struct("<H")
 U32_STRUCT = struct.Struct("<I")
 I32_STRUCT = struct.Struct("<i")
 F32_STRUCT = struct.Struct("<f")
+# Whole fixed metas, read and written in one go: the fixed fields, then the
+# string references, then the counts / tail. Byte for byte the row structs
+# above laid next to each other.
+STATE_META_STRUCT = struct.Struct("<BBHIIIII" + "II" * 3 + "qII")
+COMMAND_META_STRUCT = struct.Struct("<BBBBdI" + "II" * 4 + "IIII")
+RECEIPT_META_STRUCT = struct.Struct("<BBBB" + "II" * 3 + "I")
+
+
+@lru_cache(maxsize=256)
+def _row_table(row: struct.Struct, count: int) -> struct.Struct:
+    """``count`` rows of one fixed layout, packed or unpacked in a single call.
+    The tables of a link keep the same sizes from one frame to the next."""
+    return struct.Struct(row.format[0] + row.format[1:] * count)
+
+
+# Up to this many rows of a table are unpacked in one call; a larger table, which
+# only a hostile frame names, takes the per-row path so no huge format is built.
+_TABLE_ROWS_AT_ONCE = 64
+
 
 NP_U8 = np.dtype("u1")
 NP_U16LE = np.dtype("<u2")
@@ -195,6 +215,8 @@ COMMAND_FIXED_END = FIXED_META_AT + COMMAND_META_BYTES  # 112
 PD_VALUE_FIELDS = ("target", "kps", "kds", "effortMin", "effortMax")
 PD_INDEX_FIELDS = ("ctrlIndices", "qposIndices", "qvelIndices")
 PD_FIELDS = PD_VALUE_FIELDS + PD_INDEX_FIELDS
+# The sections a COMMAND carries for ``substep_pd``, by field, in the order read.
+PD_SECTION_NAMES = tuple(f"substepPd.{field}" for field in PD_FIELDS)
 TARGET_FIELDS = {
     "effort": ("tau",),
     "position_pd": ("q_des", "dq_des", "kp", "kd", "tau_ff", "tau_min", "tau_max"),
@@ -306,6 +328,11 @@ def _get(obj: Any, name: str, default: Any = _MISSING, alias: str | None = None)
 
 
 def _u8(value: Any, what: str) -> int:
+    # The hot path is a plain int; bool and every other type take the long way.
+    if type(value) is int:
+        if 0 <= value <= 0xFF:
+            return value
+        raise ValueError(f"[omo] {what} {value!r} is not a u8")
     if isinstance(value, bool):
         return int(value)
     try:
@@ -318,6 +345,10 @@ def _u8(value: Any, what: str) -> int:
 
 
 def _u16(value: Any, what: str) -> int:
+    if type(value) is int:
+        if 0 <= value <= 0xFFFF:
+            return value
+        raise ValueError(f"[omo] {what} {value!r} is not a u16")
     if isinstance(value, bool):
         value = int(value)
     try:
@@ -330,6 +361,10 @@ def _u16(value: Any, what: str) -> int:
 
 
 def _u32(value: Any, what: str) -> int:
+    if type(value) is int:
+        if 0 <= value <= 0xFFFFFFFF:
+            return value
+        raise ValueError(f"[omo] {what} {value!r} is not a u32")
     if isinstance(value, bool):
         value = int(value)
     try:
@@ -342,6 +377,10 @@ def _u32(value: Any, what: str) -> int:
 
 
 def _i32(value: Any, what: str) -> int:
+    if type(value) is int:
+        if -0x80000000 <= value <= 0x7FFFFFFF:
+            return value
+        raise ValueError(f"[omo] {what} {value!r} is not an i32")
     try:
         result = int(value)
     except (TypeError, ValueError):
@@ -352,6 +391,10 @@ def _i32(value: Any, what: str) -> int:
 
 
 def _i64(value: Any, what: str) -> int:
+    if type(value) is int:
+        if -(1 << 63) <= value <= (1 << 63) - 1:
+            return value
+        raise ValueError(f"[omo] {what} {value!r} is not an i64")
     try:
         result = int(value)
     except (TypeError, ValueError):
@@ -680,6 +723,15 @@ def decode_omo_control_frame(data: Any) -> OmoFrame:
 # ---------------------------------------------------------------------------
 
 
+# Laid-out frames by layout (see ``_Writer.__init__``): bytes, meta size, section
+# offsets, string references and the extra-table offset. Bounded, so a link that
+# keeps changing shapes does not grow it without end. A gateway may encode from
+# more than one thread, so the cache is only read or changed under its lock.
+_LAYOUTS: dict[tuple, tuple[bytes, int, tuple[int, ...], tuple, int]] = {}
+_LAYOUTS_LOCK = threading.Lock()
+_LAYOUTS_MAX = 16
+
+
 class _Plan:
     __slots__ = ("fixed", "extra", "strings", "sections")
 
@@ -735,6 +787,49 @@ class _Writer:
             raise ValueError(
                 f"[omo] a frame names {len(plan.sections)} sections; at most 65535 fit"
             )
+        # What fixes the layout of every byte but the payloads and the header's
+        # per-frame fields: the type, the flags, the fixed sizes, the strings and
+        # the sections (name, dtype, dims, payload length). The command for a
+        # robot is such a layout, laid out once and then met every frame.
+        layout = (
+            ftype,
+            flags,
+            plan.fixed,
+            plan.extra,
+            tuple(plan.strings),
+            tuple(
+                (name, dtype, dims, len(payload))
+                for name, dtype, dims, payload in plan.sections
+            ),
+        )
+        with _LAYOUTS_LOCK:
+            cached = _LAYOUTS.get(layout)
+        if cached is not None:
+            template, meta_size, offsets, self.str_refs, self.extra = cached
+            out = bytearray(template)
+            self.out = out
+            self.offsets = offsets
+            # Checked every time, in the order a fresh layout checks them.
+            HEADER_STRUCT.pack_into(
+                out,
+                0,
+                OMOB_MAGIC,
+                OMOB_VERSION,
+                _u8(flags, "flags"),
+                _u8(ftype, "frame type"),
+                OMOB_HEADER_BYTES,
+                _u32(seq, "sequence"),
+                len(template) - OMOB_HEADER_BYTES,
+                float(stamp),
+                _u32(generation, "generation"),
+                meta_size,
+            )
+            out_mv = memoryview(out)
+            for (_, _, _, payload), at in zip(plan.sections, offsets):
+                if len(payload):
+                    out_mv[at : at + len(payload)] = payload
+            out_mv.release()
+            return
         encoded_strings: list[bytes | None] = []
         str_refs: list[tuple[int, int] | None] = []
         string_offset = 0
@@ -788,10 +883,13 @@ class _Writer:
             str_len,
             desc_off,
         )
-        for index, raw in enumerate(encoded_strings):
-            if raw:
-                off = str_refs[index][0]  # type: ignore[index]
-                out[str_off + off : str_off + off + len(raw)] = raw
+        if string_offset:
+            # One write for the whole table: the strings in their order, each
+            # after the previous one, a null one adding nothing.
+            out[str_off : str_off + string_offset] = b"".join(
+                raw or b"" for raw in encoded_strings
+            )
+        descriptors: list[int] = []
         for index, (name_index, dtype, dims, payload) in enumerate(plan.sections):
             if name_index < 0 or name_index >= len(str_refs):
                 raise ValueError("[omo] section name string index out of range")
@@ -804,20 +902,25 @@ class _Writer:
             if rank < 1 or rank > 4:
                 raise ValueError(f"[omo] section dims rank {rank} is not 1..4")
             checked_dims = [_u32(d, "dimension") for d in dims]
-            padded = checked_dims + [0] * (4 - rank)
-            DESCRIPTOR_STRUCT.pack_into(
-                out,
-                desc_off + DESCRIPTOR_BYTES * index,
-                name_ref[0],
-                name_ref[1],
-                dtype,
-                rank,
-                padded[0],
-                padded[1],
-                padded[2],
-                padded[3],
-                offsets[index],
-                len(payload),
+            descriptors += (
+                name_ref[0], name_ref[1], dtype, rank,
+                *checked_dims, *([0] * (4 - rank)), offsets[index], len(payload),
+            )
+        # One pack for the whole descriptor table, after every descriptor was
+        # checked in order as before: the same bytes, whichever fails first.
+        if descriptors:
+            _row_table(DESCRIPTOR_STRUCT, len(plan.sections)).pack_into(out, desc_off, *descriptors)
+        # The frame with everything but its payloads and fixed meta: what the
+        # next frame of this layout starts from.
+        with _LAYOUTS_LOCK:
+            if len(_LAYOUTS) >= _LAYOUTS_MAX:
+                _LAYOUTS.clear()
+            _LAYOUTS[layout] = (
+                bytes(out),
+                meta_size,
+                tuple(offsets),
+                tuple(str_refs),
+                extra,
             )
         out_mv = memoryview(out)
         for index, (_, _, _, payload) in enumerate(plan.sections):
@@ -829,10 +932,6 @@ class _Writer:
     def ref_pair(self, index: int) -> tuple[int, int]:
         ref = self.str_refs[index]
         return (STRREF_NULL, 0) if ref is None else ref
-
-    def write_ref(self, at: int, index: int) -> None:
-        off, length = self.ref_pair(index)
-        STR_REF_STRUCT.pack_into(self.out, at, off, length)
 
 
 class _Reader:
@@ -868,26 +967,46 @@ class _Reader:
         sections: list[OmoSection] = []
         by_name: dict[str, OmoSection] = {}
         end = meta_end
+        # Every descriptor at once (the table was just checked to lie inside
+        # the meta block); each is still judged in its turn, in order.
+        table = (
+            _row_table(DESCRIPTOR_STRUCT, desc_count).unpack_from(mv, desc_off)
+            if desc_count <= _TABLE_ROWS_AT_ONCE else ()
+        )
         for index in range(desc_count):
-            at = desc_off + index * DESCRIPTOR_BYTES
-            (
-                name_off,
-                name_len,
-                dtype,
-                rank,
-                d0,
-                d1,
-                d2,
-                d3,
-                offset,
-                byte_length,
-            ) = DESCRIPTOR_STRUCT.unpack_from(mv, at)
-            what = f"section {index}"
+            if table:
+                at = index * 10
+                (
+                    name_off,
+                    name_len,
+                    dtype,
+                    rank,
+                    d0,
+                    d1,
+                    d2,
+                    d3,
+                    offset,
+                    byte_length,
+                ) = table[at : at + 10]
+            else:
+                (
+                    name_off,
+                    name_len,
+                    dtype,
+                    rank,
+                    d0,
+                    d1,
+                    d2,
+                    d3,
+                    offset,
+                    byte_length,
+                ) = DESCRIPTOR_STRUCT.unpack_from(mv, desc_off + index * DESCRIPTOR_BYTES)
             if dtype not in DTYPES or rank < 1 or rank > 4:
-                raise _broken(f"{what} has dtype {dtype} and rank {rank}")
+                raise _broken(f"section {index} has dtype {dtype} and rank {rank}")
             all_dims = (d0, d1, d2, d3)
-            if any(dim != 0 for dim in all_dims[rank:]):
-                raise _broken(f"{what} sets a dimension past its rank")
+            past_rank = d3 | (d2 if rank < 3 else 0) | (d1 if rank < 2 else 0)
+            if past_rank:
+                raise _broken(f"section {index} sets a dimension past its rank")
             shape = all_dims[:rank]
             elements = 1
             for dim in shape:
@@ -897,7 +1016,7 @@ class _Reader:
                 if byte_length != expected:
                     shape_text = "x".join(str(d) for d in shape)
                     raise _broken(
-                        f"{what} is {byte_length} bytes; its {shape_text} of dtype {dtype} take {expected}"
+                        f"section {index} is {byte_length} bytes; its {shape_text} of dtype {dtype} take {expected}"
                     )
             if (
                 offset < meta_end
@@ -905,15 +1024,17 @@ class _Reader:
                 or offset + byte_length > len(mv)
             ):
                 raise _broken(
-                    f"{what} lies outside the frame's data area or is not 8-byte aligned"
+                    f"section {index} lies outside the frame's data area or is not 8-byte aligned"
                 )
             if offset < end:
-                raise _broken(f"{what} overlaps the section before it")
+                raise _broken(f"section {index} overlaps the section before it")
             end = offset + byte_length
-            name = self.text(name_off, name_len, f"{what}'s name")
+            if name_off + name_len > str_len:
+                raise _broken(f"section {index}'s name lies outside the string table")
+            name = _decode_utf8(mv, str_off + name_off, name_len, f"section {index}'s name")
             if name in by_name:
                 raise _broken(f'section "{name}" is described twice')
-            section = OmoSection(name, dtype, tuple(shape), offset, byte_length)
+            section = OmoSection(name, dtype, shape, offset, byte_length)
             sections.append(section)
             by_name[name] = section
         self.sections = sections
@@ -927,13 +1048,16 @@ class _Reader:
             raise _broken(f"{what} lies outside the string table")
         return _decode_utf8(self.mv, self.str_off + offset, length, what)
 
-    def string(self, at: int) -> str | None:
-        offset, length = STR_REF_STRUCT.unpack_from(self.mv, at)
+    def ref(self, offset: int, length: int) -> str | None:
+        """What a ``(offset, length)`` string reference names."""
         if offset == STRREF_NULL:
             if length != 0:
                 raise _broken("a null string reference has a length")
             return None
         return self.text(offset, length, "a string reference")
+
+    def string(self, at: int) -> str | None:
+        return self.ref(*STR_REF_STRUCT.unpack_from(self.mv, at))
 
     def typed(self, section: OmoSection, dtype: np.dtype) -> np.ndarray:
         off = section.offset
@@ -1390,7 +1514,7 @@ def encode_omo_state_frame(state: Any) -> bytearray:
         plan=plan,
     )
     out = writer.out
-    STATE_FIXED_STRUCT.pack_into(
+    STATE_META_STRUCT.pack_into(
         out,
         FIXED_META_AT,
         status_code,
@@ -1401,19 +1525,18 @@ def encode_omo_state_frame(state: Any) -> bytearray:
         nv,
         nparam,
         control_count,
-    )
-    writer.write_ref(FIXED_META_AT + 24, target_idx)
-    writer.write_ref(FIXED_META_AT + 32, reason_idx)
-    writer.write_ref(FIXED_META_AT + 40, session_idx)
-    STATE_TAIL_STRUCT.pack_into(
-        out,
-        FIXED_META_AT + 48,
+        *writer.ref_pair(target_idx),
+        *writer.ref_pair(reason_idx),
+        *writer.ref_pair(session_idx),
         0 if last_applied is None else last_applied,
         0,
         0,
     )
-    for index, name_idx in enumerate(input_name_idxs):
-        writer.write_ref(STATE_FIXED_END + index * STRREF_BYTES, name_idx)
+    if input_name_idxs:
+        refs: list[int] = []
+        for name_idx in input_name_idxs:
+            refs += writer.ref_pair(name_idx)
+        _row_table(STR_REF_STRUCT, len(input_name_idxs)).pack_into(out, STATE_FIXED_END, *refs)
     return out
 
 
@@ -1421,6 +1544,7 @@ def decode_omo_state_frame(data: Any) -> OmoStateView:
     mv, header = _data_frame_mv(data, OMO_STATE)
     input_count = U16_STRUCT.unpack_from(mv, FIXED_META_AT + 2)[0]
     reader = _Reader(mv, header, STATE_FIXED_END + input_count * STRREF_BYTES)
+    # The whole fixed meta, in one read: past ``_Reader`` the frame holds all of it.
     (
         status_code,
         flags,
@@ -1430,21 +1554,27 @@ def decode_omo_state_frame(data: Any) -> OmoStateView:
         nv,
         parameter_count,
         control_count,
-    ) = STATE_FIXED_STRUCT.unpack_from(mv, FIXED_META_AT)
-    reserved0, reserved1 = STATE_RESERVED_STRUCT.unpack_from(
-        mv, FIXED_META_AT + 56
-    )
+        target_off,
+        target_len,
+        reason_off,
+        reason_len,
+        session_off,
+        session_len,
+        last_applied,
+        reserved0,
+        reserved1,
+    ) = STATE_META_STRUCT.unpack_from(mv, FIXED_META_AT)
     if status_code >= len(STATUS_NAMES):
         raise _broken(
             f"STATE status {status_code} is not one of idle, active, stopped, fault"
         )
     if (flags & 0xC0) != 0 or reserved0 != 0 or reserved1 != 0:
         raise _broken("STATE sets reserved bits")
-    target_id = reader.string(FIXED_META_AT + 24)
+    target_id = reader.ref(target_off, target_len)
     if target_id is None or target_id == "":
         raise _broken("STATE names no target")
-    reason = reader.string(FIXED_META_AT + 32)
-    session = reader.string(FIXED_META_AT + 40)
+    reason = reader.ref(reason_off, reason_len)
+    session = reader.ref(session_off, session_len)
 
     def has(bit: int) -> bool:
         return (flags & bit) != 0
@@ -1465,11 +1595,20 @@ def decode_omo_state_frame(data: Any) -> OmoStateView:
         return section
 
     input_names: list[str] = []
-    for index in range(input_count):
-        name = reader.string(STATE_FIXED_END + index * STRREF_BYTES)
-        if name is None:
-            raise _broken("STATE names an input by a null reference")
-        input_names.append(name)
+    if input_count > 0:
+        names = (
+            _row_table(STR_REF_STRUCT, input_count).unpack_from(mv, STATE_FIXED_END)
+            if input_count <= _TABLE_ROWS_AT_ONCE
+            else ()
+        )
+        for index in range(input_count):
+            if names:
+                name = reader.ref(names[index * 2], names[index * 2 + 1])
+            else:
+                name = reader.string(STATE_FIXED_END + index * STRREF_BYTES)
+            if name is None:
+                raise _broken("STATE names an input by a null reference")
+            input_names.append(name)
 
     joints = None
     if njoints > 0:
@@ -1553,9 +1692,7 @@ def decode_omo_state_frame(data: Any) -> OmoStateView:
         session=session,
         inputs=inputs,
         last_applied_command_seq=(
-            int(STATE_TAIL_STRUCT.unpack_from(mv, FIXED_META_AT + 48)[0])
-            if has(OMO_STATE_HAS_LAST_APPLIED)
-            else None
+            int(last_applied) if has(OMO_STATE_HAS_LAST_APPLIED) else None
         ),
         joints=joints,
         qpos=qpos,
@@ -1702,7 +1839,7 @@ def encode_omo_command_frame(command: Any) -> bytearray:
         plan=plan,
     )
     out = writer.out
-    COMMAND_FIXED_STRUCT.pack_into(
+    COMMAND_META_STRUCT.pack_into(
         out,
         FIXED_META_AT,
         kind_code,
@@ -1711,14 +1848,10 @@ def encode_omo_command_frame(command: Any) -> bytearray:
         output_kind,
         float(expires_raw) if has_expires else 0.0,
         _u32(step_raw, "step_substeps") if has_step else 0,
-    )
-    writer.write_ref(FIXED_META_AT + 16, target_idx)
-    writer.write_ref(FIXED_META_AT + 24, session_idx)
-    writer.write_ref(FIXED_META_AT + 32, controller_idx)
-    writer.write_ref(FIXED_META_AT + 40, task_idx)
-    COMMAND_COUNTS_STRUCT.pack_into(
-        out,
-        FIXED_META_AT + 48,
+        *writer.ref_pair(target_idx),
+        *writer.ref_pair(session_idx),
+        *writer.ref_pair(controller_idx),
+        *writer.ref_pair(task_idx),
         nu,
         pd_count,
         len(target_pairs),
@@ -1730,6 +1863,8 @@ def encode_omo_command_frame(command: Any) -> bytearray:
 def decode_omo_command_frame(data: Any) -> OmoCommand:
     mv, header = _data_frame_mv(data, OMO_COMMAND)
     reader = _Reader(mv, header, COMMAND_FIXED_END)
+    # The whole fixed meta, in one read: past ``_Reader`` the frame holds all of it.
+    fixed = COMMAND_META_STRUCT.unpack_from(mv, FIXED_META_AT)
     (
         kind_code,
         mode_byte,
@@ -1737,10 +1872,8 @@ def decode_omo_command_frame(data: Any) -> OmoCommand:
         output_kind,
         expires_raw,
         step_substeps,
-    ) = COMMAND_FIXED_STRUCT.unpack_from(mv, FIXED_META_AT)
-    nu, pd_count, target_count, reserved = COMMAND_COUNTS_STRUCT.unpack_from(
-        mv, FIXED_META_AT + 48
-    )
+    ) = fixed[:6]
+    nu, pd_count, target_count, reserved = fixed[14:18]
     if (flags & 0xE0) != 0 or reserved != 0:
         raise _broken("COMMAND sets reserved bits")
 
@@ -1748,15 +1881,15 @@ def decode_omo_command_frame(data: Any) -> OmoCommand:
         return (flags & bit) != 0
 
     substep_pd: dict[str, np.ndarray] = {}
-    for field in PD_VALUE_FIELDS:
-        section = reader.section(f"substepPd.{field}")
+    for field, section_name in zip(PD_VALUE_FIELDS, PD_SECTION_NAMES):
+        section = reader.section(section_name)
         if section is None:
             continue
         if section.dtype != OMOB_F32LE:
             raise _broken(f"COMMAND substepPd.{field} is not float32")
         substep_pd[field] = reader.typed(section, NP_F32LE)
-    for field in PD_INDEX_FIELDS:
-        section = reader.section(f"substepPd.{field}")
+    for field, section_name in zip(PD_INDEX_FIELDS, PD_SECTION_NAMES[len(PD_VALUE_FIELDS):]):
+        section = reader.section(section_name)
         if section is None:
             continue
         if section.dtype != OMOB_I32LE:
@@ -1809,13 +1942,13 @@ def decode_omo_command_frame(data: Any) -> OmoCommand:
         substep_pd=substep_pd if substep_pd else None,
     )
     return OmoCommand(
-        target_id=reader.string(FIXED_META_AT + 16),
+        target_id=reader.ref(fixed[6], fixed[7]),
         generation=header.generation,
         sequence=header.seq,
         stamp=header.stamp,
-        session=reader.string(FIXED_META_AT + 24),
-        controller=reader.string(FIXED_META_AT + 32),
-        task=reader.string(FIXED_META_AT + 40),
+        session=reader.ref(fixed[8], fixed[9]),
+        controller=reader.ref(fixed[10], fixed[11]),
+        task=reader.ref(fixed[12], fixed[13]),
         kind=kind,
         mode=mode,
         output_kind=output_kind,
@@ -1864,28 +1997,28 @@ def encode_omo_receipt_frame(receipt: Any) -> bytearray:
         plan=plan,
     )
     out = writer.out
-    RECEIPT_FIXED_STRUCT.pack_into(
+    RECEIPT_META_STRUCT.pack_into(
         out,
         FIXED_META_AT,
         1 if bool(_get(receipt, "accepted")) else 0,
         flags,
         kind_code,
         0,
+        *writer.ref_pair(reason_idx),
+        *writer.ref_pair(target_idx),
+        *writer.ref_pair(session_idx),
+        0,
     )
-    writer.write_ref(FIXED_META_AT + 4, reason_idx)
-    writer.write_ref(FIXED_META_AT + 12, target_idx)
-    writer.write_ref(FIXED_META_AT + 20, session_idx)
-    U32_STRUCT.pack_into(out, FIXED_META_AT + 28, 0)
     return out
 
 
 def decode_omo_receipt_frame(data: Any) -> OmoReceipt:
     mv, header = _data_frame_mv(data, OMO_RECEIPT)
     reader = _Reader(mv, header, FIXED_META_AT + RECEIPT_META_BYTES)
-    accepted, flags, kind, reserved0 = RECEIPT_FIXED_STRUCT.unpack_from(
+    # The whole fixed meta, in one read: past ``_Reader`` the frame holds all of it.
+    accepted, flags, kind, reserved0, reason_off, reason_len, target_off, target_len, session_off, session_len, reserved1 = RECEIPT_META_STRUCT.unpack_from(
         mv, FIXED_META_AT
     )
-    reserved1 = U32_STRUCT.unpack_from(mv, FIXED_META_AT + 28)[0]
     if accepted > 1 or kind > 2 or (flags & 0xE0) != 0 or reserved0 != 0 or reserved1 != 0:
         raise _broken("RECEIPT carries a value v1 does not define")
 
@@ -1894,11 +2027,11 @@ def decode_omo_receipt_frame(data: Any) -> OmoReceipt:
 
     if has(OMO_RECEIPT_HAS_KIND) and not has(OMO_RECEIPT_HAS_CONTEXT):
         raise _broken("RECEIPT has a kind without a context")
-    reason = reader.string(FIXED_META_AT + 4)
+    reason = reader.ref(reason_off, reason_len)
     if has(OMO_RECEIPT_HAS_REASON) != (reason is not None):
         raise _broken("RECEIPT flags and its reason disagree")
-    target_id = reader.string(FIXED_META_AT + 12)
-    session = reader.string(FIXED_META_AT + 20)
+    target_id = reader.ref(target_off, target_len)
+    session = reader.ref(session_off, session_len)
     if has(OMO_RECEIPT_HAS_CONTEXT) != (
         target_id is not None and session is not None
     ):
@@ -2108,14 +2241,10 @@ def _encode_sensor_prepared(
     SENSOR_FIXED_STRUCT.pack_into(
         out, FIXED_META_AT, len(prepared), 0, writer.extra, 0, 0
     )
-    for index, (item, (id_idx, section_idx)) in enumerate(zip(prepared, refs, strict=True)):
-        at = writer.extra + index * SENSOR_ENTRY_BYTES
-        id_off, id_len = writer.ref_pair(id_idx)
-        ENTRY_STRUCT.pack_into(
-            out,
-            at,
-            id_off,
-            id_len,
+    entries: list[Any] = []
+    for item, (id_idx, section_idx) in zip(prepared, refs, strict=True):
+        entries += (
+            *writer.ref_pair(id_idx),
             item["kind_code"],
             item["channel"],
             item["flags"],
@@ -2130,6 +2259,8 @@ def _encode_sensor_prepared(
             section_idx,
             item["depth_scale"],
         )
+    # One pack for the whole entry table: the rows of ``ENTRY_STRUCT`` next to each other.
+    _row_table(ENTRY_STRUCT, len(prepared)).pack_into(out, writer.extra, *entries)
     return out
 
 
@@ -2177,8 +2308,19 @@ def decode_omo_sensor_frame(data: Any) -> list[OmoSensorEntry]:
         )
     used: set[int] = set()
     entries: list[OmoSensorEntry] = []
+    # Every entry row at once (the table was just checked to lie inside the
+    # meta block); each is still judged in its turn, in order.
+    table = (
+        _row_table(ENTRY_STRUCT, count).unpack_from(mv, entries_off)
+        if count <= _TABLE_ROWS_AT_ONCE
+        else ()
+    )
     for index in range(count):
         at = entries_off + index * SENSOR_ENTRY_BYTES
+        if table:
+            row = table[index * 15 : index * 15 + 15]
+        else:
+            row = ENTRY_STRUCT.unpack_from(mv, at)
         (
             _id_off,
             _id_len,
@@ -2195,7 +2337,7 @@ def decode_omo_sensor_frame(data: Any) -> list[OmoSensorEntry]:
             channels,
             desc_index,
             depth_scale_raw,
-        ) = ENTRY_STRUCT.unpack_from(mv, at)
+        ) = row
         if (
             kind_code >= len(SENSOR_KIND_NAMES)
             or (flags & ~0x03) != 0
