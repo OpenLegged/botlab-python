@@ -64,10 +64,14 @@ runtime = [
   "onnxruntime>=1.18",
   "websockets>=13.1,!=14.*,!=15.*",
 ]
+# Runs control plans in one compiled loop (see docs/runtime-design.md). Without it the
+# same plans run through NumPy with the same results.
+fast = ["numba>=0.58"]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",
   "botlab-python[runtime]",
+  "botlab-python[fast]",
   "botlab-python[serve]",
   # Enables the packaging-time ONNX asset validation in dev/CI; without it
   # botlab build packages model bytes as-is.

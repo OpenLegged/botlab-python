@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from .._compat import zip
-from ._batch import build_program
+from . import _batch, _tape
 from ._plan_description import (
     PLAN_DESCRIPTION_VERSION,
     PlanDescription,
@@ -484,10 +484,16 @@ class PlanExecutor:
             raise
 
     def _build_program(self):
-        """Group same-kind steps for the Python path (not when a kernel runs the plan)."""
+        """Prepare the Python path (not when a kernel runs the plan): the compiled loop where
+        Numba is installed, otherwise same-kind steps grouped with NumPy."""
         self._program = None
         if self._kernel_plan is None:
-            self._program = build_program(self._steps)
+            self._program = _tape.build_program(self._steps, _run_plain_step)
+            if self._program is None:
+                self._program = _batch.build_program(self._steps)
+                return
+            # The compiled loop moved arrays that the descriptions guard by identity.
+            self._descriptions = _describe_schedule(self._steps)
 
     def _run_rest(self, program, position, frame):
         """Run what ``program[position:]`` has not done, node by node in schedule order.
@@ -578,7 +584,7 @@ class PlanExecutor:
             for position, item in enumerate(program):
                 if type(item) is tuple:
                     _run_plain_step(item, frame)
-                elif not item.run():
+                elif not item.run(frame):
                     self._run_rest(program, position, frame)
                     return
             return
@@ -608,6 +614,9 @@ class PlanExecutor:
             reset = getattr(compiled["processor"], "reset", None)
             if reset is not None:
                 reset()
+        for item in self._program or ():
+            if type(item) is not tuple:
+                item.recheck()
 
     def dispose(self):
         errors = []

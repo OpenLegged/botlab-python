@@ -92,6 +92,9 @@ class _Unit:
         self._compute = self._class.compute
         self._dicts = [vars(processor) for processor in processors]
 
+    def recheck(self):
+        """Grouped nodes look for a replaced ``compute`` at every step."""
+
     def _intact(self):
         if self._class.compute is not self._compute:
             return False
@@ -100,7 +103,7 @@ class _Unit:
                 return False
         return True
 
-    def run(self):
+    def run(self, _frame=None):
         """Compute every member; ``False`` when the executor must run them one by one."""
         return self._intact() and self._run()
 

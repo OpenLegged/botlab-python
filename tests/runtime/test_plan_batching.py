@@ -8,13 +8,19 @@ and compares every output buffer of every node as raw bytes.
 import numpy as np
 import pytest
 
-from botlab._runtime import _batch
+from botlab._runtime import _batch, _tape
 from botlab._runtime._batch import _Unit
 from botlab._runtime._executor import PlanExecutor
 from botlab._runtime._processors import build_registry
 from botlab.sdk._runtime_types import Frame
 
 FRAMES, BODIES, DOFS = 40, 5, 6
+
+
+@pytest.fixture(autouse=True)
+def grouped_with_numpy(monkeypatch):
+    """These tests cover the path without Numba. ``test_plan_tape`` covers the compiled loop."""
+    monkeypatch.setattr(_tape, "ENABLED", False)
 
 
 def node(node_id, node_type, **data):
