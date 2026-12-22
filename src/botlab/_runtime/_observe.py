@@ -286,7 +286,7 @@ class ObservationProgram:
         if kind == ENTRY_QUATERNION:
             place = int(self.quaternions[index])
             return ObservationError(
-                f"[observations] qpos[{place}:{place + 4}] is not a unit quaternion (quaternion {index})"
+                f"[observations] qpos[{place}:{place + 4}] is not a unit quaternion (a floating base or a ball joint)"
             )
         binding = self.bindings[self._of_row[row]]
         where = f'node {binding["nodeId"]} ({binding["type"]})'

@@ -286,10 +286,6 @@ class LocalRuntimeSession:
         # handed to the registered scene event receiver, if any, and readable
         # back through ``Simulation.scene_events`` for the rest of the step.
         self._scene_events = []
-        #: Who decides whether a step publishes its own metrics and command readback (a host
-        #: that publishes them when its telemetry is asked for); None: every step, as a local
-        #: run does.
-        self._telemetry_due = None
         self._scene_event_receiver = None
         self._registry = registry
         self._path_resolver = path_resolver
@@ -713,15 +709,6 @@ class LocalRuntimeSession:
                     "use distinct project metric names"
                 )
             self._metric_bindings.append((name, processor, slot))
-
-    def publish_step_telemetry(self, output):
-        """Publish a step's metrics and command readback into its output: what a telemetry
-        carries. A host that asks for telemetry at a rate calls this for those steps only,
-        before the plan runs again (the metric buffers still hold the step's values then)."""
-        self._publish_plan_metrics()
-        # The output is frozen for the step's own fields; these two are filled in when asked for.
-        object.__setattr__(output, "metrics", dict(self._metrics))
-        object.__setattr__(output, "readback", self.command_readback() if self._command_node_ids else {})
 
     def _publish_plan_metrics(self):
         if not self._metric_bindings:
@@ -2232,12 +2219,7 @@ class LocalRuntimeSession:
                 )
                 ctrl = ctrl.tolist() if ctrl is not None else None
         else:
-            # Metrics and readback are telemetry: a host that publishes them when its telemetry
-            # is asked for says so through ``telemetry_due`` (``publish_step_telemetry``).
-            due = self._telemetry_due
-            self._telemetry_full = due is None or due()
-            if self._telemetry_full:
-                self._publish_plan_metrics()
+            self._publish_plan_metrics()
             action = (
                 {plan["robot_id"]: self._policy_action(plan) for plan in plans}
                 if self._groups else self._policy_action(plans[0])
@@ -2259,8 +2241,7 @@ class LocalRuntimeSession:
             completed=self.completed, metrics=dict(self._metrics),
             decisions=decisions, scene_events=list(self._scene_events),
             calls=self._step_inference_calls, inference_ms=self._step_inference_ns / 1e6,
-            readback=(self.command_readback()
-                      if self._command_node_ids and self._telemetry_full else {}),
+            readback=self.command_readback() if self._command_node_ids else {},
             claimed_keys=sorted(
                 self._queried_keys | self._declared_user_input_key_codes
             ),

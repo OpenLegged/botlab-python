@@ -799,6 +799,15 @@ def build_program(steps, run_step):
     return program
 
 
+def compile_kernels():
+    """Fill Numba's cache with every compiled function of this package. False without Numba."""
+    if kernel() is None:
+        return False
+    from . import _observe_kernel  # noqa: F401  (compiled as it is imported)
+
+    return True
+
+
 if __name__ == "__main__":
-    # Compile the loop into Numba's cache ahead of the first controller.
-    raise SystemExit(0 if kernel() else "the compiled loop needs Numba: pip install 'botlab-python[fast]'")
+    # Ahead of the first controller: none compiles anything as it starts.
+    raise SystemExit(0 if compile_kernels() else "the compiled loop needs Numba: pip install 'botlab-python[fast]'")
