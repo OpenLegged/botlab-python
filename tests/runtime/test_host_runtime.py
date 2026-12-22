@@ -1987,7 +1987,7 @@ class PooledModelBindingTest(unittest.TestCase):
 
             def run(self):
                 self.outputs["code"][...] = self.inputs["input"].astype(np.int64) + 1
-                self.outputs["hidden"][...] = self.inputs["input"]
+                # ``hidden`` is left as the runtime last wrote it.
 
         bound = Bound()
 
