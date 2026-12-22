@@ -510,6 +510,7 @@ class PlanExecutor:
         # replaced ``compute`` would run at once (``step`` looks at those);
         # None holds nothing.
         self._held = self._held_readers = self._held_classes = self._held_watched = None
+        self._held_classes_intact = False
 
     @property
     def observation_bindings(self):
@@ -743,6 +744,7 @@ class PlanExecutor:
         lives until it is disposed.
         """
         self._held = self._held_readers = self._held_classes = self._held_watched = None
+        self._held_classes_intact = False
         readers = {}
         for _node_id, _kind, processor, links, _inputs in self._steps:
             for source, _slot, _target in links:
@@ -789,16 +791,23 @@ class PlanExecutor:
             tuple(reader for reader in self._held_readers if id(reader) not in lowered)
             if self._held_readers else ()
         )
+        self._look_held_classes()
+
+    def _look_held_classes(self):
+        """Whether every reader class still has the ``compute`` that was audited: looked at
+        when the plan is built and at every reset, as the compiled loop does for its members."""
+        self._held_classes_intact = self._held_classes is not None and all(
+            _COMPUTE[cls] is vars(cls).get("compute") for cls in self._held_classes)
 
     def _holds_intact(self):
         """Whether the held constants can stay held: every reader class still has
-        the ``compute`` that was audited, every reader a replacement on which
-        would run now still its own (inside ``available_metrics`` the loop is
-        off and that is every reader), and the observation accessors the
-        originals (a fill goes through them whenever it does copy)."""
+        the ``compute`` that was audited (looked at when the plan was built and at every
+        reset), every reader a replacement on which would run now still its own (inside
+        ``available_metrics`` the loop is off and that is every reader), and the observation
+        accessors the originals (a fill goes through them whenever it does copy)."""
         watched = self._held_readers if self._program is None else self._held_watched
         return (
-            all(_COMPUTE[cls] is vars(cls).get("compute") for cls in self._held_classes)
+            self._held_classes_intact
             and all(map(_own_compute, watched))
             and ObservationProcessor.set_data is SET_DATA
             and ObservationProcessor.set_output_data is SET_OUTPUT_DATA
@@ -811,6 +820,7 @@ class PlanExecutor:
             processor._constant_hold = False
             processor._constant_buffer = None
         self._held = self._held_readers = self._held_classes = self._held_watched = None
+        self._held_classes_intact = False
         for item in self._program or ():
             if type(item) is _tape.TapeUnit:
                 item.drop_holds()
@@ -936,6 +946,7 @@ class PlanExecutor:
         for item in self._program or ():
             if type(item) is not tuple:
                 item.recheck()
+        self._look_held_classes()
         # The loop runs a member's replaced ``compute`` from now on: every reader
         # is looked at again. So is a held constant whose accessors were replaced
         # on the instance: it is filled through them again, like one that never held.

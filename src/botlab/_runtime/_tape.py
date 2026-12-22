@@ -687,6 +687,7 @@ class TapeUnit:
         # The counters the kernel counts with are the processors' own from here on.
         for processor, names, offset in self._borrowed:
             processor._counters.bind(state[offset:offset + len(names)])
+        self._numbers = self._code[:, 1].tolist()  # the member of every row, as a Python list
         # Read afresh every step (``_live``, (processor, slot, offset, length)) and copied in
         # one call per contiguous stretch (``_copies``); what the observation program writes
         # itself (``_fed``) is copied by no one.
@@ -746,33 +747,35 @@ class TapeUnit:
                 return
 
     def recheck(self):
-        """Look for a replaced ``compute`` again at the next step (after compiling and every reset)."""
-        self._checked = False
+        """Look for a replaced ``compute`` again at the next step (after compiling and every
+        reset): ``_replaced`` is unknown (None) until a step asks."""
+        self._replaced, self._checked = None, False
+
+    def _look(self):
+        """Whether a member replaced its ``compute``, and whether its class still has the one the
+        rows were lowered from: settled once, and again after the next ``recheck``."""
+        self._replaced = (any(_overridden(member[2]) for member in self.members)
+                          or not all(map(_original, self._classes)))
+        self._checked = True
 
     def drop_holds(self):
         """The executor stopped holding these constants: copy them in again at the next run."""
         self._held_buffers = None
 
-    def _intact(self):
-        """Settled once per compile and reset (``recheck``): whether a member replaced its
-        ``compute`` and whether its class still has the one the rows were lowered from."""
-        if not self._checked:
-            self._replaced = (any(_overridden(member[2]) for member in self.members)
-                              or not all(map(_original, self._classes)))
-            self._checked = True
-        return not self._replaced
-
     def run(self, frame):
         """Compute every member. ``False``, with nothing done, when the executor has to do it."""
-        if not self._intact():
+        if self._replaced is None:
+            self._look()
+        if self._replaced:
             return False
         live = self._live
         if live:
-            buffers = [processor.output_buffers[slot] for processor, slot, _o, _l in live]
+            buffers = [processor.output_buffers[slot] for processor, slot, _offset, _length in live]
             if list(map(len, buffers)) != self._lengths or not self._copy_in(buffers, self._copies):
                 return False
-        if self._held:
-            buffers = [processor.output_buffers[slot] for processor, slot in self._held]
+        held = self._held
+        if held:
+            buffers = [processor.output_buffers[slot] for processor, slot in held]
             # A held constant keeps its buffer until a reset or a replay's set_data
             # hands it another: only then is its part of the block written again.
             if self._held_buffers is None or any(map(is_not, buffers, self._held_buffers)):
@@ -783,17 +786,16 @@ class TapeUnit:
             view[:] = limits
         time, index = (math.nan, math.nan) if frame is None else (float(frame.time), float(frame.index))
         begin, end = self._range
-        while begin < end:
-            stopped = self._run(self._code, begin, end, *self._tables, time, index)
-            if stopped < 0:
-                break
-            # The processor of this row's step decides: it raises, or computes what the loop would not.
-            number = self._code[stopped, 1]
-            kind, target, begin = self._actions[number]
+        tables, run, actions, numbers = self._tables, self._run, self._actions, self._numbers
+        stopped = run(self._code, begin, end, *tables, time, index)
+        # The processor of this row's step decides: it raises, or computes what the loop would not.
+        while stopped >= 0:
+            kind, target, begin = actions[numbers[stopped]]
             if kind == "step":
                 self._run_step(target, frame)
             else:
                 target.run(frame)
+            stopped = run(self._code, begin, end, *tables, time, index)
         return True
 
     @staticmethod
@@ -804,8 +806,6 @@ class TapeUnit:
         except (TypeError, ValueError):  # Not one-dimensional float32: the processors decide.
             return False
         return True
-
-
 
 
 def _is_branching(item):
