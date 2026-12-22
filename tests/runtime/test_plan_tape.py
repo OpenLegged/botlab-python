@@ -265,7 +265,8 @@ def test_a_held_constant_is_copied_into_the_loop_once_per_buffer(monkeypatch, co
     unit = reading_unit(loop)
     constant = loop.get_processor("k")
     assert constant._constant_hold
-    assert unit._held == [(constant, 0)] and unit._live == [(loop.get_processor("x"), 0)]
+    assert unit._held == [(constant, 0)]
+    assert [read[:2] for read in unit._live] == [(loop.get_processor("x"), 0)]  # fed by nothing: copied
     for executor in pair:
         fill_constant(executor)
     for index in range(4):

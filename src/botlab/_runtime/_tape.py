@@ -20,6 +20,7 @@ Numba is optional (``botlab-python[fast]``). Without it ``_batch`` groups the no
 import logging
 import math
 import os
+import weakref
 from functools import partial
 from operator import is_not
 
@@ -53,6 +54,25 @@ ENABLED = True
 
 #: The fewest nodes in a row worth one call of the loop.
 MIN_NODES = 2
+
+#: Where the loop reads an observation processor's buffer: processor -> [(unit, slot, offset,
+#: length)], for the observation program (``_observe``) to write those places itself.
+_READERS = weakref.WeakKeyDictionary()
+
+
+def readers_of(processor):
+    """The compiled loop's places that read ``processor``'s buffer, live units only."""
+    entries = _READERS.get(processor)
+    if not entries:
+        return ()
+    live = []
+    for entry in entries:
+        unit = entry[0]()
+        if unit is not None:
+            live.append((unit, *entry[1:]))
+    if len(live) != len(entries):
+        _READERS[processor] = [entry for entry in entries if entry[0]() is not None]
+    return live
 
 _FLOAT32 = np.dtype(np.float32)
 _kernel = None
@@ -100,12 +120,16 @@ class _Tables:
         ``run`` copies the rest in without touching its part of the block."""
         inside = {id(member[2]) for member in members if type(member[2]) is not ObservationProcessor}
         self.reads = {}  # (id(processor), slot) -> (processor, slot, offset, length)
-        for held in (False, True):
+        # The observations come after the rest of what is read afresh, as one stretch: what the
+        # observation program writes itself (``TapeUnit.feed``) leaves a block that is still
+        # contiguous, copied in one call.
+        for held, observation in ((False, False), (False, True), (True, False), (True, True)):
             for member in members:
                 for processor, slot, _ in member[3]:
                     key = (id(processor), slot)
                     if (key not in self.reads and id(processor) not in inside
-                            and id(processor) not in self._outputs and _is_held(processor) == held):
+                            and id(processor) not in self._outputs and _is_held(processor) == held
+                            and (type(processor) is ObservationProcessor) == observation):
                         length = len(processor.output_buffers[slot])
                         self.reads[key] = (processor, slot, self._reserve(length), length)
         self.live = []  # (offset in reals, the array to copy there before every call)
@@ -654,20 +678,68 @@ class TapeUnit:
     def bind(self, run, code, *tables):
         ints, reals, _table, values, state = tables
         self._run, self._code, self._tables = run, code, tables
+        #: The loop's own block: where the observation program writes what it feeds this unit.
+        self.values = values
         self._state_base = self._state_range.start
         self._state = state[self._state_range]
         self._limits = [(reals[offset:offset + array.size], array) for offset, array in self._limits]
+        # Read afresh every step (``_live``, (processor, slot, offset, length)) and copied in
+        # one call per contiguous stretch (``_copies``); what the observation program writes
+        # itself (``_fed``) is copied by no one.
+        self._fed = []
+        self._plan()
+        for read in self._live:
+            if type(read[0]) is ObservationProcessor:
+                unit = weakref.ref(self)
+                entries = _READERS.setdefault(read[0], [])
+                if not any(entry[0] is unit and entry[1] == read[1] for entry in entries):
+                    entries.append((unit, *read[1:]))
         # Each part of the block is contiguous: ``start_unit`` reserves the held reads last.
-        if self._live:
-            first, last = self._live[0], self._live[-1]
-            self._block = values[first[2]:last[2] + last[3]]
-            self._lengths = [length for *_, length in self._live]
-            self._live = [(processor, slot) for processor, slot, *_ in self._live]
         if self._held:
             first, last = self._held[0], self._held[-1]
             self._held_block = values[first[2]:last[2] + last[3]]
             self._held = [(processor, slot) for processor, slot, *_ in self._held]
             self._held_buffers = None  # nothing copied in yet
+
+    def _plan(self):
+        """What is copied in at every run: ``_live`` in stretches of neighbouring places."""
+        live = self._live
+        self._lengths = [read[3] for read in live]
+        self._copies = []
+        begin = 0
+        while begin < len(live):
+            end = begin
+            while (end + 1 < len(live)
+                   and live[end + 1][2] == live[end][2] + live[end][3]):
+                end += 1
+            first, last = live[begin], live[end]
+            self._copies.append((begin, end + 1, self.values[first[2]:last[2] + last[3]]))
+            begin = end + 1
+
+    def feed(self, processor, slot, program):
+        """The observation program ``program`` writes this unit's place for ``processor``'s buffer
+        ``slot`` itself from now on: the place is ``(offset, length)``, or ``None`` if the unit
+        does not read it. The unit keeps the program alive as long as it is fed by it."""
+        for read in self._fed:
+            if read[0] is processor and read[1] == slot:
+                return read[2], read[3]
+        for read in self._live:
+            if read[0] is processor and read[1] == slot:
+                self._live.remove(read)
+                self._fed.append((*read, program))
+                self._plan()
+                return read[2], read[3]
+        return None
+
+    def unfeed(self, processor, slot, program=None):
+        """The program no longer writes that place: the buffer is copied in again."""
+        for read in self._fed:
+            if read[0] is processor and read[1] == slot and (program is None or read[4] is program):
+                self._fed.remove(read)
+                self._live.append(read[:4])
+                self._live.sort(key=lambda read: read[2])
+                self._plan()
+                return
 
     def recheck(self):
         """Look for a replaced ``compute`` again at the next step (after compiling and every reset)."""
@@ -690,16 +762,17 @@ class TapeUnit:
         """Compute every member. ``False``, with nothing done, when the executor has to do it."""
         if not self._intact():
             return False
-        if self._live:
-            buffers = [processor.output_buffers[slot] for processor, slot in self._live]
-            if list(map(len, buffers)) != self._lengths or not self._copy_in(buffers, self._block):
+        live = self._live
+        if live:
+            buffers = [processor.output_buffers[slot] for processor, slot, _o, _l in live]
+            if list(map(len, buffers)) != self._lengths or not self._copy_in(buffers, self._copies):
                 return False
         if self._held:
             buffers = [processor.output_buffers[slot] for processor, slot in self._held]
             # A held constant keeps its buffer until a reset or a replay's set_data
             # hands it another: only then is its part of the block written again.
             if self._held_buffers is None or any(map(is_not, buffers, self._held_buffers)):
-                if not self._copy_in(buffers, self._held_block):
+                if not self._copy_in(buffers, ((0, len(buffers), self._held_block),)):
                     return False
                 self._held_buffers = buffers
         for view, limits in self._limits:
@@ -724,9 +797,10 @@ class TapeUnit:
         return True
 
     @staticmethod
-    def _copy_in(buffers, block):
+    def _copy_in(buffers, copies):
         try:
-            np.concatenate(buffers, out=block, casting="no")
+            for begin, end, block in copies:
+                np.concatenate(buffers[begin:end], out=block, casting="no")
         except (TypeError, ValueError):  # Not one-dimensional float32: the processors decide.
             return False
         return True
