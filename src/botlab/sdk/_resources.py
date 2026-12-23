@@ -12,7 +12,7 @@ from ._declaration import (
     _non_empty_string,
 )
 from ._runtime_types import _entity_targets
-from ._signal import Signal, _as_signal, _numeric_signal
+from ._signal import Signal, _as_signal, _numeric_signal, constant
 from ._vectors import _finite_values, _non_negative_integer, _positive_integer
 
 
@@ -146,8 +146,21 @@ class Motion:
     def source(self):
         return str(botlab_host.resourceSource(self.id))
 
+    def align_heading(self, *, to, root_body=0, start_time=0.0):
+        """Return a sampling view with the clip's starting yaw matched to ``to``.
+
+        Supply one wxyz quaternion (e.g. robot.imu(order=[0, 1, 2, 3])).
+        On the first control step after each reset, capture the yaw difference
+        and the pivot at ``root_body`` (name or index) at ``start_time`` seconds.
+        This anchor is independent of any lookahead or loop in sample().
+        Keep the original Motion for load(), reset and the source Ghost.
+        """
+        from ._motion import _HeadingAlignedMotion
+
+        return _HeadingAlignedMotion(self, to, root_body, start_time)
+
     def sample(self, time, *, channel, indices, interpolation="linear", loop=False, preview=False):
-        """Sample absolute motion channels at a Signal time in seconds.
+        """Sample absolute motion channels at a constant or Signal time in seconds.
 
         Selections preserve explicit order; names require motion metadata. Linear
         quaternion sampling uses shortest-path SLERP. Output width follows selection.
@@ -168,6 +181,8 @@ class Motion:
         data = _motion_source_data(self)
         data.update({"channel": channel, "indices": indices, "interpolation": interpolation,
                      "loop": loop, "preview": preview})
+        if isinstance(time, (float, int)):
+            time = constant(time, size=1)
         return Signal("proc-motion-sample", f"motion-{channel}", data, (_numeric_signal(time),))
 
     async def load(self):
