@@ -55,7 +55,8 @@ _SPATIAL_BATCH_OPERATIONS = (
 class _Arena:
     """One float32 array the outputs of grouped nodes are carved from."""
 
-    def __init__(self):
+    def __init__(self, undo=None):
+        self._undo = undo
         self.size = 0
         self.data = None
         self._views = {}
@@ -71,7 +72,11 @@ class _Arena:
     def view(self, offset, length):
         return self.data[offset:offset + length]
 
-    def register(self, view, offset):
+    def bind_output(self, buffers, view, offset):
+        if self._undo is not None:
+            view[:] = buffers[0]
+            self._undo(buffers, 0, buffers[0], view)
+        buffers[0] = view
         self._views[id(view)] = (offset, view)
 
     def offset_of(self, buffer):
@@ -120,8 +125,7 @@ class _Unit:
         """Hand each member ``(offset, length)`` of the arena as its output buffer."""
         for member, (offset, length) in zip(self.members, outputs):
             view = arena.view(offset, length)
-            member[2].output_buffers[0] = view
-            arena.register(view, offset)
+            arena.bind_output(member[2].output_buffers, view, offset)
 
 
 def _single_output(processor):
@@ -257,8 +261,8 @@ class _MotionUnit(_Unit):
             entry["block"] = block
             for row, number in enumerate(entry["numbers"]):
                 view = block[row]
-                self.members[number][2].output_buffers[0] = view
-                arena.register(view, entry["base"] + row * width)
+                buffers = self.members[number][2].output_buffers
+                arena.bind_output(buffers, view, entry["base"] + row * width)
 
     def prepare(self, arena):
         self._times.prepare(arena)
@@ -918,7 +922,7 @@ _FACTORIES = (
 # ---------------------------------------------------------------------------
 
 
-def build_program(steps):
+def build_program(steps, undo=None):
     """Order ``steps`` into a list of plain steps and units, or ``None``.
 
     ``steps`` are the executor's ``(node_id, kind, processor, links, inputs)``
@@ -977,7 +981,7 @@ def build_program(steps):
             unit_of[index] = len(units)
         units.append((unit, members))
 
-    arena = _Arena()
+    arena = _Arena(undo)
     for unit, _ in units:
         unit.reserve(arena)
     arena.allocate()
