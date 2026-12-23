@@ -141,7 +141,14 @@ def test_bad_joint_layout_and_indirect_actuator_rejected():
         MujocoPhysics.from_xml_string(HINGE_XML.replace('gear="1"', 'gear="2"'), mujoco, resources=[config])
 
 
-def test_velocity_pd_checks_target_before_reducing_to_torque(tmp_path):
+@pytest.mark.parametrize(("control", "error"), [
+    ("robot.velocity_pd(constant([2]).action())", "velocity"),
+    ("robot.velocity_pd(constant([0]).action(), kp=[3])", "gains.kp"),
+    ("robot.velocity_pd(constant([0]).action(), effort_limit=[5])", "effort"),
+    ("robot.effort_control(constant([5]).action())", "effort"),
+    ("robot.effort_control(constant([0]).action(), effort_limit=[5])", "effort"),
+])
+def test_processor_rejects_invalid_inputs_before_clipping_to_torque(tmp_path, control, error):
     (tmp_path / "main.py").write_text(MAIN)
     (tmp_path / "robot.xml").write_text(HINGE_XML)
     (tmp_path / "controller.py").write_text("""
@@ -149,15 +156,17 @@ from botlab import PolicyController, Robot, project, constant
 project("Speed", control_hz=50, physics_hz=200)
 robot = Robot("robot.xml", config={
     "actionDimension": 1, "jointNames": ["hinge"], "jointQposOffset": 0, "jointQvelOffset": 0,
-    "kp": 1, "limits": {"velocity": [-1, 1], "effort": [-4, 4]},
+    "kp": 1, "limits": {"velocity": [-1, 1], "effort": [-4, 4], "gains": {"kp": [0, 2]}},
 })
 def create_controller(sim):
-    return PolicyController(robot, control=robot.velocity_pd(constant([2]).action()))
-""")
-    with open_headless(tmp_path) as run:
-        with pytest.raises(ValueError, match="limits.velocity"):
-            run.step()
-        assert run.physics.data.time == 0
+    return PolicyController(robot, control=CONTROL)
+""".replace("CONTROL", control))
+    with pytest.raises(ValueError, match=f"limits.{error}"):
+        with open_headless(tmp_path) as run:
+            try:
+                run.step()
+            finally:
+                assert run.physics.data.time == 0
 
 
 def test_each_robot_uses_its_own_limits_when_joint_names_match():

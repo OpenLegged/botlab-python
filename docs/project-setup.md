@@ -103,6 +103,8 @@ limits:
 | `torqueSpeed` | 每个关节都要填写一条曲线。`max_effort` 为正数，`0 < rated_speed < no_load_speed`。沿运动方向的允许力矩从额定转速开始线性降低，到空载转速为零，反向制动仍可使用峰值。 |
 
 位置、速度、力矩与增益都接受统一范围或逐关节范围。控制指令越界会在推进物理前报错。
+`robot.velocity_pd` 手动指定的 `kp` 和 `effort_limit` 也受预设约束。
+`robot.effort_control` 在裁剪之前检查力矩目标和预算，避免控制器掩盖越界输入。
 原生仿真在每次物理子步根据当前速度重新计算力矩范围，对实际力矩限幅。
 无 `limits` 的原有仿真项目继续使用原配置。迁移时用 `limits.position` 代替
 `jointPositionLimits`，用 `limits.effort` 代替 `effortLimit`，用 `limits.torqueSpeed` 代替顶层

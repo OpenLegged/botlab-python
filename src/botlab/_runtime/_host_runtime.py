@@ -1017,13 +1017,13 @@ class LocalRuntimeSession:
 
         robot_id = plan.get("robot")
         nodes = self._resolve_plan_references(plan["nodes"])
-        # Once velocity PD has produced a raw torque, physics no longer has the
-        # requested speed. Bind its native-order bounds while compiling the plan.
+        # Once these processors emit clipped torque, physics cannot validate the
+        # original target, gain or budget. Bind their native-order bounds here.
         for node in nodes:
             data = node.get("data") or {}
-            if node.get("type") == "proc-pd" and data.get("pdType") == "velocity":
+            if node.get("type") == "proc-pd" and data.get("pdType") in ("velocity", "effort"):
                 config = botlab_host.project_state().resource(robot_id, "robot")["config"]
-                data["_velocity_bounds"] = resolve_limits(config).get("velocity")
+                data["_preset_limits"] = resolve_limits(config)
         return _with_imu_sensors(nodes, robot_id)
 
     def _resolve_plan_references(self, value):
