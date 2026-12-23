@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from .._limits import check_value
 from ._output_common import _first_bad_index, _first_configured, _is_blank, _is_integer, _number
 
 # ---------------------------------------------------------------------------
@@ -353,6 +354,9 @@ class PDProcessor:
                 f"got {vel_dim} vs {qvel_dim}"
             )
         self._dof_count = vel_dim
+        self._velocity_bounds = config.get("_velocity_bounds")
+        if self._velocity_bounds and len(self._velocity_bounds) != vel_dim:
+            raise ValueError("limits.velocity must match the velocity PD dimension")
         vel_kps = _fixed_non_negative_number_list(
             config.get("kps"), "kps", vel_dim, "PDProcessor"
         )
@@ -450,6 +454,9 @@ class PDProcessor:
             raise ValueError(
                 "[PDProcessor] Missing vel_target or qvel input for velocity PD"
             )
+        if self._velocity_bounds:
+            for index, (name, bounds) in enumerate(self._velocity_bounds.items()):
+                check_value(name, "velocity", float(vel_target[index]), bounds)
         tau = self._vel_kps64 * (
             np.asarray(vel_target, dtype=np.float64)
             - np.asarray(qvel, dtype=np.float64)

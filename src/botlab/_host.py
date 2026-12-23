@@ -165,7 +165,18 @@ def _declared_parameter(pid: str, value: Any) -> dict:
     return result
 
 
+def resource_config_value(resource, field, default=None):
+    """Keep the original preset in the manifest, including during release hashing."""
+    if resource["kind"] == "robot":
+        from .sdk._limits import config_field
+
+        return config_field(resource["config"], field, default)
+    return resource["config"].get(field, default)
+
+
 def _assert_robot_config(resource: dict) -> None:
+    from .sdk._limits import resolve_limits
+
     # actionDimension 0 is a passive robot (pythonDeclaredProject.ts): it
     # takes part in the scene and is observed, but owns no actuator slot.
     for field in ("actionDimension", "jointQposOffset", "jointQvelOffset"):
@@ -175,6 +186,10 @@ def _assert_robot_config(resource: dict) -> None:
             raise BotLabError(
                 f"[botlab] Robot {resource['id']!r} needs a non-negative integer {field}{hint}"
             )
+    try:
+        resolve_limits(resource["config"])
+    except ValueError as exc:
+        raise BotLabError(f"[botlab] Robot {resource['id']!r}: {exc}") from exc
 
 
 def _parse_observation_declaration(observation: Any) -> dict:
@@ -923,7 +938,7 @@ class HostSession:
     def control_parameter(self, rid, field):
         resource = self.require_resource(rid, "robot")
         dimension = self.action_dimension(rid)
-        raw = resource["config"].get(field)
+        raw = resource_config_value(resource, field)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return [raw] * dimension
         if isinstance(raw, list) and len(raw) == dimension:
@@ -1242,7 +1257,7 @@ def resourceSource(rid):  # noqa: N802
 
 def resourceConfig(rid, field):  # noqa: N802
     active = _active()
-    return active.require_resource(rid, active._kind_of(rid))["config"].get(str(field))
+    return resource_config_value(active.require_resource(rid, active._kind_of(rid)), str(field))
 
 
 def read_project_file(path):

@@ -101,6 +101,20 @@ def test_load_project_collects_manifest_and_plan(project_dir: Path):
     assert "proc-action-hook" in node_types
 
 
+def test_board_robot_descriptor_is_not_source(project_dir: Path):
+    original = load_project(project_dir)
+    descriptor = project_dir / ".omo" / "robot.json"
+    descriptor.parent.mkdir()
+    descriptor.write_text('{"generated": true}', encoding="utf-8")
+    rebuilt = load_project(project_dir)
+    assert rebuilt.files == original.files
+    assert rebuilt.project_digest == original.project_digest
+    for path in (descriptor.with_name("other.json"), project_dir / "lib/.omo/robot.json"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        assert path.relative_to(project_dir).as_posix() in load_project(project_dir).files
+
+
 def test_load_project_scans_asset_directory(project_dir: Path):
     project = load_project(project_dir)
     assert "assets/robot/scene.xml" in project.asset_paths

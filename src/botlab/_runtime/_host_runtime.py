@@ -27,6 +27,7 @@ from .._host import (
     SENSOR_SAMPLES_NODE_TYPE,
     declare_sensor_samples_width,
     physics_steps_per_control_tick,
+    resource_config_value,
 )
 from ..sdk._runtime_types import Frame
 from ._checks import numpy_nonfinite
@@ -575,9 +576,8 @@ class LocalRuntimeSession:
             return
 
         executor = PlanExecutor(registry)
-        nodes = self._resolve_plan_references(plan["nodes"])
+        nodes = self._resolve_nodes(plan)
         edges = self._resolve_plan_references(plan["edges"])
-        nodes = _with_imu_sensors(nodes, plan.get("robot"))
         self._declare_sensor_samples_width([(plan.get("robot"), nodes)])
         nodes = self._inject_motion_data(nodes, {})
         self._resolve_model_paths(nodes)
@@ -805,9 +805,8 @@ class LocalRuntimeSession:
         from ._executor import PlanExecutor
 
         executor = PlanExecutor(registry)
-        nodes = self._resolve_plan_references(sub_plan["nodes"])
+        nodes = self._resolve_nodes(sub_plan)
         edges = self._resolve_plan_references(sub_plan["edges"])
-        nodes = _with_imu_sensors(nodes, sub_plan.get("robot"))
         self._declare_sensor_samples_width([(sub_plan.get("robot"), nodes)])
         nodes = self._inject_motion_data(nodes, motion_assets)
         self._resolve_model_paths(nodes)
@@ -1011,6 +1010,22 @@ class LocalRuntimeSession:
             injected.append(node)
         return injected
 
+    def _resolve_nodes(self, plan):
+        import botlab_host
+
+        from ..sdk._limits import resolve_limits
+
+        robot_id = plan.get("robot")
+        nodes = self._resolve_plan_references(plan["nodes"])
+        # Once velocity PD has produced a raw torque, physics no longer has the
+        # requested speed. Bind its native-order bounds while compiling the plan.
+        for node in nodes:
+            data = node.get("data") or {}
+            if node.get("type") == "proc-pd" and data.get("pdType") == "velocity":
+                config = botlab_host.project_state().resource(robot_id, "robot")["config"]
+                data["_velocity_bounds"] = resolve_limits(config).get("velocity")
+        return _with_imu_sensors(nodes, robot_id)
+
     def _resolve_plan_references(self, value):
         """Mirror mujocoPolicyController.resolvePlanValue: swap ``$botlab``
         plan references for resource config values at registration time."""
@@ -1022,19 +1037,18 @@ class LocalRuntimeSession:
             return value
 
         reference_kind = value.get("$botlab")
-        if reference_kind == "resource-config":
-            resource_id = value["resource"]
-            field = value["field"]
-            config = botlab_host.project_state().resource(resource_id)["config"]
-            if field not in config:
+        if reference_kind in ("resource-config", "optional-resource-config"):
+            resource_id, field = value["resource"], value["field"]
+            resource = botlab_host.project_state().resource(resource_id)
+            missing = object()
+            resolved = resource_config_value(resource, field, missing)
+            if resolved is missing:
+                if reference_kind == "optional-resource-config":
+                    return None
                 raise RuntimeError(
                     f'[botlab] Resource "{resource_id}" has no config field "{field}"'
                 )
-            return config[field]
-        if reference_kind == "optional-resource-config":
-            resource_id = value["resource"]
-            config = botlab_host.project_state().resource(resource_id)["config"]
-            return config.get(value["field"])
+            return resolved
         if reference_kind == "default-joint-positions":
             return botlab_host.defaultJointPositions(value["resource"])
         if reference_kind is not None:

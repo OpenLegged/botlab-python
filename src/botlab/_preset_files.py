@@ -12,9 +12,26 @@ from ._errors import BotLabError
 from ._json import json_value
 
 
+class _PresetLoader(yaml.SafeLoader):
+    """Check explicit keys before PyYAML folds mappings and resolves merges."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node)
+            if not isinstance(key, str):
+                raise BotLabError(f"Expected a string preset key at {key_node.start_mark}")
+            if key in seen:
+                raise BotLabError(f"Duplicate preset key {key!r} at {key_node.start_mark}")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def _parse_preset_file(preset_path: Path) -> tuple[str, dict]:
     with preset_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
+        data = yaml.load(handle, Loader=_PresetLoader)
     if not isinstance(data, dict):
         raise BotLabError(f"A BotLab resource preset must be a mapping: {preset_path}")
     kind = data.pop("kind", None)

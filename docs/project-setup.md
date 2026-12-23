@@ -33,7 +33,7 @@ my-robot-project/
   形态，读取兼容但不新建。
 - 长向量（关节顺序、PD、初始姿态、相机外参）只进 preset，用通用 camelCase 字段名
   （`policyJointOrder`、`motorJointOrder`、`actionScale`、`defaultJointPositions`、
-  `kp`、`kd`、`effortLimit`、`initialQpos`），不复制进 Python。
+  `kp`、`kd`、`limits`、`initialQpos`），不复制进 Python。
 - 取决于策略训练方式的量必须显式声明：`history(..., layout=)` 恒显式（`"by-frame"` =
   IsaacGym、`"by-term"` = IsaacLab），观测顺序即列表顺序，减参考位姿是算法选择。
 - 资源构造器用**字面量**路径；循环或 f-string 会把资源从工作区树里藏掉。
@@ -56,6 +56,57 @@ my-robot-project/
 `validate` 与编辑器打开文件夹一样直接拒绝，不静默丢掉。目录 `.git`、`.hg`、`.svn`、
 `.botlab`、`__MACOSX`、`__pycache__`、`node_modules`、`tmp`、`.venv` 在任意层级都跳过
 （与编辑器一致）；`.github/` 这类其他点目录是工程文本，照常进包。
+
+板端部署生成的 `.omo/robot.json` 不参与工程源码摘要计算。这个精确路径留给部署工具，其他同名文件仍按工程文件处理。
+
+### 机器人预设中的关节限制
+
+将同一台机器人的工作增益和允许范围写在 `config/robot.preset.yaml`。以下是两个旋转关节的格式示例，数值仅供仿真测试。
+
+```yaml
+kind: robot
+actionDimension: 2
+jointNames: [shoulder, elbow]
+jointQposOffset: 0
+jointQvelOffset: 0
+kp: [10, 20]
+kd: [0.5, 0.8]
+limits:
+  position: [-2, 2]
+  velocity: [-5, 5]
+  effort:
+    shoulder: [-5, 6]
+    elbow: [-7, 7]
+  gains:
+    kp: [0, 25]
+    kd: [0, 1]
+    safe_damping: 1.5
+  slew: 2
+  torqueSpeed:
+    shoulder: {max_effort: 5, rated_speed: 2, no_load_speed: 5}
+    elbow: {max_effort: 7, rated_speed: 2, no_load_speed: 6}
+```
+
+`jointNames` 按模型的原生关节顺序列出，数量等于 `actionDimension`。原生仿真对使用
+`limits` 的机器人要求每个受控关节对应一个单位传动的直接力矩电机。
+`limits` 中各项可独立省略。显式声明时，映射必须非空，按关节名填写的项目必须覆盖全部关节。
+重复键、未知的限制项、非有限值、颠倒的上下界以及同义字段重复定义都会报错。
+
+| 字段 | 写法与执行规则 |
+| --- | --- |
+| `position` | 目标角范围，单位 rad。填写全体共用的 `[min, max]` 或逐关节范围。预设顶层的 `limitPdTargetToJointRange: false` 关闭位置 PD 的参考角检查，MuJoCo 机械限位仍然生效。 |
+| `velocity` | 目标角速度范围，单位 rad/s。检查 `robot.velocity_pd` 的输入目标。位置 PD 的目标速度为 0。 |
+| `effort` | 力矩范围，单位 N·m。直接力矩和控制器声明的 PD 力矩上下界必须在范围内。SDK 通过 `robot.effort_limit` 读取对称预算时逐关节取 `min(-min, max)`，上例得到 `[5, 7]`。使用这一默认预算时，每个范围必须跨过 0。 |
+| `gains.kp`、`gains.kd` | 允许的非负增益范围。预设顶层 `kp`、`kd` 仍是工作值，可用标量或原生顺序数组。控制器动态更新的增益也会校验。 |
+| `gains.safe_damping` | 真机停止阻尼使用的独立正数。仿真控制器不主动发送停止动作。 |
+| `slew` | 每个关节可分别设置正数，也可以统一设置。限制相邻位置目标的变化率（rad/s）或直接力矩变化率（N·m/s），按仿真时间计算，复位后重新开始。 |
+| `torqueSpeed` | 每个关节都要填写一条曲线。`max_effort` 为正数，`0 < rated_speed < no_load_speed`。沿运动方向的允许力矩从额定转速开始线性降低，到空载转速为零，反向制动仍可使用峰值。 |
+
+位置、速度、力矩与增益都接受统一范围或逐关节范围。控制指令越界会在推进物理前报错。
+原生仿真在每次物理子步根据当前速度重新计算力矩范围，对实际力矩限幅。
+无 `limits` 的原有仿真项目继续使用原配置。迁移时用 `limits.position` 代替
+`jointPositionLimits`，用 `limits.effort` 代替 `effortLimit`，用 `limits.torqueSpeed` 代替顶层
+`torqueSpeed`。同一对字段只能保留一个。
 
 ## 搭建步骤
 

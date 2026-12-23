@@ -28,6 +28,7 @@ import re
 import numpy as np
 
 from ..sdk._runtime_types import Frame
+from ._limits import PresetLimits
 from ._physics_ctrl import (
     PreparedSubstepPd,
     compose_scoped_actions,
@@ -154,6 +155,7 @@ class MujocoPhysics:
 
         self._observation_runner = ObservationRunner(self.model) if kernel() is not None else None
         self._substep_limiter = None
+        self._preset_limits = PresetLimits(self, mujoco_module, self._robots)
         if robot_states is None:
             self._apply_initial_state()
 
@@ -275,6 +277,12 @@ class MujocoPhysics:
     def actuator_force(self):
         return self.data.actuator_force
 
+    def set_pd_target_range_check(self, enabled):
+        """Let an embedding runtime override the preset's PD reference-angle check."""
+        if type(enabled) is not bool:
+            raise ValueError("PD target range check must be a boolean")
+        self._preset_limits.check_position = enabled
+
     def set_substep_limiter(self, limiter):
         """Install the executor limiter: ``limiter(SubstepCommand)``, called
         before every physics substep with ``data.ctrl`` holding what the step
@@ -300,11 +308,15 @@ class MujocoPhysics:
                     f"[mujocoWorker] ctrl length {len(ctrl)} does not match MuJoCo "
                     f"ctrl length {len(data.ctrl)}"
                 )
-            data.ctrl[:] = ctrl
         prepared = (
             PreparedSubstepPd(substep_pd, data.qpos, data.qvel, data.ctrl)
             if substep_pd is not None else None
         )
+        limits = self._preset_limits if self._preset_limits.joints else None
+        if limits is not None:
+            updates = limits.check(float(data.time), ctrl, prepared)
+        if ctrl is not None:
+            data.ctrl[:] = ctrl
         timestep = float(self.model.opt.timestep)
         # Sensor rows are prepared before the first physics step (a request
         # that does not fit sensordata fails the tick without advancing).
@@ -317,12 +329,14 @@ class MujocoPhysics:
         # actuators: the PD overwrites its own slots and the limiter may hold
         # a slot back, yet every substep starts from the full request again
         # (a slowing motor can regain torque within the control period).
-        requested = data.ctrl.copy() if limiter is not None else data.ctrl
+        bounded = limiter is not None or limits is not None
+        requested = data.ctrl.copy() if bounded else data.ctrl
         for step_index in range(steps):
             if prepared is not None:
                 prepared.apply(data.qpos, data.qvel, requested)
-            if limiter is not None:
+            if bounded:
                 data.ctrl[:] = requested
+            if limiter is not None:
                 try:
                     limiter(SubstepCommand(
                         self.model, data, requested, prepared, step_index,
@@ -332,6 +346,8 @@ class MujocoPhysics:
                         "[botlab] the substep limiter failed at physics step "
                         f"{self._physics_step_index + 1}: {error}"
                     ) from error
+            if limits is not None:
+                limits.apply(data)
             data.qfrc_applied[:] = 0
             if drag is not None:
                 body_id, force, point = drag
@@ -351,6 +367,8 @@ class MujocoPhysics:
                         "[botlab] on_substep observer failed at physics step "
                         f"{self._physics_step_index}: {error}"
                     ) from error
+        if limits is not None and steps > 0:
+            limits.previous.update(updates)
         self._pending = {}
         # Sampled after the physics steps, so the ranges belong to the same
         # state the controller is about to observe (``stepStrictSimulation``).
@@ -414,6 +432,7 @@ class MujocoPhysics:
         if placement != "initial":
             raise ValueError('[botlab] reset placement must be "initial" or "nearby"')
         self._mujoco.mj_resetData(self.model, self.data)
+        self._preset_limits.previous.clear()
         self._pending = {}
         self._drag = None
         self._physics_step_index = 0
@@ -480,6 +499,7 @@ class MujocoPhysics:
             self._pending = {}
             self._drag = None
             self._physics_step_index = 0
+            self._preset_limits.previous.clear()
             self._scans.reset(model, data)
             return
         raise RuntimeError(
@@ -799,6 +819,7 @@ class MujocoPhysics:
                 f"the local model expects {len(self.data.qpos)}/{len(self.data.qvel)}"
             )
         self._mujoco.mj_resetData(self.model, self.data)
+        self._preset_limits.previous.clear()
         self._pending = {}
         self._apply_initial_state(qpos, qvel)
         # A motion-frame reset is a reset: the sweeps start over and the first
