@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import weakref
+from copy import copy
 from functools import partial
 from operator import is_not
 
@@ -194,12 +195,14 @@ class _Tables:
         self.state_size += 1
         return offset
 
-    def bind(self):
+    def bind(self, undo=None):
         """Allocate everything and move the adopted arrays: ``(code, ints, reals, table, values, state)``."""
         values = np.zeros(self.size, dtype=np.float32)
         for holder, name, array, offset in self._adopted:
             view = values[offset:offset + array.size]
             view[:] = array
+            if undo is not None:
+                undo(holder, name, array, view)
             if isinstance(holder, list):
                 holder[name] = view
             else:
@@ -676,7 +679,7 @@ class TapeUnit:
         self._classes = {type(member[2]) for member in self.members}
         self.recheck()
 
-    def bind(self, run, code, *tables):
+    def bind(self, run, code, *tables, undo=None):
         ints, reals, _table, values, state = tables
         self._run, self._code, self._tables = run, code, tables
         #: The loop's own block: where the observation program writes what it feeds this unit.
@@ -686,7 +689,11 @@ class TapeUnit:
         self._limits = [(reals[offset:offset + array.size], array) for offset, array in self._limits]
         # The counters the kernel counts with are the processors' own from here on.
         for processor, names, offset in self._borrowed:
-            processor._counters.bind(state[offset:offset + len(names)])
+            counters, place = processor._counters, state[offset:offset + len(names)]
+            if undo is not None:
+                # A reduced program's table: the counts go back to the enclosing one on exit.
+                undo(counters, "array", counters.array, place)
+            counters.bind(place)
         self._numbers = self._code[:, 1].tolist()  # the member of every row, as a Python list
         # Read afresh every step (``_live``, (processor, slot, offset, length)) and copied in
         # one call per contiguous stretch (``_copies``); what the observation program writes
@@ -746,6 +753,16 @@ class TapeUnit:
                 self._live.sort(key=lambda read: read[2])
                 self._plan()
                 return
+
+    def without_observations(self, needed):
+        """Share the compiled tables when only passive, unlinked sources disappear."""
+        unit = copy(self)
+        unit.members = [m for m in self.members if id(m[2]) in needed]
+        if not unit.members:
+            return None
+        unit.recheck()
+        unit.drop_holds()
+        return unit
 
     def recheck(self):
         """Look for a replaced ``compute`` again at the next step (after compiling and every
@@ -819,7 +836,7 @@ def _is_branching(item):
     return type(item) is not tuple and hasattr(item, "branches") and hasattr(item, "step")
 
 
-def build_program(steps, run_step):
+def build_program(steps, run_step, undo=None):
     """The schedule as plain steps and :class:`TapeUnit` stretches, or ``None`` when there are none.
 
     A selector with its on-demand branches (``PlanExecutor._Branching``) is lowered into the
@@ -858,9 +875,9 @@ def build_program(steps, run_step):
     units = [item for item in program if type(item) is TapeUnit]
     if not units:
         return None
-    tables = t.bind()
+    tables = t.bind(undo)
     for unit in units:
-        unit.bind(k.run, *tables)
+        unit.bind(k.run, *tables, undo=undo)
     return program
 
 

@@ -37,7 +37,7 @@ reason. Nothing declines silently: a caller that needs a kernel reads
 """
 
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
 from .._compat import zip
@@ -481,6 +481,15 @@ def _own_compute(processor):
     return "compute" not in vars(processor)
 
 
+def _restore_buffer(holder, name, original, view):
+    """Return a reduced program's outputs and state to the enclosing program's storage."""
+    original[:] = view
+    if isinstance(holder, list):
+        holder[name] = original
+    else:
+        setattr(holder, name, original)
+
+
 class PlanExecutor:
     """Compiles a plan once and executes it across control steps."""
 
@@ -687,7 +696,7 @@ class PlanExecutor:
                 ) from dispose_error
             raise
 
-    def _build_program(self):
+    def _build_program(self, undo=None):
         """Prepare the Python path (not when a kernel runs the plan): the compiled loop where
         Numba is installed, otherwise same-kind steps grouped with NumPy.
 
@@ -699,12 +708,37 @@ class PlanExecutor:
         self._program = None
         if self._kernel_plan is None:
             self._items = self._program_items()
-            self._program = _tape.build_program(self._items, _run_plain_step)
+            self._program = _tape.build_program(self._items, _run_plain_step, undo)
             if self._program is None:
-                self._program = _batch.build_program(self._items)
+                self._program = _batch.build_program(self._items, undo)
                 return
             # The compiled loop moved arrays that the descriptions guard by identity.
             self._descriptions = _describe_schedule(self._steps)
+
+    def _reuse_observation_program(self, needed):
+        """Avoid copying the full motion table on the first measured sample.
+
+        A passive observation with no links emits no instruction rows, changes
+        no upstream reader set and (by closure) has no surviving reader. Only
+        in this case can every instruction and branch keep its original inputs.
+        """
+        if not needed or not _tape.ENABLED or not any(
+            type(item) is _tape.TapeUnit for item in self._program or ()
+        ):
+            return None
+        for _, _, processor, links, _ in self._steps:
+            if id(processor) not in needed and (type(processor) is not ObservationProcessor or links):
+                return None
+        program = []
+        for item in self._program:
+            if type(item) is _tape.TapeUnit:
+                item = item.without_observations(needed)
+                if item is None:
+                    continue
+            elif type(item) is tuple and id(item[2]) not in needed:
+                continue
+            program.append(item)
+        return program
 
     def _program_items(self):
         """``_steps`` as the program runs them without a trace.
@@ -779,6 +813,11 @@ class PlanExecutor:
         The compiled loop keeps to its rows until the next reset, and ``reset``
         looks at every reader again: its members need no look per step.
         """
+        # Restoring a program rechecks the compiled units too. A replacement
+        # made while the program was suspended may now run on the fallback path.
+        if self._held_readers and not all(map(_own_compute, self._held_readers)):
+            self._drop_holds()
+            return
         lowered = {
             id(member[2])
             for item in self._program or ()
@@ -794,9 +833,8 @@ class PlanExecutor:
         """Whether the held constants can stay held: every reader class still has
         the ``compute`` that was audited (a wrapper set on a class while the plan runs
         counts, at the next step), every reader a replacement on which would run now still
-        its own (inside ``available_metrics`` the loop is off and that is every reader), and
-        the observation accessors the originals (a fill goes through them whenever it does
-        copy)."""
+        its own, and the observation accessors the originals (a fill goes through them
+        whenever it does copy)."""
         watched = self._held_readers if self._program is None else self._held_watched
         return (
             all(_COMPUTE[cls] is vars(cls).get("compute") for cls in self._held_classes)
@@ -870,7 +908,9 @@ class PlanExecutor:
         for node_id, _kind, processor, links, _inputs in self._steps:
             if node_id in unavailable or any(id(source) in blocked for source, _, _ in links):
                 blocked.add(id(processor))
-        needed = {id(processor) for processor in metrics} - blocked
+        # An outer context may already have removed some of the requested metrics.
+        active = {id(step[2]) for step in self._steps}
+        needed = active.intersection(id(processor) for processor in metrics) - blocked
         # Retain exactly the upstream closure of the remaining roots.
         for _node_id, kind, processor, links, _inputs in reversed(self._steps):
             if kind in SINK_NODE_TYPES or kind == "proc-action-hook" or id(processor) in needed:
@@ -880,8 +920,9 @@ class PlanExecutor:
             yield needed
             return
 
+        reusable = self._reuse_observation_program(needed)
         saved = (self._steps, self._schedule, self._has_branches,
-                 self._observation_bindings,
+                 self._observation_bindings, self._descriptions,
                  self._kernel_plan, self._kernel_binding, self._program, self._items)
         self._program = None
         self._steps = tuple(step for step in self._steps if id(step[2]) in needed)
@@ -889,14 +930,32 @@ class PlanExecutor:
             b for b in self._observation_bindings if id(b["processor"]) in needed
         ]
         try:
-            # The reduced schedule is described and bound again: a kernel's
-            # plan covers exactly the steps that run.
             self._bind_kernel()
-            yield needed
+            # Compiling the reduced plan can move outputs and state (including
+            # history rings) into new arrays. Keep the parent's views valid,
+            # even for nested contexts and partially completed builds.
+            with ExitStack() as stack:
+                def undo(holder, name, original, view):
+                    stack.callback(_restore_buffer, holder, name, original, view)
+
+                if reusable is not None and self._kernel_plan is None:
+                    self._items = self._program_items()
+                    self._program = reusable
+                else:
+                    self._build_program(undo)
+                self._watch_held_readers()
+                yield needed
         finally:
             (self._steps, self._schedule, self._has_branches,
-             self._observation_bindings,
+             self._observation_bindings, self._descriptions,
              self._kernel_plan, self._kernel_binding, self._program, self._items) = saved
+            # A reset or a reader replacement in the child also affects the
+            # parent. Never revive cached constant inputs across this boundary.
+            for item in self._program or ():
+                if type(item) is _tape.TapeUnit:
+                    item.recheck()
+                    item.drop_holds()
+            self._watch_held_readers()
 
     def step(self, execution_data=None, frame=None):
         """Run one control step; processors with ``uses_frame`` get the frame.

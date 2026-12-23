@@ -277,10 +277,10 @@ def test_a_unit_that_hands_over_runs_the_rest_as_the_schedule(monkeypatch):
         assert outputs(pair[0]) == outputs(pair[1]), index
 
 
-def test_a_trace_a_reduced_schedule_and_reset_keep_their_paths(monkeypatch):
+def test_a_trace_a_reduced_schedule_and_reset_keep_their_paths(monkeypatch, path):
     nodes, edges = branch_graph()
     nodes.append(observation("spare", 1))
-    pair = compile_pair(nodes, edges, monkeypatch)
+    pair = compile_pair(nodes, edges, monkeypatch, counting_registry())
     program, schedule = pair
     rng = np.random.default_rng(8)
     feed(pair, rng, mode=11)
@@ -289,17 +289,29 @@ def test_a_trace_a_reduced_schedule_and_reset_keep_their_paths(monkeypatch):
     schedule.step({}, Frame(0.02, 0.0, 0))
     assert outputs(pair[0]) == outputs(pair[1])  # a trace computes every branch
     assert {"s0_0", "s0_1", "s0_2", "select0"} <= trace.keys()
-    saved = program._program
+    saved, items = program._program, program._items
     with program.available_metrics({"spare"}, [program.get_processor("joined")]):
-        assert program._program is None and program._has_branches
+        assert program._has_branches
+        kind = _tape.TapeUnit if path == "loop" else _batch._Unit
+        unit = next(item for item in program._program if isinstance(item, kind))
+        assert sum(isinstance(item, _Branching) for item in program._items) == 4
         feed(pair, rng, mode=12)
         assert step_both(pair, 1) == [None, None]
-        assert outputs(pair[0]) == outputs(pair[1])
-    assert program._program is saved
+        assert outputs(program) == outputs(schedule)
+        # A unit handing over must run the reduced items, including just the
+        # chosen branches, without visiting the missing observation.
+        with monkeypatch.context() as patch:
+            patch.setattr(unit, "run", lambda frame: False)
+            patch.setattr(program.get_processor("spare"), "compute", lambda inputs: pytest.fail("spare ran"))
+            feed(pair, rng, mode=10)
+            assert step_both(pair, 2) == [None, None]
+            assert calls(program, "s") == calls(schedule, "s")
+            assert outputs(program) == outputs(schedule)
+    assert program._program is saved and program._items is items
     for executor in pair:
         executor.reset()
     feed(pair, rng, mode=10)
-    assert step_both(pair, 2) == [None, None]
+    assert step_both(pair, 3) == [None, None]
     assert outputs(pair[0]) == outputs(pair[1])
     program.dispose()
     assert program.program_size == (0, 0) and program._items == ()
@@ -607,13 +619,20 @@ def test_native_a_trace_a_reduced_schedule_and_reset_keep_their_paths(monkeypatc
     assert outputs(program) == outputs(schedule)  # a trace computes every branch
     assert {"s0_0", "s0_1", "s0_2", "select0"} <= trace.keys()
     with program.available_metrics({"spare"}, [program.get_processor("joined")]):
-        assert program._program is None and program._has_branches
+        assert program._has_branches
+        units = [item for item in program._program if type(item) is _tape.TapeUnit]
+        assert units and all(step[0] != "spare" for unit in units for step in unit.members)
+        # A reduced unit must still dispatch failures to the selected branch.
+        set_inputs(pair, 11, np.nan)
+        errors = step_both(pair, 1)
+        assert errors[0] == errors[1] and "Node s0_1 (proc-motion-sample)" in errors[0][1]
+        assert outputs(program) == outputs(schedule)
         set_inputs(pair, 12, 0.6)
-        assert step_both(pair, 1) == [None, None]
+        assert step_both(pair, 2) == [None, None]
         assert outputs(program) == outputs(schedule)
     assert program._program is saved
     for executor in pair:
         executor.reset()
     set_inputs(pair, 10, 0.8)
-    assert step_both(pair, 2) == [None, None]
+    assert step_both(pair, 3) == [None, None]
     assert outputs(program) == outputs(schedule)

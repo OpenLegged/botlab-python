@@ -291,7 +291,7 @@ def test_reset_gives_the_same_results_again(monkeypatch):
     assert seen[0] == seen[1]
 
 
-def test_a_trace_or_reduced_schedule_runs_the_nodes_themselves(monkeypatch):
+def test_a_trace_runs_the_nodes_and_an_empty_schedule_has_no_program(monkeypatch):
     nodes, edges = build_graph()
     pair = compile_pair(nodes, edges, monkeypatch)
     rng = np.random.default_rng(9)
@@ -303,7 +303,42 @@ def test_a_trace_or_reduced_schedule_runs_the_nodes_themselves(monkeypatch):
     assert "rel_q0" in trace and "rel_q0_in-0" in trace
     with pair[0].available_metrics({"origin0"}, []):
         assert pair[0]._program is None
+        assert pair[0].program_size == (0, 0)
     assert pair[0]._program is not None
+
+
+def test_reduced_groups_keep_motion_and_arithmetic_outputs(monkeypatch):
+    pair = compile_pair(*build_graph(), monkeypatch)
+    batched, reference = pair
+    rng = np.random.default_rng(19)
+    saved = batched._program
+    buffers = {name: batched.get_processor(name).output_buffers[0] for name in ("affine1", "pos1", "rel_p1")}
+
+    def advance(index):
+        feed(pair, rng)
+        assert step_both(pair, index) == [None, None]
+        assert outputs(batched) == outputs(reference)
+
+    def reduced(executor):
+        return executor.available_metrics({"origin0"}, [executor.get_processor(f"vec{i}") for i in range(6)])
+
+    advance(0)
+    with reduced(batched):
+        assert "origin0" not in observation_ids(batched)
+        assert "vec0" not in {step.node_id for step in batched.description.steps}
+        assert any(isinstance(item, _batch._MotionUnit) for item in batched._program)
+        assert any(isinstance(item, _batch._AffineUnit) for item in batched._program)
+        assert outputs(batched) == outputs(reference)  # entering must preserve the previous sample
+        with monkeypatch.context() as patch:
+            patch.setattr(_batch, "ENABLED", False)
+            with reduced(reference):
+                assert reference._program is None
+                advance(1)
+                advance(2)
+    assert batched._program is saved
+    assert all(batched.get_processor(name).output_buffers[0] is buffer for name, buffer in buffers.items())
+    assert outputs(batched) == outputs(reference)
+    advance(3)
 
 
 def test_a_replaced_compute_is_honoured(monkeypatch):

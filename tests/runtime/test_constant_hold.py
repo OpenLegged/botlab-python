@@ -304,3 +304,28 @@ def test_held_and_copied_constants_give_the_same_bits(monkeypatch):
     fill(copied)
     assert outputs(held) == outputs(copied)
     assert held.get_processor("k")._constant_hold and held.get_processor("k2")._constant_hold
+
+
+def test_a_replaced_reader_cannot_revive_the_parent_hold():
+    nodes = [
+        node("k", "obs-constant", values=[1.0, 2.0, 3.0], dim=3),
+        node("math", "proc-math", operation="add", value=1.0),
+        node("scope", "out-scope"),
+        node("spare", "obs-constant", values=[0.0], dim=1),
+    ]
+    executor = compile_plan(nodes, [edge("k", "math"), edge("math", "scope")])
+    constant, math = executor.get_processor("k"), executor.get_processor("math")
+    fill(executor)
+    executor.step(frame=frame(0))
+    assert constant._constant_hold
+    with executor.available_metrics({"spare"}, []):
+        fill(executor)
+        executor.step(frame=frame(1))
+        original = math.compute
+        math.compute = lambda inputs: (inputs[0].fill(-1.0), original(inputs))[1]
+    fill(executor)
+    executor.step(frame=frame(2))
+    assert not constant._constant_hold
+    np.testing.assert_array_equal(constant.output_buffers[0], [-1.0] * 3)
+    fill(executor)
+    np.testing.assert_array_equal(constant.output_buffers[0], [1.0, 2.0, 3.0])
