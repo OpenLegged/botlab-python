@@ -36,7 +36,8 @@ def _parse_mjcf(text, path):
 
 
 def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
-                      entry_transform=None, model_transform=None, _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
+                      entry_transform=None, model_transform=None, materialize=None,
+                      _model_stack=()) -> tuple[dict[Path, ET.Element], set[Path]]:
     """Collect includes and file assets without walking unrelated directories.
 
     Include lookup follows MuJoCo: main XML directory first, then the including
@@ -52,12 +53,22 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
     compiler: dict[str, str] = {}
     elements: list[ET.Element] = []
 
-    def checked(path: Path) -> Path:
+    def checked(path: Path, *, optional=False) -> Path | None:
         path = Path(os.path.abspath(path))
         if root is not None and (not is_relative_to(path, root.resolve())
                                  or not is_relative_to(path.resolve(), root.resolve())):
+            if optional:
+                # A nested include may be relative to its own directory
+                # when its main-directory candidate is outside the project.
+                return None
             raise BotLabError(f'MJCF dependency escapes the project: "{path}"')
-        if not path.is_file():
+        # Archive inspection stages just the dependency closure in a private
+        # directory, never controllers or unrelated project assets.
+        if materialize is not None and not path.is_file():
+            if root is None:
+                raise ValueError("MJCF materialization requires a project root")
+            materialize(path.relative_to(root.resolve()))
+        if not optional and not path.is_file():
             raise BotLabError(f'MJCF dependency does not exist: "{path}"')
         return path
 
@@ -81,8 +92,8 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
                     raise BotLabError(f'MJCF include has no file in "{path}"')
                 if root is not None and Path(file).is_absolute():
                     raise BotLabError(f'MJCF include must be project-relative: "{file}"')
-                candidate = base / file
-                if not candidate.is_file():
+                candidate = checked(base / file, optional=True)
+                if candidate is None or not candidate.is_file():
                     candidate = path.parent / file
                 candidate = checked(candidate)
                 # Explicit main-relative paths preserve resolution after staging.
@@ -121,7 +132,7 @@ def mjcf_dependencies(source: Path, *, root: Path | None = None, transform=None,
                 # Attached MJCF models have their own compiler/include scope.
                 nested, nested_assets = mjcf_dependencies(
                     candidate, root=root, transform=transform, model_transform=model_transform,
-                    _model_stack=(*_model_stack, source.resolve()),
+                    materialize=materialize, _model_stack=(*_model_stack, source.resolve()),
                 )
                 documents.update(nested)
                 assets.update(nested_assets)

@@ -262,7 +262,7 @@ class LocalRuntimeSession:
 
     def __init__(self, physics, display=None, models=None, registry=None,
                  control_hz=50, physics_hz=200, path_resolver=None, project_directory=None,
-                 report=None):
+                 report=None, preset_resolutions=None):
         from pathlib import Path
 
         self._project_directory = (
@@ -271,6 +271,7 @@ class LocalRuntimeSession:
         self._physics = physics
         self._display = display
         self._report = report
+        self._preset_resolutions = dict(preset_resolutions or {})
         self.steps_completed = 0
         self._current_step = None
         self._models = models
@@ -377,6 +378,10 @@ class LocalRuntimeSession:
         # the physics sample anything between its steps at all.
         self._sample_substeps = None
         self._has_scans = False
+
+    def preset_resolution(self, robot_id):
+        """Return the resolved calibration and source diagnostics for this run."""
+        return self._preset_resolutions.get(str(robot_id))
 
     @property
     def current_step(self):

@@ -322,7 +322,7 @@ def open_headless(directory) -> HeadlessRun:
             state = _declare_project(str(directory))
         else:
             state = botlab_host.project_state()
-        manifest = state.manifest()
+        manifest = state.manifest(original=True)
 
         def resolve(item):
             return _resolve_source(str(directory), item)
@@ -334,6 +334,7 @@ def open_headless(directory) -> HeadlessRun:
             control_hz=manifest["control_hz"],
             physics_hz=manifest["physics_hz"],
             path_resolver=resolve,
+            preset_resolutions=state._session().preset_resolutions,
             project_directory=directory,
         )
         botlab_host.set_runtime_session(session)

@@ -33,6 +33,8 @@ def _positive(value, path):
 
 
 def _range(value, path):
+    if value is None and path.startswith("limits.position."):
+        return None  # A named continuous joint has no position bounds.
     if not isinstance(value, list) or len(value) != 2:
         raise ValueError(f"{path}: expected [min, max]")
     low, high = (_number(v, f"{path}[{i}]") for i, v in enumerate(value))

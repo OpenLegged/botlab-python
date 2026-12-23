@@ -118,3 +118,24 @@ def test_attached_model_cycles_fail_without_recursion(tmp_path):
     b.write_text("<mujoco><asset><model name='a' file='a.xml'/></asset></mujoco>")
     with pytest.raises(BotLabError, match='attached model cycle'):
         mjcf_dependencies(a, root=tmp_path)
+
+
+def test_materialize_only_referenced_files_within_project(tmp_path):
+    entry = tmp_path / "robot.xml"
+    entry.write_text('<mujoco><include file="sub/part.xml"/></mujoco>')
+    files = {"sub/part.xml": '<mujoco><include file="../other.xml"/></mujoco>', "other.xml": "<mujoco/>"}
+    requested = []
+
+    def stage(relative):
+        requested.append(relative.as_posix())
+        path = tmp_path / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(files[relative.as_posix()])
+
+    documents, _ = mjcf_dependencies(entry, root=tmp_path, materialize=stage)
+    assert requested == ["sub/part.xml", "other.xml"]
+    assert len(documents) == 3
+    entry.write_text('<mujoco><include file="../outside.xml"/></mujoco>')
+    with pytest.raises(BotLabError, match="escapes"):
+        mjcf_dependencies(entry, root=tmp_path, materialize=stage)
+    assert len(requested) == 2

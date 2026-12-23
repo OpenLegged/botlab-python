@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -170,6 +171,15 @@ def resource_config_value(resource, field, default=None):
     if resource["kind"] == "robot":
         from .sdk._limits import config_field
 
+        session = ACTIVE or RUN_SESSION
+        if session is not None:
+            resolved = session.preset_resolutions.get(resource["id"])
+            if resolved and resolved.config is resource["config"]:
+                config = resolved.effective
+                if field in ("jointPositionLimits", "torqueSpeed"):
+                    key = "position" if field == "jointPositionLimits" else "torqueSpeed"
+                    return config.get("limits", {}).get(key, default)
+                return config_field(config, field, default)
         return config_field(resource["config"], field, default)
     return resource["config"].get(field, default)
 
@@ -683,6 +693,10 @@ class HostSession:
         self._project_dir = None if project_dir is None else Path(project_dir)
         self._resources: list[dict] = []
         self._resource_ids: set[str] = set()
+        self._running = False
+        self.preset_resolutions = {}
+        self._release_configs = {}
+        self._default_warnings = set()
         self._parameters: dict[str, dict] = {}
         self._parameter_overrides: dict[str, float] = {}
         self._project_name: str | None = None
@@ -752,6 +766,18 @@ class HostSession:
 
         resolved = self._resolve_preset(declared)
         if resolved["kind"] == "robot":
+            if self._project_dir is not None:
+                self._resolve_robot(resolved)
+            elif "limits" in resolved["config"]:
+                # Static plan verification has no assets. Normalize aliases
+                # before checking the declaration, without changing its digest.
+                from ._preset_resolution import resolve_preset
+
+                try:
+                    config = resolve_preset(resolved["config"], strict=False).config
+                except ValueError as exc:
+                    raise BotLabError(f"[botlab] Robot {rid!r}: {exc}") from exc
+                resolved = dict(resolved, config=config)
             _assert_robot_config(resolved)
         self._resources.append(resolved)
         self._resource_ids.add(rid)
@@ -926,7 +952,15 @@ class HostSession:
             return values
         qpos_offset = config.get("jointQposOffset", 0)
         initial_qpos = config.get("initialQpos")
+        if config.get("presetVersion") == 2:
+            raise BotLabError(f"[botlab] {rid}.defaultJointPositions is required by this controller")
         if isinstance(initial_qpos, list):
+            if rid not in self._default_warnings:
+                warnings.warn(
+                    f"[botlab] {rid}: using legacy initialQpos for defaultJointPositions, "
+                    "set the policy pose explicitly", stacklevel=2,
+                )
+                self._default_warnings.add(rid)
             values = initial_qpos[qpos_offset:qpos_offset + dimension]
             if len(values) != dimension:
                 raise BotLabError(
@@ -1022,6 +1056,61 @@ class HostSession:
 
     # -- preset resolution ----------------------------------------------------
 
+    def _resolve_robot(self, resource):
+        from ._compat import is_relative_to
+        from ._preset_resolution import _compile_model, resolve_preset
+        from .sdk import parse_restricted_yaml
+
+        root = self._project_dir.resolve()
+        path = root / resource["source"]
+        config = resource["config"]
+        rid = resource["id"]
+        runtime = root / "config/runtime.yaml"
+        runtime_config = None
+        if runtime.is_file() and is_relative_to(runtime.resolve(), root):
+            text = runtime.read_text(encoding="utf-8")
+            if "limit_pd_target_to_joint_range" in text:
+                data = parse_restricted_yaml("config/runtime.yaml", text)
+                if isinstance(data, dict):
+                    runtime_config = data
+        layout = ("actionDimension", "jointQposOffset", "jointQvelOffset")
+        legacy = config.get("presetVersion", 1) == 1 and all(key in config for key in layout)
+        model = None
+        if (path.suffix.lower() == ".xml" and path.is_file()
+                and config.get("actionDimension") != 0):
+            try:
+                model = _compile_model(config, path, root)
+            except ModuleNotFoundError as exc:
+                if exc.name != "mujoco":
+                    raise
+                # The packaging-only installation can still use fully declared assets.
+                warnings.warn(f"[botlab] {rid}: install botlab-python[runtime] to resolve MJCF", stacklevel=2)
+            except ValueError as exc:
+                if self._running or not legacy:
+                    raise BotLabError(f"[botlab] Robot {rid!r}: cannot compile MJCF: {exc}") from exc
+                warnings.warn(f"[botlab] {rid}: cannot verify MJCF during packaging: {exc}", stacklevel=2)
+            if legacy and not self._running and model is not None and not model.njnt and not model.nu:
+                # A declaration-only asset can be empty. Native layout binding
+                # still requires the actual model to own all declared slots.
+                model = None
+        try:
+            resolved = resolve_preset(config, model, strict=not legacy, runtime=runtime_config)
+        except ValueError as exc:
+            raise BotLabError(f"[botlab] Robot {rid!r}: {exc}") from exc
+        for message in resolved.warnings:
+            warnings.warn(f"[botlab] {rid}: {message}", stacklevel=2)
+        self.preset_resolutions[rid] = resolved
+        resource["config"] = resolved.config
+        # Unmodified declarations retain their release digest. Only materialize
+        # missing mandatory layout for static hosts that cannot load MuJoCo.
+        release = dict(config)
+        for key in layout:
+            if key not in config and key in resolved.config:
+                release[key] = resolved.config[key]
+        if "limits" in config and "jointNames" not in config and "jointNames" in resolved.config:
+            release["jointNames"] = resolved.config["jointNames"]
+        self._release_configs[rid] = release
+
     def _resolve_preset(self, declared):
         preset = declared.get("preset")
         if preset is None:
@@ -1057,6 +1146,13 @@ class HostSession:
     def has_custom_controller(self):
         return self._has_custom_controller
 
+    def resource_manifest(self, *, original=False):
+        configs = self._release_configs if original else {}
+        return [
+            dict(item, config=dict(configs.get(item["id"], item["config"])))
+            for item in self._resources
+        ]
+
     def project_manifest(self, fallback_name: str) -> dict:
         if not any(item["kind"] == "robot" for item in self._resources):
             raise BotLabError(
@@ -1075,7 +1171,7 @@ class HostSession:
                 "controlHz": self._control_hz if self._control_hz is not None else DEFAULT_CONTROL_HZ,
                 "physicsHz": self._physics_hz if self._physics_hz is not None else DEFAULT_PHYSICS_HZ,
             },
-            "resources": [dict(item, config=dict(item["config"])) for item in self._resources],
+            "resources": self.resource_manifest(original=True),
             "parameters": {pid: dict(value) for pid, value in self._parameters.items()},
             **({"control": deepcopy(self._control)} if self._control is not None else {}),
             **({"observation": deepcopy(self._observation)} if self._observation is not None else {}),
@@ -1138,7 +1234,7 @@ class _ProjectStateView:
         end_project_declaration()
         self.directory = directory
         if directory is not None:
-            begin_project_declaration(_preset_lookup(Path(directory)), directory)
+            begin_project_declaration(_preset_lookup(Path(directory)), directory)._running = True
 
     def _session(self) -> HostSession:
         session = ACTIVE or RUN_SESSION
@@ -1146,7 +1242,10 @@ class _ProjectStateView:
             raise BotLabError("[botlab] project_state() has no declarations; reset(directory) first")
         return session
 
-    def manifest(self):
+    def preset_resolution(self, robot_id):
+        return self._session().preset_resolutions.get(str(robot_id))
+
+    def manifest(self, *, original=False):
         session = self._session()
         return {
             "name": session._project_name
@@ -1154,7 +1253,7 @@ class _ProjectStateView:
             "control_hz": session._control_hz if session._control_hz is not None else DEFAULT_CONTROL_HZ,
             "physics_hz": session._physics_hz if session._physics_hz is not None else DEFAULT_PHYSICS_HZ,
             "parameters": {pid: dict(value) for pid, value in session._parameters.items()},
-            "resources": [dict(item, config=dict(item["config"])) for item in session._resources],
+            "resources": session.resource_manifest(original=original),
             **({"observation": deepcopy(session._observation)} if session._observation is not None else {}),
             **({"panels": deepcopy(session._panels)} if session._panels is not None else {}),
         }
