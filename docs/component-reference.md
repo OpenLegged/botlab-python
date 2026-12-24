@@ -74,6 +74,37 @@ velocity = robot.joint("right_hip").velocity()
 `actionDimension` 个互不重复的非空字符串，名称不能有首尾空白。
 表缺失、格式错误或找不到指定关节时会报错。模型调整原生顺序后请同步更新 preset 并重新编译。
 
+## 动作采样与启动朝向
+
+`motion.sample(time, *, channel, indices, interpolation="linear", loop=False, preview=False)`
+按绝对时间（秒数或标量 `Signal`）采样。要让策略从机器人当前朝向开始跟踪，先调用一次
+`motion.align_heading(*, to, root_body=0, start_time=0.0)`，再用返回的对象采样所有前瞻帧。
+
+```python
+# 在 create_controller 里使用已声明的 robot 和 motion
+q = robot.imu(order=[0, 1, 2, 3])
+ref = motion.align_heading(to=q)
+t = clock()
+q_next = ref.sample(t + 0.02, channel="body_quaternion", indices=[0])
+p_next = ref.sample(t + 0.02, channel="body_position", indices=[0])
+```
+
+- `to` 是一个有效的 wxyz 四元数或对应的四维 `Signal`，`root_body` 是动作文件中的刚体索引或名称。
+  两者应使用相同的机体坐标轴约定。首个控制步只绕世界 Z 轴旋转参考姿态，使 X、Y、Z 三根机体轴与目标对应轴的平方误差之和最小。
+  之后即使 IMU 朝向变化，整段参考仍沿用这个旋转，保留动作里的转身、俯仰和横滚。
+- 站立、侧卧、仰卧和俯卧使用同一算法。例如两者都仰卧、头朝相反方向时，参考动作会绕世界 Z 轴旋转 180°。
+  如果两者机体系中的重力方向相反（例如一个仰卧、一个俯卧），最优角度不唯一。
+  当单位相对四元数的 `(w, z)` 投影长度不超过 `1e-6` 时，保留参考动作的原始朝向。
+- `start_time` 指参考起点（秒数或标量 `Signal`），与第一次 `sample` 的前瞻时间无关。
+  多段动作拼在同一文件时，传入所选片段的起始秒数，采样时间也要加上这段偏移。
+  控制器复位（含 `reset_on_change`）会重新对齐，暂停续播、时间回绕或单独改变 `start_time` 都不会。
+- 世界系位置绕参考起点的根位置旋转，刚体姿态、世界系线速度和角速度同步旋转。
+  关节角和关节速度保持原值。对齐不会平移根位置、修改 IMU 或改变仿真复位姿态。
+- 原始 `motion` 仍用于 `load()`、`reset_to()` 和 `reset_on_change`。`preview=True` 只指定原始 Ghost 的播放时间，
+  画布中的 Ghost 保留文件朝向。未调用 `align_heading` 的项目维持原有采样行为。
+- 控制计划复用现有空间运算和 `sample_hold`，无需逐帧 Python 回调。保持周期为 `2**52` 个控制步，
+  在 1 kHz 下超过 14 万年。运行时需支持计划中的这些算子，保持期间输入也须始终有效。
+
 ## 处理/组合节点（Signal → Signal）
 
 | 调用 | 用途 | 关键契约 |

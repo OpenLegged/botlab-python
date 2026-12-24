@@ -101,11 +101,14 @@ _MODEL = None
 VALID = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
 
+# Replay the two streams that overflowed base height and joint position in CI.
+# Python's hash(kind) changes between processes, even on the same interpreter.
+@pytest.mark.parametrize("seed", [566, 899])
 @pytest.mark.parametrize("kind", sorted(KINDS))
-def test_every_supported_binding_matches_fill_observation_bit_for_bit(model, kind):
+def test_every_supported_binding_matches_fill_observation_bit_for_bit(model, kind, seed):
     global _MODEL
     _MODEL = model
-    rng = np.random.default_rng(hash(kind) % 1000)
+    rng = np.random.default_rng(seed)
     length = KINDS[kind][0]
     for _trial in range(60):
         config = _config(rng, length)
@@ -115,7 +118,9 @@ def test_every_supported_binding_matches_fill_observation_bit_for_bit(model, kin
         action = rng.normal(0, 1, 3).astype(np.float32) if kind == "obs-actions" else None
         if kind == "obs-actions" and rng.random() < 0.2:
             action[1] = rng.choice([math.nan, math.inf, -math.inf])
-        old = _old([_make(kind, config, 0)], qpos, qvel, action)
+        # A finite 3e38 can overflow when the reference reader applies scale.
+        with np.errstate(over="ignore"):
+            old = _old([_make(kind, config, 0)], qpos, qvel, action)
         binding = _make(kind, config, 1)
         program = _observe.ObservationProgram([binding], model)
         expected = old[f"{kind}-0"]
@@ -127,6 +132,13 @@ def test_every_supported_binding_matches_fill_observation_bit_for_bit(model, kin
             continue
         if isinstance(expected, ValueError):
             with pytest.raises(ValueError):
+                program.run(qpos, qvel, action, 1)
+            continue
+        # The compiled program also checks the result after float32 rounding.
+        bad = np.flatnonzero(~np.isfinite(expected))
+        if bad.size:
+            message = rf"node {kind}-1 \({kind}\): value {bad[0]} is not finite"
+            with pytest.raises(_observe.ObservationError, match=message):
                 program.run(qpos, qvel, action, 1)
             continue
         program.run(qpos, qvel, action, 1)
