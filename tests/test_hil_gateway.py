@@ -8,10 +8,8 @@ project's control_hz) is measured on real hardware via `botlab target bench`.
 
 from __future__ import annotations
 
-import base64
 import errno
 import gc
-import hashlib
 import inspect
 import json
 import os
@@ -20,7 +18,6 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from botlab.hil import protocol

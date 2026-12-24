@@ -21,7 +21,6 @@ from botlab.hil.protocol import (
     MAX_CHUNK_BYTES,
     HilError,
     Message,
-    decode_tensors,
     encode_tensors,
 )
 
