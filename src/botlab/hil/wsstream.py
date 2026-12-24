@@ -77,7 +77,7 @@ class WebSocketStream:
             pass
 
     def shutdown(self, how):
-        """Socket-compatible teardown for HilHost._drop: no half-close exists."""
+        """Socket-compatible teardown: WebSocket has no half-close."""
         self.close()
 
 

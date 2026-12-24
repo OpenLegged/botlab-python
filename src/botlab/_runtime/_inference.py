@@ -1,5 +1,6 @@
 """Controller-side model configuration shared by model nodes and Model.predict."""
 
+import json
 import os
 import re
 from typing import NamedTuple
@@ -58,6 +59,23 @@ def controller_inference_info(*, available=None, selections=None):
         if not re.fullmatch(r"[1-9][0-9]?", threads) or int(threads) > 64:
             raise ValueError(f"{prefix}_ORT_THREADS must be an integer between 1 and 64")
         info["intra_op_threads"] = int(threads)
+    raw_provider_options = os.environ.get(f"{prefix}_ORT_PROVIDER_OPTIONS")
+    if raw_provider_options is not None:
+        try:
+            provider_options = json.loads(raw_provider_options)
+        except ValueError as exc:
+            raise ValueError(f"{prefix}_ORT_PROVIDER_OPTIONS must be a JSON object") from exc
+        if not isinstance(provider_options, dict):
+            raise ValueError(f"{prefix}_ORT_PROVIDER_OPTIONS must be a JSON object")
+        info["provider_options"] = provider_options
+    raw_fallbacks = os.environ.get(f"{prefix}_ORT_FALLBACK_PROVIDERS")
+    if raw_fallbacks is not None:
+        fallbacks = [part.strip() for part in raw_fallbacks.split(",") if part.strip()]
+        if not fallbacks:
+            raise ValueError(f"{prefix}_ORT_FALLBACK_PROVIDERS must list at least one provider")
+        if provider == "auto":
+            raise ValueError(f"{prefix}_ORT_FALLBACK_PROVIDERS requires an explicit {prefix}_ORT_PROVIDER")
+        info["fallback_providers"] = list(dict.fromkeys(ep for ep in fallbacks if ep != provider))
     if provider != "auto":
         if available is None:
             try:
@@ -68,5 +86,11 @@ def controller_inference_info(*, available=None, selections=None):
         if provider not in available:
             raise ValueError(
                 f"{prefix}_ORT_PROVIDER={provider!r} is unavailable. Installed providers: {', '.join(available)}"
+            )
+        missing_fallbacks = [ep for ep in info.get("fallback_providers", ()) if ep not in available]
+        if missing_fallbacks:
+            raise ValueError(
+                f"{prefix}_ORT_FALLBACK_PROVIDERS contains unavailable provider(s): "
+                f"{', '.join(missing_fallbacks)}. Installed providers: {', '.join(available)}"
             )
     return info

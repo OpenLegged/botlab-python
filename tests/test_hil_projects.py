@@ -24,7 +24,6 @@ from botlab.hil.protocol import (
     decode_tensors,
     encode_tensors,
 )
-from botlab.hil.worker import WorkerBackend
 
 MODEL = (Path(__file__).parent / "assets" / "identity.onnx").read_bytes()
 
@@ -123,15 +122,11 @@ def test_stop_unload_remove_and_run_log_are_separate(state):
     deploy(state, owner, value)
     selection = load(state, owner, value)["loaded"]
     session = state.dispatch(owner, {"op": "start"})["session"]
-    # A deployed model loads from the selected release, without browser bytes.
-    digest = value["manifest"]["models"][0]["sha256"]
-    model = state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
-    result = state.dispatch(owner, wire_infer(model, session, 0, digest, [3]))
-    outputs = decode_tensors(result["outputs"], memoryview(b"".join(result.sections)), model["outputs"])
-    assert outputs["output"].tolist() == [3]
+    with pytest.raises(HilError, match="Unknown HIL operation"):
+        state.dispatch(owner, {"op": "load", "session": session,
+                               "sha256": value["manifest"]["models"][0]["sha256"]})
     state.dispatch(owner, {"op": "stop", "session": session})
     assert state.loaded == selection
-    assert state.models == {}
     with pytest.raises(HilError, match="Unload"):
         state.dispatch(owner, {"op": "projects.remove", "project_id": "project-one"})
     state.dispatch(owner, {"op": "projects.unload"})
@@ -142,15 +137,10 @@ def test_stop_unload_remove_and_run_log_are_separate(state):
     assert state.store.list() == []
 
 
-def test_load_rejects_undeployed_model_and_changed_release(state):
+def test_load_rejects_changed_release(state):
     owner, value = object(), artifact()
     deploy(state, owner, value)
     load(state, owner, value)
-    session = state.dispatch(owner, {"op": "start"})["session"]
-    with pytest.raises(HilError, match="not part of the loaded deployment"):
-        state.dispatch(owner, {"op": "load", "session": session, "sha256": "a" * 64,
-                               "data": base64.b64encode(b"different").decode()})
-    state.dispatch(owner, {"op": "stop", "session": session})
     model_file = state.store.object_path(value["manifest"]["models"][0]["sha256"])
     model_file.write_bytes(bytes([MODEL[0] ^ 1]) + MODEL[1:])
     with pytest.raises(HilError, match="SHA-256"):
@@ -392,71 +382,6 @@ def test_build_rejects_browser_source_mismatch(project_dir, change):
 def test_browser_source_contract_is_bounded(project_dir, sources):
     with pytest.raises(HilError, match="Browser sources"):
         build_project(project_dir, expected_sources=sources)
-
-
-def test_worker_hang_times_out_and_next_session_recovers(tmp_path):
-    worker = WorkerBackend("tests.test_hil_projects:hanging_backend", inference_timeout=0.1)
-    model = tmp_path / "model.onnx"
-    model.write_bytes(MODEL)
-    try:
-        handle, _, _ = worker.load(model)
-        with pytest.raises(HilError, match="timed out"):
-            worker.infer(handle, {"input": np.array([2], dtype=np.float32)})
-        assert worker.process is None
-        assert worker.load(model)[0] != handle
-    finally:
-        worker.reset()
-
-
-def test_isolated_worker_runs_real_onnx(tmp_path):
-    pytest.importorskip("onnxruntime")
-    import math
-    worker = WorkerBackend("onnxruntime")
-    model = tmp_path / "identity.onnx"
-    model.write_bytes(MODEL)
-    try:
-        handle, inputs, outputs = worker.load(model)
-        shape = inputs[0]["shape"]
-        data = [float(index) for index in range(math.prod(shape))]
-        result = worker.infer(handle, {
-            inputs[0]["name"]: np.array(data, dtype=np.float32).reshape(shape)})
-        assert result[outputs[0]["name"]].ravel().tolist() == data
-    finally:
-        worker.reset()
-
-
-def test_stop_terminates_hung_worker_without_blocking_management(tmp_path):
-    worker = WorkerBackend("tests.test_hil_projects:hanging_backend", inference_timeout=10)
-    state = AgentState(tmp_path / "models", worker, root=tmp_path / "botlab")
-    owner, value = object(), artifact()
-    deploy(state, owner, value)
-    load(state, owner, value)
-    session = state.dispatch(owner, {"op": "start"})["session"]
-    digest = value["manifest"]["models"][0]["sha256"]
-    model = state.dispatch(owner, {"op": "load", "session": session, "sha256": digest})
-    request = wire_infer(model, session, 0, digest, [2])
-    errors = []
-    def infer():
-        try:
-            state.dispatch(owner, request)
-        except HilError as exc:
-            errors.append(exc)
-    thread = threading.Thread(target=infer)
-    thread.start()
-    try:
-        time.sleep(0.1)
-        started = time.monotonic()
-        assert state.dispatch(object(), {"op": "hello"})["device"]["state"] == "running"
-        state.dispatch(owner, {"op": "stop", "session": session})
-        assert time.monotonic() - started < 2
-        thread.join(timeout=2)
-        assert not thread.is_alive()
-        assert errors
-        assert state.calls == 0
-        assert state.loaded is not None
-    finally:
-        worker.reset()
-        thread.join(timeout=2)
 
 
 def test_independent_management_connection_can_remove_only_inactive_deployments(state):

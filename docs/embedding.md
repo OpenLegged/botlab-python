@@ -261,10 +261,12 @@ HIL 的公共模块都声明了 `__all__`（`botlab.hil` 下无前导下划线�
   服务对象。
 - `botlab.hil.wsstream`——`WebSocketStream`、`gateway_url`、`connect_gateway`、
   `GATEWAY_TIMEOUT_HEADER`。
-- `botlab.hil.worker`——`WorkerBackend(name, metadata=...)`：已知后端描述时不启动空闲
-  推理进程，首个真实请求时再启动。
-- `botlab.hil.backends`——`OnnxRuntimeBackend`、`create_backend`。
-- `botlab.hil.host`——`HilHost`。
+- `botlab.inference`——统一且硬件无关的推理插件契约与路由：`InferenceBackend`、
+  `InferenceSession`、`BoundInference`、`PortMeta`、`ModelSource`、`ModelBinding`、
+  `BACKEND_ENTRY_POINT_GROUP`（`"botlab.inference.backends"`）、
+  `discover_inference_backends()`、`create_inference_backend()`、`BackendRouter`、
+  内置通用多 EP `OnnxRuntimeBackend`、`OnnxRuntimeSession`、`OnnxSessionPool`、
+  `configure_inference()`、`controller_inference_info()`、`shared_session_pool()`。
 
 `ProjectStore` 的扩展契约：
 

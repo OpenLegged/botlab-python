@@ -20,10 +20,7 @@ from websockets.sync.client import connect as ws_connect
 
 from botlab.hil.agent import AgentState, StreamEnded, serve_stream
 from botlab.hil.gateway import Gateway, make_server
-from botlab.hil.host import HilHost
 from botlab.hil.protocol import HilError, receive, send
-from botlab.hil.targets import save_target
-from botlab.hil.worker import WorkerBackend
 from botlab.hil.wsstream import WebSocketStream
 from tests.test_hil_gateway import (
     DEVICE,
@@ -31,8 +28,6 @@ from tests.test_hil_gateway import (
     TOKEN,
     EchoBackend,
     expect_close,
-    load_echo_model,
-    run_inference,
 )
 
 pytest.importorskip("websockets")
@@ -70,21 +65,9 @@ def dial(endpoint, **kwargs):
 # -- gateway with a built-in device ------------------------------------------
 
 
-def test_the_builtin_device_serves_coordinators_without_an_agent(local_gateway, tmp_path):
+def test_the_builtin_device_serves_coordinators_without_an_agent(local_gateway):
     endpoint, gateway, _state, _server = local_gateway
     assert DEVICE in gateway.agents and gateway.agents[DEVICE].websocket is None
-    save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
-                 "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
-    host = HilHost(tmp_path / "project", selected_target="gw")
-    try:
-        state = host.handle("POST", "/hil/connect", {"target": "gw"})
-        assert state["connected"] is True and state["device"]["backend"] == "echo"
-        session = host.handle("POST", "/hil/start", {})["session"]
-        digest = load_echo_model(host)
-        assert run_inference(host, digest, 0)["outputs"]["x"]["data"] == [2.0, 5.0]
-        host.handle("POST", "/hil/stop", {"session": session})
-    finally:
-        host.close()
     # A coordinator that leaves frees the device for the next one.
     for _ in range(2):
         websocket = dial(endpoint)
@@ -310,48 +293,7 @@ def test_the_stream_lease_is_checked_before_every_frame(tmp_path):
     assert len(checks) == 2
 
 
-# -- worker backend and stream buffer ------------------------------------------
-
-
-def test_worker_backend_described_before_it_is_started():
-    metadata = {"backend": "onnxruntime", "provider": "CPUExecutionProvider", "dtypes": ["float32"]}
-    lazy = WorkerBackend("onnxruntime", metadata=dict(metadata))
-    try:
-        assert lazy.process is None  # no idle inference process was spawned
-        # The known description is answered as is, marked as the process worker.
-        assert lazy.describe() == {**metadata, "worker_mode": "process"}
-    finally:
-        lazy.reset()
-    # Without metadata the worker is asked at construction, as before.
-    pytest.importorskip("onnxruntime")
-    eager = WorkerBackend("onnxruntime")
-    try:
-        assert eager.process is not None
-        assert eager.describe()["backend"] == "onnxruntime"
-    finally:
-        eager.reset()
-
-
-def test_a_described_worker_starts_with_the_first_request(tmp_path):
-    pytest.importorskip("onnxruntime")
-    import math
-
-    from tests.test_hil_projects import MODEL
-
-    described = WorkerBackend("onnxruntime", metadata=WorkerBackend("onnxruntime").describe())
-    model = tmp_path / "identity.onnx"
-    model.write_bytes(MODEL)
-    try:
-        assert described.process is None
-        handle, inputs, outputs = described.load(model)  # the first real request
-        assert described.process is not None
-        shape = inputs[0]["shape"]
-        data = [float(index) for index in range(math.prod(shape))]
-        import numpy as np
-        result = described.infer(handle, {inputs[0]["name"]: np.asarray(data, dtype=np.float32).reshape(shape)})
-        assert result[outputs[0]["name"]].ravel().tolist() == data
-    finally:
-        described.reset()
+# -- stream buffer -------------------------------------------------------------
 
 
 class FakeWebsocket:
