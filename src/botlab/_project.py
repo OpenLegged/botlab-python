@@ -291,6 +291,8 @@ def _ignored_project_path(relative: Path) -> bool:
         or parts[0] in _LOCAL_BUILD_ARTIFACTS
         or parts[0].endswith(".botlab.zip")
         or parts[0] == TEMPLATE_MANIFEST_FILE
+        # Board deployment generates this descriptor after the source digest.
+        or parts == (".omo", "robot.json")
     )
 
 

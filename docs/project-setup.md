@@ -33,7 +33,7 @@ my-robot-project/
   形态，读取兼容但不新建。
 - 长向量（关节顺序、PD、初始姿态、相机外参）只进 preset，用通用 camelCase 字段名
   （`policyJointOrder`、`motorJointOrder`、`actionScale`、`defaultJointPositions`、
-  `kp`、`kd`、`effortLimit`、`initialQpos`），不复制进 Python。
+  `kp`、`kd`、`limits`、`initialQpos`），不复制进 Python。
 - 取决于策略训练方式的量必须显式声明：`history(..., layout=)` 恒显式（`"by-frame"` =
   IsaacGym、`"by-term"` = IsaacLab），观测顺序即列表顺序，减参考位姿是算法选择。
 - 资源构造器用**字面量**路径；循环或 f-string 会把资源从工作区树里藏掉。
@@ -56,6 +56,91 @@ my-robot-project/
 `validate` 与编辑器打开文件夹一样直接拒绝，不静默丢掉。目录 `.git`、`.hg`、`.svn`、
 `.botlab`、`__MACOSX`、`__pycache__`、`node_modules`、`tmp`、`.venv` 在任意层级都跳过
 （与编辑器一致）；`.github/` 这类其他点目录是工程文本，照常进包。
+
+板端部署生成的 `.omo/robot.json` 不参与工程源码摘要计算。这个精确路径留给部署工具，其他同名文件仍按工程文件处理。
+
+### 机器人预设中的关节限制
+
+安装 `botlab-python[runtime]` 后，可以从机器人 MJCF 生成预设。以下命令把 YAML
+输出到终端。加 `--out config/robot.preset.yaml` 可新建文件，已有文件不会被覆盖。
+
+```sh
+botlab preset assets/robot/robot.xml
+```
+
+使用 `autoActuators: true` 的模型加 `--auto-actuators`。生成和运行都读取 MuJoCo
+编译后的模型，包含 `include`、默认类、单位转换和有效的执行器限制。机器人应该使用连续排列的
+受控铰链或滑动关节，每个关节对应一个执行器。无执行器的被动对象显式写 `actionDimension: 0`。
+生成工具不推测策略的增益、动作缩放、策略顺序或默认关节角。
+
+下面是双关节预设示例，数值仅供仿真测试。速度、增益范围、变化率和转速曲线都可以省略。
+
+```yaml
+kind: robot
+actionDimension: 2
+jointNames: [shoulder, elbow]
+jointQposOffset: 0
+jointQvelOffset: 0
+limitPdTargetToJointRange: false
+kp: [10, 20]
+kd: [0.5, 0.8]
+limits:
+  position: [-2, 2]
+  velocity: [-5, 5]
+  effort:
+    shoulder: [-5, 6]
+    elbow: [-7, 7]
+  gains:
+    kp: [0, 25]
+    kd: [0, 1]
+  slew: 2
+  torqueSpeed:
+    shoulder: {max_effort: 5, rated_speed: 2, no_load_speed: 5}
+    elbow: {max_effort: 7, rated_speed: 2, no_load_speed: 6}
+```
+
+`jointNames` 按模型原生状态顺序列出。运行时主动控制的机器人需要能确定
+`actionDimension`、`jointNames`、`jointQposOffset`、`jointQvelOffset`、`limits.position`
+和 `limits.effort`。缺失时会尝试从模型补齐并给出警告，不会改写文件。执行器顺序不同时
+也会推导 `actuatorJointOrder`。关节映射冲突、无可靠的力矩范围、无效数值或不完整的按名称映射
+都会报错。若预设与模型的可比较范围不同，程序警告并采用预设值，MuJoCo 自身的物理约束仍然有效。
+旧仿真若已显式声明维度和两个偏移，无法从模型取得可靠力矩范围时会保留原行为并警告。
+真机输出前仍须确定完整的位置和力矩范围。
+
+`initialQpos` 和 `initialQvel` 只设定仿真初态。使用 `robot.default_angles` 或
+`robot.default_joint_positions()` 时再提供 `defaultJointPositions`。未设置该值时，
+首次读取会警告并尝试截取 `initialQpos` 的关节段。两者都缺失时，读取默认角会报错。
+
+| 字段 | 写法与执行规则 |
+| --- | --- |
+| `position` | 目标角范围，单位 rad。填写全体共用的 `[min, max]` 或逐关节范围。连续轮关节可写 `{wheel: null}`。开启 `limitPdTargetToJointRange` 后检查位置 PD 参考角。 |
+| `velocity` | 目标角速度范围，单位 rad/s。检查 `robot.velocity_pd` 的输入目标。位置 PD 的目标速度为 0。 |
+| `effort` | 力矩范围，单位 N·m。直接力矩和控制器声明的 PD 力矩上下界必须在范围内。SDK 通过 `robot.effort_limit` 读取对称预算时逐关节取 `min(-min, max)`，上例得到 `[5, 7]`。使用这一默认预算时，每个范围必须跨过 0。 |
+| `gains.kp`、`gains.kd` | 允许的非负增益范围。预设顶层 `kp`、`kd` 仍是工作值，可用标量或原生顺序数组。控制器动态更新的增益也会校验。 |
+| `slew` | 每个关节可分别设置正数，也可以统一设置。限制相邻位置目标的变化率（rad/s）或直接力矩变化率（N·m/s），按仿真时间计算，复位后重新开始。 |
+| `torqueSpeed` | 每个关节都要填写一条曲线。`max_effort` 为正数，`0 < rated_speed < no_load_speed`。沿运动方向的允许力矩从额定转速开始线性降低，到空载转速为零，反向制动仍可使用峰值。 |
+
+位置、速度、力矩与增益都接受统一范围或逐关节范围。控制指令越界会在推进物理前报错。
+`robot.velocity_pd` 手动指定的 `kp` 和 `effort_limit` 也受预设约束。
+`robot.effort_control` 在裁剪之前检查力矩目标和预算，避免控制器掩盖越界输入。
+直接力矩电机在每次物理子步根据显式配置的限制和当前速度计算允许力矩。
+原生位置、速度执行器的 `control=` 输入是目标位置、速度，实际出力范围由 MJCF 约束。
+`limits.torqueSpeed` 只直接限制力矩电机。对非单位传动和原生伺服使用 `control=`，
+BotLab 位置 PD 的子步计算要求单位力矩传动。
+
+**迁移旧预设**
+
+- `limits.effort`、`limits.position` 和 `limits.torqueSpeed` 优先于旧字段
+  `effortLimit`、`jointPositionLimits` 和顶层 `torqueSpeed`。识别到旧字段时会警告。
+  `effortLimit` 按标量或原生顺序数组转为对称范围。推导或兼容得到的值供策略读取，
+  不额外对已有仿真策略重复限幅。SDK 仿真仅对显式的 `limits.torqueSpeed` 执行曲线限幅。
+  OMO 仍兼容顶层 `torqueSpeed` 的旧限矩行为。
+- 生成器显式写入 `limitPdTargetToJointRange: false`。预设中的开关优先于旧
+  `config/runtime.yaml` 中的 `limit_pd_target_to_joint_range`，检测到旧开关会警告。
+  若两处都没写开关，只有手填 `limits.position` 才会保留原来的目标角检查并告警。
+  从 MJCF 补全或从 `jointPositionLimits` 转换的位置范围不会自动开启检查。
+- 将停止阻尼放到真机配置的 `lifecycle.on_stop[0].kd`。旧预设中的 `limits.gains.safe_damping`
+  会给出迁移提示。配置了停止阻尼时，旧字段须与生命周期中的增益一致。
 
 ## 搭建步骤
 

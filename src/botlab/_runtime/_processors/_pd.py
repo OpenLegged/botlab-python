@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from .._limits import check_value
 from ._output_common import _first_bad_index, _first_configured, _is_blank, _is_integer, _number
 
 # ---------------------------------------------------------------------------
@@ -265,6 +266,15 @@ def _optional_index_list(raw, name, length):
     return values.astype(np.int32)
 
 
+def _check_joint_vector(key, values, ranges):
+    if not ranges:
+        return
+    if len(ranges) != len(values):
+        raise ValueError(f"limits.{key} must match the PD dimension")
+    for index, (name, bounds) in enumerate(ranges.items()):
+        check_value(name, key, float(values[index]), bounds)
+
+
 class PDProcessor:
     """Position / velocity / effort PD output with an optional substep view."""
 
@@ -353,34 +363,34 @@ class PDProcessor:
                 f"got {vel_dim} vs {qvel_dim}"
             )
         self._dof_count = vel_dim
-        vel_kps = _fixed_non_negative_number_list(
+        self._vel_kps64 = _fixed_non_negative_number_list(
             config.get("kps"), "kps", vel_dim, "PDProcessor"
-        )
-        self._vel_kps64 = vel_kps.astype(np.float64)
-        effort_limit_raw = config.get("effortLimit")
-        if effort_limit_raw is None:
-            effort_limit_raw = config.get("effort_limit")
-        effort_min, effort_max = _symmetric_clip_bounds(
-            effort_limit_raw, "effortLimit", vel_dim, "PDProcessor"
-        )
-        self._effort_min64 = effort_min.astype(np.float64)
-        self._effort_max64 = effort_max.astype(np.float64)
-        self.output_buffers = [np.zeros(vel_dim, dtype=np.float32)]
+        ).astype(np.float64)
+        limits = config.get("_preset_limits", {})
+        self._velocity_bounds = limits.get("velocity")
+        _check_joint_vector("gains.kp", self._vel_kps64, limits.get("gains", {}).get("kp"))
+        self._init_effort_bounds(config)
 
     def _init_effort(self, config, input_dims):
         tau_dim = input_dims[0] if len(input_dims) > 0 else 0
         if not tau_dim:
             raise ValueError("[PDProcessor] effort type requires target_tau input")
         self._dof_count = tau_dim
+        self._init_effort_bounds(config)
+
+    def _init_effort_bounds(self, config):
         effort_limit_raw = config.get("effortLimit")
         if effort_limit_raw is None:
             effort_limit_raw = config.get("effort_limit")
         effort_min, effort_max = _symmetric_clip_bounds(
-            effort_limit_raw, "effortLimit", tau_dim, "PDProcessor"
+            effort_limit_raw, "effortLimit", self._dof_count, "PDProcessor"
         )
+        self._effort_bounds = config.get("_preset_limits", {}).get("effort")
+        _check_joint_vector("effort", effort_min, self._effort_bounds)
+        _check_joint_vector("effort", effort_max, self._effort_bounds)
         self._effort_min64 = effort_min.astype(np.float64)
         self._effort_max64 = effort_max.astype(np.float64)
-        self.output_buffers = [np.zeros(tau_dim, dtype=np.float32)]
+        self.output_buffers = [np.zeros(self._dof_count, dtype=np.float32)]
 
     def compute(self, inputs):
         if self._pd_type == "velocity":
@@ -450,6 +460,7 @@ class PDProcessor:
             raise ValueError(
                 "[PDProcessor] Missing vel_target or qvel input for velocity PD"
             )
+        _check_joint_vector("velocity", vel_target, self._velocity_bounds)
         tau = self._vel_kps64 * (
             np.asarray(vel_target, dtype=np.float64)
             - np.asarray(qvel, dtype=np.float64)
@@ -468,6 +479,7 @@ class PDProcessor:
             raise ValueError(
                 "[PDProcessor] Missing target_tau input for effort control"
             )
+        _check_joint_vector("effort", target_tau, self._effort_bounds)
         values = np.asarray(target_tau, dtype=np.float64)
         self.output_buffers[0][:] = np.clip(
             values, self._effort_min64, self._effort_max64

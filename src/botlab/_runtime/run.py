@@ -212,7 +212,7 @@ def _adapt_mjcf_schema(documents, mujoco_module):
                         layer.tag = layer.attrib.pop("role")
 
 
-def _load_model_with_transform(source, transform, mujoco_module, entry_transform=None):
+def _load_model_with_transform(source, transform, mujoco_module, entry_transform=None, *, root=None):
     """Stage only the model dependency closure, preserving sibling directories."""
     import os
     import tempfile
@@ -223,7 +223,7 @@ def _load_model_with_transform(source, transform, mujoco_module, entry_transform
 
     source = Path(os.path.abspath(source))
     documents, assets = mjcf_dependencies(
-        source, transform=transform, entry_transform=entry_transform,
+        source, root=root, transform=transform, entry_transform=entry_transform,
         model_transform=lambda docs: _adapt_mjcf_schema(docs, mujoco_module),
     )
     common = Path(os.path.commonpath([str(path.parent) for path in set(documents) | assets]))
@@ -470,6 +470,7 @@ def main(argv=None):
             control_hz=manifest["control_hz"],
             physics_hz=manifest["physics_hz"],
             path_resolver=resolve,
+            preset_resolutions=state._session().preset_resolutions,
             project_directory=os.environ.get("BOTLAB_RESULTS_DIR") or directory,
             report=report,
         )

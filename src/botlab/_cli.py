@@ -509,6 +509,28 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     return agent_main(args.agent_args)
 
 
+def _cmd_preset(args):
+    import yaml
+
+    from ._preset_resolution import generate_preset
+
+    try:
+        preset = generate_preset(args.model, auto_actuators=args.auto_actuators)
+    except ModuleNotFoundError as exc:
+        if exc.name != "mujoco":
+            raise
+        raise BotLabError("Install botlab-python[runtime] to generate a preset") from exc
+    except ValueError as exc:
+        raise BotLabError(str(exc)) from exc
+    output = yaml.safe_dump(preset, sort_keys=False, allow_unicode=True)
+    if args.out is None:
+        sys.stdout.write(output)
+    else:
+        with args.out.open("x", encoding="utf-8") as file:
+            file.write(output)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botlab",
@@ -516,6 +538,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    preset = subparsers.add_parser("preset", help="generate a robot preset from a compiled MJCF model")
+    preset.add_argument("model", type=Path, help="path to the robot MJCF XML file")
+    preset.add_argument("--auto-actuators", action="store_true", help="inject motors for hinge and slide joints")
+    preset.add_argument("--out", type=Path, help="create this YAML file instead of writing to stdout")
+    preset.set_defaults(func=_cmd_preset)
 
     run = subparsers.add_parser(
         "run",
