@@ -170,13 +170,12 @@ def test_build_site_refuses_a_planless_project(modify_project_dir, tmp_path, mon
 @pytest.fixture
 def editor_run(monkeypatch, tmp_path):
     """A standard `run` that stops where the server would start: the runtime
-    cache, the HIL host and the server are stubbed; everything before them
-    (identity, load, compile, verbose summary) is real."""
-    from botlab import _cli, hil
+    cache and the server are stubbed; everything before them (identity, load,
+    compile, verbose summary) is real."""
+    from botlab import _cli
 
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
     monkeypatch.setattr(_cli, "serve_project", lambda *args, **kwargs: "http://127.0.0.1:0/")
-    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
 
 
 def test_run_writes_no_zip(editor_run, project_dir, capsys):
@@ -249,11 +248,10 @@ def served(monkeypatch):
 
 @pytest.fixture
 def runtime_installed(tmp_path, monkeypatch):
-    """A cached browser runtime at `tmp_path`; HIL stubbed like `editor_run` does."""
-    from botlab import _cli, hil
+    """A cached browser runtime at `tmp_path`."""
+    from botlab import _cli
 
     monkeypatch.setattr(_cli, "ensure_browser_runtime", lambda: tmp_path)
-    monkeypatch.setattr(hil, "HilHost", lambda *args, **kwargs: None)
 
 
 @pytest.fixture
@@ -323,7 +321,7 @@ def test_run_web_opens_the_default_page_without_consulting_the_cache(project_dir
     assert main(["run", str(project_dir), "--web"]) == 0
     assert served == [{
         "host": "127.0.0.1", "port": 0, "open_browser": True,
-        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL, "hil": None,
+        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL,
     }]
 
 
@@ -333,7 +331,7 @@ def test_run_web_url_opens_that_page_normalized(project_dir, served, monkeypatch
     # --web-url beats the environment's page.
     assert served == [{
         "host": "127.0.0.1", "port": 0, "open_browser": False,
-        "ui_dir": None, "web_url": "http://localhost:5173", "hil": None,
+        "ui_dir": None, "web_url": "http://localhost:5173",
     }]
 
 
@@ -376,7 +374,7 @@ def test_run_local_ui_serves_the_cached_runtime_on_the_lan(project_dir, tmp_path
     assert main(["run", str(project_dir), "--host", "0.0.0.0", "--local-ui", "--no-browser"]) == 0
     assert served == [{
         "host": "0.0.0.0", "port": 0, "open_browser": False,
-        "ui_dir": tmp_path, "web_url": None, "hil": None,
+        "ui_dir": tmp_path, "web_url": None,
     }]
 
 
@@ -400,7 +398,7 @@ def test_run_opens_the_web_page_by_default_whatever_the_cache(project_dir, serve
     assert main(["run", str(project_dir)]) == 0
     assert served == [{
         "host": "127.0.0.1", "port": 0, "open_browser": True,
-        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL, "hil": None,
+        "ui_dir": None, "web_url": DEFAULT_BOTLAB_WEB_URL,
     }]
     assert capsys.readouterr().out == ""
 
@@ -422,7 +420,7 @@ def test_run_local_ui_serves_the_installed_runtime(project_dir, tmp_path, served
     assert main(["run", str(project_dir), "--local-ui"]) == 0
     assert served == [{
         "host": "127.0.0.1", "port": 0, "open_browser": True,
-        "ui_dir": tmp_path, "web_url": None, "hil": None,
+        "ui_dir": tmp_path, "web_url": None,
     }]
 
 

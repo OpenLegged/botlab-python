@@ -353,12 +353,15 @@ Linux: BotLab Agent, project store, isolated inference worker
 ONNX Runtime CPU
 ```
 
-- `botlab.hil.devices`: SSH trust/authentication, discovery, system inspection,
-  provisioning, network adapters and local forwarding.
-- `botlab.hil.host`: local HTTP coordination, operations, sessions and metrics.
+> Legacy standalone `model-service` modules (`botlab.hil.devices`, `host`,
+> `worker`, `targets`, `backends`, `compilers`, `rknn_backend`, `bpu_backend`)
+> have been removed in favour of the `omo` pipe and the hardware-agnostic
+> `botlab.inference` plugin contract.
+
 - `botlab.hil.artifacts`: deterministic builds, persistent releases and validation.
-- `botlab.hil.agent` / `worker`: target management and bounded inference execution.
-- `botlab.hil.backends`: model execution backend interface.
+- `botlab.hil.agent` / `gateway` / `wsstream`: gateway agent, stream framing, and pipe hosting.
+- `botlab.inference`: pluggable inference backend contract (`botlab.inference.backends`),
+  `BackendRouter`, and built-in multi-EP `OnnxRuntimeBackend`.
 - Browser toolbar/runtime: source lives in the BotLab engine repository and is
   exported as the SDK's separately installed runtime archive.
 

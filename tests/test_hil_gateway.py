@@ -8,10 +8,8 @@ project's control_hz) is measured on real hardware via `botlab target bench`.
 
 from __future__ import annotations
 
-import base64
 import errno
 import gc
-import hashlib
 import inspect
 import json
 import os
@@ -20,7 +18,6 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from botlab.hil import protocol
@@ -28,18 +25,14 @@ from botlab.hil.agent import AgentState, serve_stream
 from botlab.hil.agent import main as agent_main
 from botlab.hil.gateway import Gateway
 from botlab.hil.gateway import main as gateway_main
-from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     LEASE_RELEASE_CLOSE_CODE,
     VERSION,
     HilError,
-    decode_tensors,
-    encode_tensors,
     gateway_endpoint,
     receive,
     send,
 )
-from botlab.hil.targets import save_target
 from botlab.hil.wsstream import WebSocketStream, connect_gateway
 
 pytest.importorskip("websockets")
@@ -96,7 +89,7 @@ class BoardAgent(AgentState):
 
     def dispatch(self, owner, request):
         reply = super().dispatch(owner, request)
-        if request.get("op") == "infer":
+        if request.get("op") == "hello":
             reply["board_handled"] = True
         return reply
 
@@ -183,32 +176,14 @@ def gateway(request, tmp_path, monkeypatch):
 
 @pytest.fixture
 def board(request, tmp_path, monkeypatch, gateway):
-    """Registered device plus a gateway target the HilHost can connect to."""
+    """Registered device attached to the test gateway."""
     endpoint, server_gateway = gateway
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
     monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
     agent = AgentThread(endpoint, DEVICE, tmp_path / "models",
                         state_type=getattr(request, "param", AgentState))
     wait_registered(server_gateway)
-    save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
-                 "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
     yield agent
     agent.close()
-
-
-def load_echo_model(host: HilHost) -> str:
-    content = b"echo-model-bytes"
-    digest = hashlib.sha256(content).hexdigest()
-    host.handle("POST", "/hil/models", {"session": host.session,
-                                        "sha256": digest,
-                                        "data": base64.b64encode(content).decode()})
-    return digest
-
-
-def run_inference(host: HilHost, digest: str, seq: int):
-    return host.handle("POST", "/hil/infer", {
-        "session": host.session, "seq": seq, "model": digest,
-        "inputs": {"x": {"dtype": "float32", "shape": [2], "data": [1.0, 2.5]}}})
 
 
 def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketStream:
@@ -218,55 +193,45 @@ def dial(endpoint: str, device: str = DEVICE, token: str = TOKEN) -> WebSocketSt
         open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY))
 
 
-def test_gateway_end_to_end(board, tmp_path):
-    host = HilHost(tmp_path / "project", selected_target="gw")
-    try:
-        state = host.handle("POST", "/hil/connect", {"target": "gw"})
-        assert state["connected"] is True
-        assert state["device"]["backend"] == "echo"
-        session = host.handle("POST", "/hil/start", {})["session"]
-        digest = load_echo_model(host)
-        result = run_inference(host, digest, 0)
-        assert result["outputs"]["x"]["data"] == [2.0, 5.0]
-        assert result["rtt_ms"] >= 0 and result["inference_ms"] >= 0
-
-        # Serial multi-model loop stands in for the functional in-loop tier.
-        for seq in range(1, 25):
-            run_inference(host, digest, seq)
-        host.handle("POST", "/hil/stop", {"session": session})
-        assert host.handle("GET", "/hil/state")["session"] is None
-    finally:
-        host.close()
-
-
-def test_gateway_unknown_device(gateway, tmp_path, monkeypatch):
+def test_gateway_end_to_end(board, gateway):
     endpoint, _ = gateway
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
-    monkeypatch.setenv("BOTLAB_HIL_TOKEN", TOKEN)
-    save_target({"id": "ghost", "name": "Ghost", "transport": "gateway",
-                 "endpoint": endpoint, "device": "nobody-registered", "backend": "echo"})
-    host = HilHost(tmp_path / "project", selected_target="ghost")
+    stream = dial(endpoint)
     try:
-        with pytest.raises(HilError, match="unknown device"):
-            host.handle("POST", "/hil/connect", {"target": "ghost"})
+        send(stream, {"op": "hello"})
+        reply = receive(stream)
+        assert reply["ok"] is True
+        assert reply["device"]["backend"] == "echo"
+        send(stream, {"op": "start"})
+        started = receive(stream)
+        assert started["ok"] is True and started["session"]
+        send(stream, {"op": "stop", "session": started["session"]})
+        assert receive(stream)["stopped"] is True
     finally:
-        host.close()
+        stream.close()
 
 
-def test_gateway_exclusive_pairing(board, tmp_path):
-    first = HilHost(tmp_path / "project", selected_target="gw")
-    second = HilHost(tmp_path / "project2", selected_target="gw")
+def test_gateway_unknown_device(gateway):
+    endpoint, _ = gateway
+    raw = ws_connect(
+        f"{endpoint}/device/nobody-registered",
+        additional_headers=[("Authorization", f"Bearer {TOKEN}")],
+        open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY)
+    assert expect_close(raw) == (1008, "unknown device")
+
+
+def test_gateway_exclusive_pairing(board, gateway):
+    endpoint, _ = gateway
+    first = dial(endpoint)
     try:
-        assert first.handle("POST", "/hil/connect", {"target": "gw"})["connected"] is True
-        with pytest.raises(HilError, match="device busy"):
-            second.handle("POST", "/hil/connect", {"target": "gw"})
-        # The first coordinator keeps its exclusive link.
-        first.handle("POST", "/hil/start", {})
-        digest = load_echo_model(first)
-        assert run_inference(first, digest, 0)["outputs"]["x"]["data"] == [2.0, 5.0]
+        send(first, {"op": "hello"})
+        assert receive(first)["ok"] is True
+        second = ws_connect(
+            f"{endpoint}/device/{DEVICE}",
+            additional_headers=[("Authorization", f"Bearer {TOKEN}")],
+            open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY)
+        assert expect_close(second) == (1008, "device busy")
     finally:
         first.close()
-        second.close()
 
 
 def dial_agent(endpoint: str, device: str = DEVICE):
@@ -386,18 +351,13 @@ def test_wsstream_records_gateway_close_code():
             thread.join(timeout=5)
 
 
-def test_gateway_bad_token(gateway, tmp_path, monkeypatch):
+def test_gateway_bad_token(gateway):
     endpoint, _ = gateway
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
-    monkeypatch.setenv("BOTLAB_HIL_TOKEN", "wrong-token")
-    save_target({"id": "gw", "name": "Gateway board", "transport": "gateway",
-                 "endpoint": endpoint, "device": DEVICE, "backend": "echo"})
-    host = HilHost(tmp_path / "project", selected_target="gw")
-    try:
-        with pytest.raises(HilError, match="invalid gateway token"):
-            host.handle("POST", "/hil/connect", {"target": "gw"})
-    finally:
-        host.close()
+    raw = ws_connect(
+        f"{endpoint}/device/{DEVICE}",
+        additional_headers=[("Authorization", "Bearer wrong-token")],
+        open_timeout=5, max_size=64 * 1024 * 1024, **LEGACY)
+    assert expect_close(raw) == (1008, "invalid gateway token")
 
 
 def dial_unauthenticated(endpoint: str, device: str = DEVICE):
@@ -419,36 +379,24 @@ def expect_close(raw) -> tuple[int, str]:
 @pytest.mark.parametrize("gateway", [False, True], indirect=True, ids=["default", "timing"])
 def test_gateway_text_frame_auth(board, gateway, tmp_path):
     """The browser coordinator authenticates with one gateway-auth text frame,
-    then runs the full device-chain flow unchanged."""
+    then speaks the agent protocol unchanged."""
     endpoint, relay = gateway
     raw = dial_unauthenticated(endpoint)
     raw.send(json.dumps({"type": "gateway-auth", "token": TOKEN}))
     stream = WebSocketStream(raw)
     try:
         send(stream, {"op": "hello"})
-        assert receive(stream)["ok"] is True
-        send(stream, {"op": "start"})
-        session = receive(stream)["session"]
-        content = b"echo-model-bytes"
-        digest = hashlib.sha256(content).hexdigest()
-        send(stream, {"op": "load", "session": session, "sha256": digest,
-                      "data": base64.b64encode(content).decode()})
-        loaded = receive(stream)
-        assert loaded["ok"] is True
-        descriptors, sections = encode_tensors(
-            {"x": np.array([1.0, 2.5], dtype=np.float32)}, loaded["inputs"])
-        send(stream, {"op": "infer", "session": session, "seq": 0, "model": digest,
-                      "inputs": descriptors}, sections=sections)
         reply = receive(stream)
-        assert reply["ok"], reply.get("error")
+        assert reply["ok"] is True
         if isinstance(board.state, BoardAgent):
             assert reply["board_handled"] is True
-        outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
-        assert outputs["x"].tolist() == [2.0, 5.0]
+        send(stream, {"op": "start"})
+        session = receive(stream)["session"]
+        send(stream, {"op": "stop", "session": session})
+        reply = receive(stream)
+        assert reply["ok"] is True and reply["stopped"] is True
         log = tmp_path / "relay.jsonl"
         if protocol.TIMING:
-            for key in ("validate_in_ms", "validate_out_ms", "ipc_ms", "encode_ms", "decode_ms"):
-                assert reply["timing"][key] >= 0
             with relay.timing_lock:
                 records = [json.loads(line) for line in log.read_text().splitlines()]
             assert {record["dir"] for record in records} == {"up", "down"}
@@ -496,91 +444,32 @@ def test_gateway_text_after_auth_still_rejected(board, gateway):
         stream.close()
 
 
-def test_gateway_missing_token_refused_before_dial(board, tmp_path, monkeypatch):
-    monkeypatch.delenv("BOTLAB_HIL_TOKEN")
-    host = HilHost(tmp_path / "project", selected_target="gw")
-    try:
-        with pytest.raises(HilError, match="BOTLAB_HIL_TOKEN"):
-            host.handle("POST", "/hil/connect", {"target": "gw"})
-    finally:
-        host.close()
-
-
-def test_gateway_device_restart_discards_stale_results(board, gateway, tmp_path):
+def test_gateway_device_restart_discards_stale_sessions(board, gateway, tmp_path):
     endpoint, server_gateway = gateway
-    host = HilHost(tmp_path / "project", selected_target="gw")
+    first = dial(endpoint)
     try:
-        host.handle("POST", "/hil/connect", {"target": "gw"})
-        stale_session = host.handle("POST", "/hil/start", {})["session"]
-
-        # Device restart: the old agent is replaced by a fresh process whose
-        # AgentState knows nothing about the old session. Re-registration
-        # displaces the paired coordinator connection as well.
+        send(first, {"op": "hello"})
+        assert receive(first)["ok"] is True
+        send(first, {"op": "start"})
+        stale_session = receive(first)["session"]
         board.close()
         wait_unregistered(server_gateway)
         fresh = AgentThread(endpoint, DEVICE, tmp_path / "models2")
-        wait_registered(server_gateway)
-        deadline = time.monotonic() + 5
-        while True:
+        try:
+            wait_registered(server_gateway)
+            stream = dial(endpoint)
             try:
-                host.handle("POST", "/hil/start", {})
-            except HilError:
-                break  # old link is gone, as intended
-            assert time.monotonic() < deadline, "old link stayed usable after device restart"
-
-        # A new coordinator pairing starts clean, rejects stale inference and
-        # terminates the lease — exactly like the TCP transport would.
-        replaced = server_gateway.agents[DEVICE]
-        stream = dial(endpoint)
-        try:
-            send(stream, {"op": "hello"})
-            assert receive(stream)["ok"] is True
-            send(stream, {"op": "start"})
-            session = receive(stream)["session"]
-            assert session != stale_session
-            content = b"echo-model-bytes"
-            digest = hashlib.sha256(content).hexdigest()
-            send(stream, {"op": "load", "session": session, "sha256": digest,
-                          "data": base64.b64encode(content).decode()})
-            loaded = receive(stream)
-            assert loaded["ok"] is True
-            descriptors, sections = encode_tensors(
-                {"x": np.array([0, 0], dtype=np.float32)}, loaded["inputs"])
-            send(stream, {"op": "infer", "session": stale_session, "seq": 99,
-                          "model": digest, "inputs": descriptors}, sections=sections)
-            result = receive(stream)
-            assert result["ok"] is False and "Stale" in result["error"]
+                send(stream, {"op": "hello"})
+                assert receive(stream)["ok"] is True
+                send(stream, {"op": "stop", "session": stale_session})
+                result = receive(stream)
+                assert result["ok"] is False and "Stale" in result["error"]
+            finally:
+                stream.close()
         finally:
-            stream.close()
-
-        # The rejection killed the device link; the resident agent redials and
-        # serves a clean pairing again.
-        wait_replaced(server_gateway, replaced)
-        stream = dial(endpoint)
-        try:
-            send(stream, {"op": "hello"})
-            assert receive(stream)["ok"] is True
-            send(stream, {"op": "start"})
-            session = receive(stream)["session"]
-            assert session != stale_session
-            content = b"echo-model-bytes"
-            digest = hashlib.sha256(content).hexdigest()
-            send(stream, {"op": "load", "session": session, "sha256": digest,
-                          "data": base64.b64encode(content).decode()})
-            loaded = receive(stream)
-            assert loaded["ok"] is True
-            descriptors, sections = encode_tensors(
-                {"x": np.array([1, 1], dtype=np.float32)}, loaded["inputs"])
-            send(stream, {"op": "infer", "session": session, "seq": 0,
-                          "model": digest, "inputs": descriptors}, sections=sections)
-            reply = receive(stream)
-            outputs = decode_tensors(reply["outputs"], reply.binary, loaded["outputs"])
-            assert outputs["x"].tolist() == [2.0, 2.0]
-        finally:
-            stream.close()
             fresh.close()
     finally:
-        host.close()
+        first.close()
 
 
 def test_gateway_endpoint_rules():
@@ -596,25 +485,6 @@ def test_gateway_endpoint_rules():
                      "wss://gw.example.com:99999", "ws://[::1]:50060/x", ""):
         with pytest.raises(HilError):
             gateway_endpoint(rejected)
-
-
-def test_gateway_target_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
-    target = save_target({"id": "x5", "name": "Desk X5", "transport": "gateway",
-                          "endpoint": "ws://LOCALHOST:50060/", "device": "rdk-x5-desk"})
-    assert target["endpoint"] == "ws://localhost:50060"
-    assert target["device"] == "rdk-x5-desk"
-    # Credentials never persist in target settings.
-    assert "password" not in target and "token" not in target
-    lan = save_target({"id": "rk", "name": "RK3588 USB", "transport": "gateway",
-                       "endpoint": "ws://10.42.0.102:50060", "device": "rk3588"})
-    assert lan["endpoint"] == "ws://10.42.0.102:50060"
-    with pytest.raises(HilError):
-        save_target({"id": "bad", "name": "Bad", "transport": "gateway",
-                     "endpoint": "ws://8.8.8.8:50060", "device": "x"})
-    with pytest.raises(HilError):
-        save_target({"id": "bad2", "name": "Bad", "transport": "gateway",
-                     "endpoint": "ws://127.0.0.1:50060", "device": "no spaces!"})
 
 
 @pytest.mark.parametrize("endpoint", ["wss://localhost:50060", "wss://boards.example.com",

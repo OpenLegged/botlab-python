@@ -48,20 +48,40 @@ def configure_cpu_options(options):
         options.add_session_config_entry(f"session.{pool}.allow_spinning", "0")
 
 
-def bound_session(session):
+def bound_session(session, info=None):
     """``session`` with ``bind`` as its way to run: every model node goes through it."""
-    return _OrtSession(session)
+    return _OrtSession(session, info=info)
 
 
 class _OrtSession:
-    def __init__(self, session):
+    def __init__(self, session, info=None):
         self._session, self._lock = session, threading.Lock()
+        self._closed = False
+        if info is not None:
+            self.info = dict(info)
+        else:
+            providers = list(session.get_providers()) if callable(getattr(session, "get_providers", None)) else []
+            opts = session.get_session_options() if callable(getattr(session, "get_session_options", None)) else None
+            threads = getattr(opts, "intra_op_num_threads", 0) or "auto"
+            self.info = {
+                "backend": "onnxruntime",
+                "providers": providers,
+                "intra_op_threads": threads,
+            }
 
     def __getattr__(self, name):
+        if self._closed or self._session is None:
+            raise RuntimeError("ONNX Runtime session is closed")
         return getattr(self._session, name)
 
     def bind(self, shapes):
+        if self._closed or self._session is None:
+            raise RuntimeError("ONNX Runtime session is closed")
         return _OrtBound(self._session, self._lock, shapes)
+
+    def close(self):
+        self._closed = True
+        self._session = None
 
 
 class _OrtBound:

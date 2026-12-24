@@ -2,14 +2,12 @@
 import json
 import socket
 import struct
-import threading
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from botlab.hil import HilError
-from botlab.hil.host import HilHost
 from botlab.hil.protocol import (
     DATATYPE,
     MAX_FRAME_BYTES,
@@ -29,7 +27,6 @@ from botlab.hil.protocol import (
     tensors,
     version_error,
 )
-from botlab.hil.targets import save_target
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "hil_protocol.json").read_text())
 
@@ -294,66 +291,6 @@ def test_ports_validation_and_limits():
         ports([spec("a")] * (MAX_PORTS + 1))
     with pytest.raises(HilError):
         ports([spec("a", dtype="float64")])
-
-
-def test_host_connect_hard_fails_outdated_agent_version_with_hint(tmp_path, monkeypatch):
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-
-    def serve_once():
-        connection, _ = listener.accept()
-        with connection:
-            size = struct.unpack("!I", connection.recv(4))[0]
-            body = b""
-            while len(body) < size:
-                body += connection.recv(size - len(body))
-            assert json.loads(body)["version"] == VERSION
-            reply = json.dumps({"version": 1, "ok": True,
-                                "device": {"backend": "onnxruntime"}}).encode()
-            connection.sendall(struct.pack("!I", len(reply)) + reply)
-
-    thread = threading.Thread(target=serve_once, daemon=True)
-    thread.start()
-    target = save_target({"id": "old", "name": "Old agent", "backend": "onnxruntime",
-                          "endpoint": f"tcp://127.0.0.1:{listener.getsockname()[1]}"})
-    host = HilHost(tmp_path, target["id"])
-    try:
-        with pytest.raises(HilError) as error:
-            host.handle("POST", "/hil/connect", {"target": "old"})
-        assert UPGRADE_HINT in str(error.value)
-        assert not host.state()["connected"]
-    finally:
-        host.close()
-        listener.close()
-        thread.join(timeout=2)
-
-
-def test_host_connect_closed_by_outdated_agent_includes_hint(tmp_path, monkeypatch):
-    monkeypatch.setenv("BOTLAB_TARGETS_FILE", str(tmp_path / "targets.json"))
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-
-    def serve_once():
-        connection, _ = listener.accept()
-        with connection:
-            connection.recv(4)
-
-    thread = threading.Thread(target=serve_once, daemon=True)
-    thread.start()
-    target = save_target({"id": "old", "name": "Old agent", "backend": "onnxruntime",
-                          "endpoint": f"tcp://127.0.0.1:{listener.getsockname()[1]}"})
-    host = HilHost(tmp_path, target["id"])
-    try:
-        with pytest.raises(HilError) as error:
-            host.handle("POST", "/hil/connect", {"target": "old"})
-        assert UPGRADE_HINT in str(error.value)
-    finally:
-        host.close()
-        listener.close()
-        thread.join(timeout=2)
 
 
 def test_pack_tensors_builds_descriptors_for_multiple_inputs():

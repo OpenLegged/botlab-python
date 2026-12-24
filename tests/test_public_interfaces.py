@@ -124,26 +124,32 @@ def test_restricted_yaml_parser_is_public():
 
 
 def test_hil_public_modules_and_artifact_primitives(tmp_path):
+    from botlab import inference
     from botlab.hil import (
         agent,
         artifacts,
-        backends,
         gateway,
         onnx,
         protocol,
         service,
-        worker,
         wsstream,
     )
 
     required = {
+        inference: {
+            "BACKEND_ENTRY_POINT_GROUP", "BackendRouter", "BoundInference",
+            "InferenceBackend", "InferenceSession", "ModelBinding", "ModelSource",
+            "OnnxRuntimeBackend", "OnnxRuntimeSession", "OnnxSessionPool",
+            "PortMeta", "configure_inference", "controller_inference_info",
+            "create_inference_backend", "discover_inference_backends",
+            "shared_session_pool",
+        },
         protocol: {"HilError", "MAX_FRAME_BYTES", "SHA256", "receive", "send",
                    "endpoint_address", "gateway_endpoint", "tensor", "tensors", "ports"},
         service: {"unit_hash", "check_env_token", "install_service", "uninstall_service"},
         wsstream: {"WebSocketStream", "gateway_url", "connect_gateway"},
-        worker: {"WorkerBackend"},
-        backends: {"OnnxRuntimeBackend", "create_backend"},
-        agent: {"AgentState", "AgentServer", "StreamEnded", "serve_stream"},
+        agent: {"AgentState", "AgentServer", "StreamEnded", "serve_stream",
+                "AgentHandler", "main"},
         gateway: {"Gateway", "make_server", "RECV_TIMEOUT"},
         onnx: {"require_embedded_tensors"},
         artifacts: {"ProjectStore", "UPLOAD_OPS", "MODEL_KINDS", "PROJECT_ID",

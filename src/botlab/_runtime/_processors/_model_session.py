@@ -78,26 +78,48 @@ def _default_session_factory(model_bytes, providers, config):
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     if "intra_op_threads" in config:
         options.intra_op_num_threads = config["intra_op_threads"]
-    if config.get("cpu_optimized") and providers == ["CPUExecutionProvider"]:
+    provider_names = [item[0] if isinstance(item, tuple) else item for item in providers]
+    if config.get("cpu_optimized") and provider_names == ["CPUExecutionProvider"]:
         from ._ort_binding import configure_cpu_options
 
         configure_cpu_options(options)
-    session = onnxruntime.InferenceSession(
-        model_bytes, sess_options=options, providers=providers
+    provider_options = config.get("provider_options")
+    ort_providers = (
+        [
+            (p, dict(provider_options)) if idx == 0 and isinstance(p, str) else p
+            for idx, p in enumerate(providers)
+        ]
+        if provider_options
+        else providers
     )
+    session = onnxruntime.InferenceSession(
+        model_bytes, sess_options=options, providers=ort_providers
+    )
+    active = list(session.get_providers())
     if config["provider"] != "auto":
         # A registered EP can still fail to initialize its device libraries.
         # ORT may silently retry construction with the CPU provider.
-        active = session.get_providers()
         if not active or active[0] != config["provider"]:
             raise RuntimeError(
                 f"{policy().prefix}_ORT_PROVIDER={config['provider']} failed to initialize. ORT selected {active}"
             )
-        session.disable_fallback()
+        if not config.get("fallback_providers"):
+            session.disable_fallback()
     # Every model node runs the session through its bound buffers; nothing else runs it.
     from ._ort_binding import bound_session
 
-    return bound_session(session)
+    info = {
+        "backend": "onnxruntime",
+        "providers": active,
+        "intra_op_threads": options.intra_op_num_threads or "auto",
+    }
+    if active:
+        info["provider"] = active[0]
+    if provider_options:
+        info["provider_options"] = dict(provider_options)
+    if config.get("cpu_optimized") and provider_names == ["CPUExecutionProvider"]:
+        info["cpu_optimized"] = True
+    return bound_session(session, info=info)
 
 
 def _session_info(session):
@@ -147,7 +169,7 @@ class OnnxSessionPool:
         config = controller_inference_info(available=available, selections=selections)
         try:
             session = None
-            if self._session_factory is None and selections:
+            if self._session_factory is None and policy().open_selected is not None:
                 session = policy().open_selected(model_bytes, selections)
             if session is None:
                 session = self._ort_session(resource_id, model_bytes, provider, available, config)
@@ -172,7 +194,7 @@ class OnnxSessionPool:
                 if warning:
                     print(f'[ModelProcessor] ONNX model resource "{resource_id}": {warning}')
         else:
-            providers = [config["provider"]]
+            providers = [config["provider"], *config.get("fallback_providers", ())]
         if self._session_factory is not None:
             return self._session_factory(model_bytes, providers)
         return _default_session_factory(model_bytes, providers, config)

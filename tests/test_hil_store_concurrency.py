@@ -223,7 +223,7 @@ def test_dispatch_upload_serves_the_four_staged_operations(tmp_path):
         "cancelled": True}
 
 
-def test_agent_refuses_to_load_a_data_resource_as_a_model(tmp_path):
+def test_agent_refuses_legacy_load_operation(tmp_path):
     state = AgentState(tmp_path / "cache", Backend(), root=tmp_path / "botlab")
     owner = object()
     manifest, contents = resource_artifact()
@@ -232,7 +232,7 @@ def test_agent_refuses_to_load_a_data_resource_as_a_model(tmp_path):
                            "build_id": manifest["build_id"]})
     session = state.dispatch(owner, {"op": "start"})["session"]
     scene = next(item for item in manifest["resources"] if item["kind"] == "scene")
-    with pytest.raises(HilError, match="not part of the loaded deployment"):
+    with pytest.raises(HilError, match="Unknown HIL operation"):
         state.dispatch(owner, {"op": "load", "sha256": scene["sha256"], "session": session})
 
 
