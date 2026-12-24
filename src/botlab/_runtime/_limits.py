@@ -92,7 +92,7 @@ class _Joint:
         return min(max(torque, low), high)
 
 
-def _control_units(model, mj, slot, version):
+def _control_units(model, mj, slot):
     """Return the command type and the scale from raw ctrl to joint units."""
     if (model.actuator_trntype[slot] == mj.mjtTrn.mjTRN_JOINT
             and model.actuator_dyntype[slot] == mj.mjtDyn.mjDYN_NONE
@@ -100,16 +100,17 @@ def _control_units(model, mj, slot, version):
         gear = float(model.actuator_gear[slot, 0])
         gain = float(model.actuator_gainprm[slot, 0])
         bias = model.actuator_biastype[slot]
-        valid = bool(gear and gain and math.isfinite(gear * gain)) and (version == 2 or gear == 1)
-        if valid and bias == mj.mjtBias.mjBIAS_NONE and (version == 2 or gain == 1):
-            return "effort", gear * gain
+        scale = gear * gain
+        valid = scale != 0 and math.isfinite(scale)
+        if valid and bias == mj.mjtBias.mjBIAS_NONE:
+            return "effort", scale
         if valid and gain > 0 and bias == mj.mjtBias.mjBIAS_AFFINE:
             base, kp, kd = model.actuator_biasprm[slot, :3]
             if base == 0 and kp == -gain and kd <= 0:
                 return "position", 1 / gear
             if base == kp == 0 and kd == -gain:
                 return "velocity", 1 / gear
-    raise ValueError("limits require direct unit torque motors or supported native servos")
+    raise ValueError("limits require direct torque motors or supported native servos")
 
 
 def _bind(physics, mujoco, robot_id, config):
@@ -121,8 +122,7 @@ def _bind(physics, mujoco, robot_id, config):
     scalar = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
     found = set()
     for slot in range(start, start + len(names)):
-        version = config.get("presetVersion", 1)
-        mode, scale = _control_units(model, mujoco, slot, version)
+        mode, scale = _control_units(model, mujoco, slot)
         if mode != "effort" and "torqueSpeed" in limits:
             warnings.warn(f"{robot_id}: native servos do not apply limits.torqueSpeed", stacklevel=2)
         joint = model.actuator_trnid[slot, 0]
@@ -142,7 +142,7 @@ def _bind(physics, mujoco, robot_id, config):
             gains.get("kp", {}).get(name), gains.get("kd", {}).get(name),
             limits.get("effort", {}).get(name), limits.get("slew", {}).get(name),
             limits.get("torqueSpeed", {}).get(name),
-            config.get("limitPdTargetToJointRange", version == 1 and "position" in limits),
+            config.get("limitPdTargetToJointRange", "position" in limits),
             mode, scale,
         )
 

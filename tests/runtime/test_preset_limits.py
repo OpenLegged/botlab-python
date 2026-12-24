@@ -137,8 +137,9 @@ def test_bad_joint_layout_and_indirect_actuator_rejected():
     config = robot_resource(jointNames=["other"], limits={"effort": [-3, 3]})
     with pytest.raises(ValueError, match="jointNames"):
         MujocoPhysics.from_xml_string(HINGE_XML, mujoco, resources=[config])
-    with pytest.raises(ValueError, match="direct unit torque"):
-        MujocoPhysics.from_xml_string(HINGE_XML.replace('gear="1"', 'gear="2"'), mujoco, resources=[config])
+    config = robot_resource(jointNames=["hinge"], limits={"effort": [-3, 3]})
+    with pytest.raises(ValueError, match="direct torque"):
+        MujocoPhysics.from_xml_string(HINGE_XML.replace('gear="1"', 'gear="0"'), mujoco, resources=[config])
 
 
 @pytest.mark.parametrize(("control", "error"), [

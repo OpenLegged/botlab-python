@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from botlab import open_headless
+from botlab._errors import BotLabError
 from tests.conftest import MAIN
 
 
@@ -64,8 +65,8 @@ def test_single_policy_actuator_mapping_preserves_joint_forces_and_trajectory(tm
     assert np.max(np.abs(baseline[1])) > 0.1
 
 
-def test_single_policy_rejects_out_of_scope_actuator_mapping(tmp_path):
-    path = mapped_project(tmp_path / 'invalid', floating=True, order=[0, 1], mapping=[2, 0])
-    with open_headless(path) as run:
-        with pytest.raises(ValueError, match='outside robot action dimension'):
-            run.step()
+@pytest.mark.parametrize("mapping", [[2, 0], [1, 0]])
+def test_rejects_wrong_actuator_mapping_before_starting_the_controller(tmp_path, mapping):
+    path = mapped_project(tmp_path / 'invalid', floating=True, order=[0, 1], mapping=mapping)
+    with pytest.raises(BotLabError, match="actuatorJointOrder"):
+        open_headless(path)

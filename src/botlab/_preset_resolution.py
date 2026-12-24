@@ -105,9 +105,6 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
     if not isinstance(config, dict):
         raise ValueError("robot preset: expected a mapping")
     raw = deepcopy(config)
-    version = raw.get("presetVersion", 1)
-    if type(version) is not int or version not in (1, 2):
-        raise ValueError("presetVersion: expected 1 or 2")
     messages = []
     sources = {key: "preset" for key in raw if key not in (*_LEGACY.values(), "limits")}
     model_limits = {}
@@ -122,7 +119,7 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
     for key in (*_LAYOUT, "actuatorJointOrder", "defaultJointPositions"):
         if key in raw:
             sources[key] = "preset"
-            if key in layout and raw[key] != layout[key] and (strict or key != "actuatorJointOrder"):
+            if key in layout and raw[key] != layout[key]:
                 raise ValueError(f"{key}: does not match MJCF native joint layout")
         elif key in layout:
             if key == "actuatorJointOrder" and layout[key] == list(range(layout["actionDimension"])):
@@ -149,9 +146,9 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
     ):
         raise ValueError("jointNames: expected actionDimension unique native names")
     order = raw.get("actuatorJointOrder")
-    if strict and "actuatorJointOrder" in raw and (
+    if "actuatorJointOrder" in raw and (
         not isinstance(order, list) or not all(type(i) is int for i in order)
-        or sorted(order) != list(range(len(names or [])))
+        or len(order) != raw.get("actionDimension") or sorted(order) != list(range(len(order)))
     ):
         raise ValueError("actuatorJointOrder: expected a permutation of the actuator slots")
     if strict:
@@ -165,24 +162,24 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
     old_flag = "limit_pd_target_to_joint_range"
     if runtime and old_flag in runtime:
         messages.append(f"runtime.{old_flag} is deprecated, use preset {flag}")
-        if version == 1 and flag not in raw:
+        if flag not in raw:
             raw[flag], sources[flag] = runtime[old_flag], "legacy"
-    check = raw.get(flag, version == 1 and "position" in explicit)
+    # Only an explicitly declared nested range historically enabled PD checks.
+    # Inspect it before filling missing bounds or promoting old field names.
+    check = raw.get(flag, "position" in explicit)
     if type(check) is not bool:
         raise ValueError(f"{flag}: expected true or false")
     if flag not in raw:
         sources[flag] = "legacy" if check else "default"
-    if flag not in raw and check:
-        messages.append(f"preserving legacy {flag}=true, set it explicitly when migrating")
+        if check:
+            messages.append(f"limits.position preserves legacy {flag}=true, set it explicitly when migrating")
     for key, old in _LEGACY.items():
         if key in explicit and old in raw:
             del raw[old]
             messages.append(f"limits.{key} overrides legacy {old}")
     gains = explicit.get("gains")
     if isinstance(gains, dict) and "safe_damping" in gains:
-        if version == 2:
-            raise ValueError("limits.gains.safe_damping: use lifecycle.on_stop in presetVersion 2")
-        messages.append("limits.gains.safe_damping is obsolete, configure lifecycle.on_stop")
+        messages.append("limits.gains.safe_damping is obsolete, configure lifecycle.on_stop[0].kd")
         del gains["safe_damping"]
         if not gains:
             del explicit["gains"]
@@ -193,7 +190,7 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
         sources["limits." + key] = "preset"
     effective = deepcopy(raw)
     effective[flag] = check
-    if version == 1 and "defaultJointPositions" not in raw:
+    if "defaultJointPositions" not in raw:
         qpos, offset, width = raw.get("initialQpos"), raw.get("jointQposOffset"), raw.get("actionDimension")
         if isinstance(qpos, list) and offset is not None and width and len(qpos) >= offset + width:
             pose = qpos[offset:offset + width]
@@ -204,8 +201,9 @@ def resolve_preset(config, model=None, *, strict=True, runtime=None):
             legacy = effective.pop(old)
             limits[key] = _legacy_budget(legacy, names) if key == "effort" else legacy
             sources["limits." + key] = "legacy"
-            if version == 2 and old == "torqueSpeed":
-                messages.append("legacy torqueSpeed is data only, use limits.torqueSpeed for automatic limiting")
+            if old == "torqueSpeed":
+                messages.append("legacy torqueSpeed is data only in SDK simulation. OMO keeps legacy limiting. "
+                                "Use limits.torqueSpeed to request automatic limiting.")
             else:
                 messages.append(f"using legacy {old} for limits.{key}")
     if names:
@@ -257,7 +255,7 @@ def resolve_preset_path(config, path, *, strict=True, root=None, runtime=None):
 
 def generate_preset(path, *, auto_actuators=False):
     """Generate only model-derived fields. Policy calibration stays with the project."""
-    config = {"kind": "robot", "presetVersion": 2}
+    config = {"kind": "robot"}
     if auto_actuators:
         config["autoActuators"] = auto_actuators
     return resolve_preset_path(config, path).effective

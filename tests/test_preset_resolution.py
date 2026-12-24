@@ -71,8 +71,11 @@ def test_root_bounds_and_generation_do_not_rewrite_inputs(tmp_path, capsys):
     out = root / "robot.preset.yaml"
     assert main(["preset", str(robot), "--out", str(out)]) == 0
     assert expected == yaml.safe_load(out.read_text())
-    assert expected["kind"] == "robot" and expected["presetVersion"] == 2
+    assert set(expected) == {"kind", *LAYOUT, RANGE_CHECK, "limits"}
+    assert expected["kind"] == "robot" and expected[RANGE_CHECK] is False
     assert expected["limits"] == {"position": {"hinge": None}, "effort": {"hinge": [-5, 5]}}
+    reloaded = resolve_preset_path(expected, robot, root=root)
+    assert reloaded.effective == expected and not reloaded.warnings
     assert main(["preset", str(robot), "--out", str(robot)]) == 2
     assert robot.read_text() == MODEL
 
@@ -106,6 +109,7 @@ def test_explicit_precedence_migration_and_readonly_legacy_aliases():
     assert result.sources["defaultJointPositions"] == "legacy"
     assert result.effective["defaultJointPositions"] == [1]
     assert result.sources["limits.effort"] == "legacy"
+    assert result.sources[RANGE_CHECK] == "default" and not result.effective[RANGE_CHECK]
     assert result.sources["kp"] == result.sources["actionScale"] == "preset"
     assert sum("differs" in message for message in result.warnings) == 2
     assert "limits" not in result.config
@@ -116,17 +120,17 @@ def test_explicit_precedence_migration_and_readonly_legacy_aliases():
     assert result.sources["limits.effort"] == "preset"
     assert any("overrides" in message for message in result.warnings)
     assert any("safe_damping" in message for message in result.warnings)
-    with pytest.raises(ValueError, match="safe_damping"):
-        resolve_preset(dict(new, presetVersion=2), model)
+    assert new["limits"]["gains"] == {"safe_damping": 2}
 
 
-def test_versioned_range_check_and_runtime_precedence():
+def test_explicit_range_check_and_runtime_precedence():
     old = dict(LAYOUT, limits={"position": [-1, 1], "effort": [-5, 5]})
     result = resolve_preset(old)
     assert result.sources[RANGE_CHECK] == "legacy" and result.effective[RANGE_CHECK]
-    v2 = resolve_preset(dict(old, presetVersion=2, initialQpos=[1]), runtime=RUNTIME)
-    assert v2.sources[RANGE_CHECK] == "default" and not v2.effective[RANGE_CHECK]
-    assert "defaultJointPositions" not in v2.effective
+    assert any("limits.position" in message and RANGE_CHECK in message for message in result.warnings)
+    disabled = resolve_preset(old, runtime={"limit_pd_target_to_joint_range": False})
+    assert disabled.sources[RANGE_CHECK] == "legacy" and not disabled.effective[RANGE_CHECK]
+    assert any("deprecated" in message for message in disabled.warnings)
     result = resolve_preset(dict(old, limitPdTargetToJointRange=False), runtime=RUNTIME)
     assert result.sources[RANGE_CHECK] == "preset" and not result.effective[RANGE_CHECK]
     runtime = resolve_preset({}, mj.MjModel.from_xml_string(MODEL), runtime=RUNTIME)
@@ -138,7 +142,7 @@ def test_versioned_range_check_and_runtime_precedence():
     {"jointNames": ["other"]}, {"jointNames": None}, {"actionDimension": 3},
     {"actuatorJointOrder": [False]}, {"limits": {"position": {"other": None}}},
     {"limits": {"effort": {"hinge": None}}}, {"effortLimit": -1}, {"limits": {}},
-    {"limitPdTargetToJointRange": 1}, {"presetVersion": True},
+    {"limitPdTargetToJointRange": 1},
 ])
 def test_malformed_explicit_values_never_silently_fill_from_the_model(extra):
     with pytest.raises(ValueError):
@@ -162,7 +166,7 @@ def test_ambiguous_transmission_and_servo_ctrlrange_are_not_invented_torque_limi
 def test_servo_targets_are_not_torques(kind):
     servo = 'position kp="10"' if kind == "position" else 'velocity kv="3"'
     xml = MODEL.replace("<motor ", f'<{servo} forcerange="-0.1 0.1" ')
-    preset = resolve_preset({"presetVersion": 2}, mj.MjModel.from_xml_string(xml)).effective
+    preset = resolve_preset({}, mj.MjModel.from_xml_string(xml)).effective
     assert preset["limits"]["effort"] == {"hinge": [-0.1, 0.1]}
     preset["limits"][kind] = [-0.3, 0.3]
     sim = MujocoPhysics.from_xml_string(xml, mj, resources=[robot_resource(**preset)])
@@ -178,9 +182,9 @@ def test_servo_targets_are_not_torques(kind):
         sim.step_substeps(1, substep_pd=make_pd([0.3], [1], [1], [-1], [1]))
 
 
-def test_v2_geared_direct_motor_converts_ctrl_to_joint_effort():
+def test_geared_direct_motor_converts_ctrl_to_joint_effort():
     xml = MODEL.replace('gear="1"', 'gear="-2"')
-    preset = resolve_preset({"presetVersion": 2}, mj.MjModel.from_xml_string(xml)).effective
+    preset = resolve_preset({}, mj.MjModel.from_xml_string(xml)).effective
     preset["limits"]["effort"] = [-2, 1]
     sim = MujocoPhysics.from_xml_string(xml, mj, resources=[robot_resource(**preset)])
     sim.step_substeps(1, ctrl=[1])
@@ -206,7 +210,7 @@ def create_controller(sim):
 
 
 def test_host_and_static_plan_use_the_same_calibration_without_rewriting_the_preset(tmp_path):
-    raw = {"presetVersion": 2, "kp": 10, "kd": 1, "initialQpos": [0.1]}
+    raw = {"kp": 10, "kd": 1, "initialQpos": [0.1]}
     _project(tmp_path, raw)
     with pytest.warns(UserWarning, match="filled from MJCF"):
         project = load_project(tmp_path)
@@ -215,22 +219,25 @@ def test_host_and_static_plan_use_the_same_calibration_without_rewriting_the_pre
     for static in (False, True):
         if static:
             (tmp_path / PLAN_FILE).write_bytes(export_control_plan(project))
-        with pytest.warns(UserWarning, match="filled from MJCF"), open_headless(tmp_path) as run:
+        with pytest.warns(UserWarning, match="filled from MJCF") as caught, open_headless(tmp_path) as run:
             result = run.session.preset_resolution("robot.xml")
-            assert "defaultJointPositions" not in result.effective
+            assert result.effective["defaultJointPositions"] == [0.1]
+            assert "defaultJointPositions" not in result.config
             assert "limits" not in result.config
             assert result.effective["limits"]["effort"] == {"hinge": [-5, 5]}
             run.step()
             assert 0 < run.physics.data.ctrl[0] <= 5
+        assert not any("using legacy initialQpos" in str(item.message) for item in caught)
     assert yaml.safe_load((tmp_path / "robot.preset.yaml").read_text()) == {"kind": "robot", **raw}
 
 
-def test_default_pose_fallback_is_lazy_and_versioned(tmp_path):
+def test_default_pose_fallback_is_lazy_and_warns_when_used(tmp_path):
     raw = {"initialQpos": [0.1], "kp": 2, "kd": 0}
     _project(tmp_path, raw, read_default=True)
     with pytest.warns(UserWarning, match="using legacy initialQpos"):
         load_project(tmp_path)
-    _project(tmp_path, dict(raw, presetVersion=2), read_default=True)
+    del raw["initialQpos"]
+    _project(tmp_path, raw, read_default=True)
     with pytest.raises(BotLabError, match="defaultJointPositions"):
         load_project(tmp_path)
 
@@ -247,17 +254,45 @@ def test_static_plan_keeps_raw_duplicate_alias_but_only_uses_explicit_effort(tmp
         assert 1 < run.physics.data.ctrl[0] <= 2
 
 
-@pytest.mark.parametrize("version", [None, 2])
-def test_required_model_data_is_enforced_without_explicit_legacy_layout(tmp_path, version):
-    _project(tmp_path, {"presetVersion": version} if version else {})
+@pytest.mark.parametrize(("fields", "runtime", "check"), [
+    ({"limits": {"position": [-0.2, 0.2]}}, None, True),
+    ({"limits": {"position": [-0.2, 0.2]}}, False, False),
+    ({"jointPositionLimits": [-0.2, 0.2]}, None, False),
+    ({"jointPositionLimits": [-0.2, 0.2]}, True, True),
+    ({"limits": {"position": [-0.2, 0.2]}, RANGE_CHECK: False}, True, False),
+])
+def test_pd_compatibility_matches_on_source_and_exported_plan(tmp_path, fields, runtime, check):
+    raw = {**LAYOUT, **fields, "kp": 10, "kd": 0, "effortLimit": 5}
+    _project(tmp_path, raw)
+    if runtime is not None:
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config/runtime.yaml").write_text(yaml.safe_dump({"limit_pd_target_to_joint_range": runtime}))
+    project = load_project(tmp_path)
+    assert project.manifest["resources"][0]["config"] == raw
+    for static in (False, True):
+        if static:
+            (tmp_path / PLAN_FILE).write_bytes(export_control_plan(project))
+        with open_headless(tmp_path) as run:
+            assert run.session.preset_resolution("robot.xml").effective[RANGE_CHECK] is check
+            if check:
+                with pytest.raises(ValueError, match="limits.position"):
+                    run.step()
+                assert run.physics.data.time == 0
+            else:
+                run.step()
+                assert run.physics.data.ctrl[0] == 5
+
+
+def test_required_model_data_is_enforced_without_explicit_layout(tmp_path):
+    _project(tmp_path, {})
     (tmp_path / "robot.xml").write_text(HINGE_XML)
     with pytest.raises(BotLabError, match="limits.effort"):
         load_project(tmp_path)
 
 
-def test_v2_legacy_curve_is_available_as_data_only():
+def test_legacy_curve_is_available_as_data_only_in_sdk_simulation():
     curve = {"hinge": {"max_effort": 2, "rated_speed": 3, "no_load_speed": 5}}
-    result = resolve_preset({"presetVersion": 2, "torqueSpeed": curve}, mj.MjModel.from_xml_string(MODEL))
+    result = resolve_preset({"torqueSpeed": curve}, mj.MjModel.from_xml_string(MODEL))
     assert result.effective["limits"]["torqueSpeed"] == curve
     assert "limits" not in result.config
     assert any("data only" in message for message in result.warnings)

@@ -952,8 +952,6 @@ class HostSession:
             return values
         qpos_offset = config.get("jointQposOffset", 0)
         initial_qpos = config.get("initialQpos")
-        if config.get("presetVersion") == 2:
-            raise BotLabError(f"[botlab] {rid}.defaultJointPositions is required by this controller")
         if isinstance(initial_qpos, list):
             if rid not in self._default_warnings:
                 warnings.warn(
@@ -967,7 +965,7 @@ class HostSession:
                     f"[botlab] {rid}.initialQpos joint state must contain {dimension} finite numbers"
                 )
             return values
-        raise BotLabError(f"[botlab] {rid} initial joint state is not available")
+        raise BotLabError(f"[botlab] {rid}.defaultJointPositions is required by this controller")
 
     def control_parameter(self, rid, field):
         resource = self.require_resource(rid, "robot")
@@ -1074,7 +1072,7 @@ class HostSession:
                 if isinstance(data, dict):
                     runtime_config = data
         layout = ("actionDimension", "jointQposOffset", "jointQvelOffset")
-        legacy = config.get("presetVersion", 1) == 1 and all(key in config for key in layout)
+        declared_layout = all(key in config for key in layout)
         model = None
         if (path.suffix.lower() == ".xml" and path.is_file()
                 and config.get("actionDimension") != 0):
@@ -1086,15 +1084,15 @@ class HostSession:
                 # The packaging-only installation can still use fully declared assets.
                 warnings.warn(f"[botlab] {rid}: install botlab-python[runtime] to resolve MJCF", stacklevel=2)
             except ValueError as exc:
-                if self._running or not legacy:
+                if self._running or not declared_layout:
                     raise BotLabError(f"[botlab] Robot {rid!r}: cannot compile MJCF: {exc}") from exc
                 warnings.warn(f"[botlab] {rid}: cannot verify MJCF during packaging: {exc}", stacklevel=2)
-            if legacy and not self._running and model is not None and not model.njnt and not model.nu:
+            if declared_layout and not self._running and model is not None and not model.njnt and not model.nu:
                 # A declaration-only asset can be empty. Native layout binding
                 # still requires the actual model to own all declared slots.
                 model = None
         try:
-            resolved = resolve_preset(config, model, strict=not legacy, runtime=runtime_config)
+            resolved = resolve_preset(config, model, strict=not declared_layout, runtime=runtime_config)
         except ValueError as exc:
             raise BotLabError(f"[botlab] Robot {rid!r}: {exc}") from exc
         for message in resolved.warnings:
