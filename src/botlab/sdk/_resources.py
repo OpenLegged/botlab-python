@@ -147,12 +147,16 @@ class Motion:
         return str(botlab_host.resourceSource(self.id))
 
     def align_heading(self, *, to, root_body=0, start_time=0.0):
-        """Return a sampling view with the clip's starting yaw matched to ``to``.
+        """Fit a world-Z rotation to the three body axes at the clip start.
 
         Supply one wxyz quaternion (e.g. robot.imu(order=[0, 1, 2, 3])).
-        On the first control step after each reset, capture the yaw difference
-        and the pivot at ``root_body`` (name or index) at ``start_time`` seconds.
-        This anchor is independent of any lookahead or loop in sample().
+        On the first control step after each reset, fit the orientation of
+        ``root_body`` (name or index) at ``start_time`` seconds to ``to``.
+        This works even when both start poses are lying down. Opposite
+        gravity directions in the two body frames give no unique fit, so
+        the view keeps the source heading in that case.
+
+        The rotation and pivot stay fixed through lookahead and looping.
         Keep the original Motion for load(), reset and the source Ghost.
         """
         from ._motion import _HeadingAlignedMotion
