@@ -3,6 +3,7 @@
 Everything public is re-exported here; import names from ``botlab`` only.
 """
 
+from ._async_inference import ActionQueue, InferenceJob
 from ._compat import create_proxy
 from ._computation import UserInput, compute, user_input
 from ._config import read_config
@@ -87,9 +88,11 @@ from ._vectors import affine, clip, reorder, require_vector
 __version__ = "0.2.0"
 
 __all__ = [
+    "ActionQueue",
     "Controller",
     "Frame",
     "HistoryBuffer",
+    "InferenceJob",
     "Model",
     "Motion",
     "OutputChannel",
