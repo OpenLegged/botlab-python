@@ -722,12 +722,15 @@ class SpatialMathProcessor:
 
 
 class ClampProcessor:
-    """Per-element clamp against configured min/max (proc-clamp)."""
+    """Per-element clamp against configured or dynamic signal min/max (proc-clamp)."""
 
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._min_values = np.zeros(0, dtype=np.float64)
         self._max_values = np.zeros(0, dtype=np.float64)
+        self._dynamic_limits = False
+        self._low_dim = 0
+        self._high_dim = 0
 
     @staticmethod
     def _limits(raw, dim, field):
@@ -745,6 +748,22 @@ class ClampProcessor:
         label = "ClampProcessor"
         dim = _require_input_dim(input_dims, label)
         self.output_buffers = [np.zeros(dim, dtype=np.float32)]
+        if len(input_dims) == 3:
+            low_dim, high_dim = input_dims[1], input_dims[2]
+            if low_dim not in (1, dim) or high_dim not in (1, dim):
+                raise _error(
+                    label,
+                    f"dynamic min/max dimensions ({low_dim}, {high_dim}) must be 1 or {dim}",
+                )
+            self._dynamic_limits = True
+            self._low_dim = low_dim
+            self._high_dim = high_dim
+            self._min_values = np.zeros(0, dtype=np.float64)
+            self._max_values = np.zeros(0, dtype=np.float64)
+            return
+        if len(input_dims) != 1:
+            raise _error(label, f"expected 1 or 3 inputs, got {len(input_dims)}")
+        self._dynamic_limits = False
         self._min_values = self._limits(config.get("min"), dim, "min")
         self._max_values = self._limits(config.get("max"), dim, "max")
         if (self._min_values > self._max_values).any():
@@ -764,6 +783,22 @@ class ClampProcessor:
             )
         if not np.isfinite(source).all():
             raise _error(label, f"input[{_first_nonfinite_index(source)}] is not finite")
+        if self._dynamic_limits:
+            low = inputs[1] if len(inputs) > 1 else None
+            high = inputs[2] if len(inputs) > 2 else None
+            if low is None or high is None or len(low) != self._low_dim or len(high) != self._high_dim:
+                raise _error(label, "Missing or mismatched dynamic min/max input")
+            low_arr = np.asarray(low, dtype=np.float64)
+            high_arr = np.asarray(high, dtype=np.float64)
+            if not np.isfinite(low_arr).all():
+                raise _error(label, f"min[{_first_nonfinite_index(low_arr)}] is not finite")
+            if not np.isfinite(high_arr).all():
+                raise _error(label, f"max[{_first_nonfinite_index(high_arr)}] is not finite")
+            if (low_arr > high_arr).any():
+                index = int(np.flatnonzero(np.broadcast_to(low_arr > high_arr, output.shape))[0])
+                raise _error(label, f"min[{index}] must be <= max[{index}]")
+            np.asarray(source, dtype=np.float64).clip(low_arr, high_arr, out=output, casting="unsafe")
+            return
         np.asarray(source).clip(self._min_values, self._max_values, out=output)
 
 

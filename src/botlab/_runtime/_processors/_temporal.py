@@ -171,7 +171,14 @@ class HistoryProcessor:
         self._stack_mode = stack_mode
         self._step_count = 0
         self._has_sample = False
+        self._has_reset = False
         self._item_size = _require_input_dim(input_dims, _HISTORY)
+        if len(input_dims) > 2:
+            raise _processor_error(_HISTORY, f"expected 1 or 2 inputs, got {len(input_dims)}")
+        if len(input_dims) == 2:
+            if input_dims[1] != 1:
+                raise _processor_error(_HISTORY, f"reset input must have dimension 1, got {input_dims[1]}")
+            self._has_reset = True
         self._initial_fill_value = self._parse_initial_fill_value(
             _coalesce(config, ("initialFillValue", "initial_fill_value")), self._item_size
         )
@@ -201,6 +208,17 @@ class HistoryProcessor:
                 _HISTORY,
                 f"input length {len(source)} does not match itemSize {self._item_size}",
             )
+        if self._has_reset:
+            reset_signal = inputs[1] if len(inputs) > 1 else None
+            if reset_signal is None or len(reset_signal) != 1:
+                raise _processor_error(_HISTORY, "Missing or invalid reset input")
+            reset_value = float(reset_signal[0])
+            if not math.isfinite(reset_value):
+                raise _processor_error(_HISTORY, "reset input is not finite")
+            if reset_value != 0.0:
+                self._cursor = 0
+                self._step_count = 0
+                self._has_sample = False
 
         if self._step_count % self._sample_decimation == 0:
             if self._has_sample:

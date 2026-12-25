@@ -18,6 +18,7 @@ def history(
     order="oldest-first",
     layout="by-frame",
     fill=None,
+    reset=None,
 ):
     """Stack the last `size` samples of `source`, taken every `stride` control steps.
 
@@ -26,6 +27,10 @@ def history(
     `layout` says how the stacked values are laid out, and must match how the
     policy was trained: `"by-frame"` keeps each frame's values together, while
     `"by-term"` runs each concatenated term through time before the next term.
+
+    When `reset` is given (a scalar runtime Signal), any step where `reset` is
+    non-zero clears the history window and re-primes it from the current frame
+    (or `fill`).
     """
     signal = _as_signal(source, "history source")
     size = _positive_integer(size, "history size")
@@ -56,7 +61,8 @@ def history(
             offsets.reverse()
         data["sourceBufferSize"] = stride * (size - 1) + 2
         data["sampleOffsets"] = offsets
-    return Signal("proc-history", f"{signal._label}-history", data, (signal,))
+    inputs = (signal,) if reset is None else (signal, _require_signal(reset, "history reset"))
+    return Signal("proc-history", f"{signal._label}-history", data, inputs)
 
 
 def _size_pair(value, label):

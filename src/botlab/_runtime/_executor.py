@@ -36,7 +36,9 @@ reason. Nothing declines silently: a caller that needs a kernel reads
 ``executor.kernel.accelerated`` and fails when it is False.
 """
 
+import os
 import re
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
@@ -519,6 +521,8 @@ class PlanExecutor:
         # replaced ``compute`` would run at once (``step`` looks at those);
         # None holds nothing.
         self._held = self._held_readers = self._held_classes = self._held_watched = None
+        self.profile_steps = os.environ.get("OMO_PROFILE_NODES") == "1"
+        self.last_step_profile = None
 
     @property
     def observation_bindings(self):
@@ -970,6 +974,33 @@ class PlanExecutor:
             return self._kernel_plan.run(frame, execution_data)
         program = self._program
         if program is not None and execution_data is None:
+            if self.profile_steps:
+                tape_s = py_s = other_s = 0.0
+                for position, item in enumerate(program):
+                    t0 = time.perf_counter()
+                    if type(item) is tuple:
+                        _run_plain_step(item, frame)
+                        dt = time.perf_counter() - t0
+                        if item[1] == "proc-python":
+                            py_s += dt
+                        else:
+                            other_s += dt
+                    else:
+                        ok = item.run(frame)
+                        dt = time.perf_counter() - t0
+                        if type(item) is _tape.TapeUnit:
+                            tape_s += dt
+                        else:
+                            other_s += dt
+                        if not ok:
+                            self._run_rest(program, position, frame)
+                            break
+                self.last_step_profile = {
+                    "tape_ms": tape_s * 1000.0,
+                    "python_ms": py_s * 1000.0,
+                    "other_ms": other_s * 1000.0,
+                }
+                return
             for position, item in enumerate(program):
                 if type(item) is tuple:
                     _run_plain_step(item, frame)
@@ -1037,6 +1068,8 @@ class PlanExecutor:
         self._id_to_index = {}
         self._observation_bindings = []
         self._held = self._held_readers = self._held_classes = self._held_watched = None
+        self.profile_steps = os.environ.get("OMO_PROFILE_NODES") == "1"
+        self.last_step_profile = None
 
         if len(errors) == 1:
             raise errors[0]

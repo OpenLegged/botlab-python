@@ -603,6 +603,14 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
             if not _spatial(v, n, out, a, b, c):
                 return row
         elif op == HISTORY:
+            if b >= 0:
+                rv = np.float64(v[b])
+                if not math.isfinite(rv):
+                    return row
+                if rv != 0.0:
+                    state[s] = 0
+                    state[s + 1] = 0
+                    state[s + 2] = 0
             _history(v, ints, i, reals, f, state, s, out, a, n)
         elif op == DELAY:
             if not _delay(v, ints, i, state, s, out, a, b, n):
@@ -610,11 +618,25 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
         elif op == CLAMP:
             if not _finite(v, a, n):
                 return row
-            for k in range(n):
-                x = np.float64(v[a + k])
-                low, high = reals[f + k], reals[f + n + k]
-                x = x if x > low else low
-                v[out + k] = x if x < high else high
+            if b >= 0:
+                low_dim, high_dim = ints[i], ints[i + 1]
+                for k in range(n):
+                    low = np.float64(v[b + (0 if low_dim == 1 else k)])
+                    high = np.float64(v[c + (0 if high_dim == 1 else k)])
+                    if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+                        return row
+                for k in range(n):
+                    x = np.float64(v[a + k])
+                    low = np.float64(v[b + (0 if low_dim == 1 else k)])
+                    high = np.float64(v[c + (0 if high_dim == 1 else k)])
+                    x = x if x > low else low
+                    v[out + k] = x if x < high else high
+            else:
+                for k in range(n):
+                    x = np.float64(v[a + k])
+                    low, high = reals[f + k], reals[f + n + k]
+                    x = x if x > low else low
+                    v[out + k] = x if x < high else high
         elif op == PD:
             target, kp, kd = ints[i], ints[i + 1], ints[i + 2]
             tau_ff, feedforward_input = ints[i + 5], ints[i + 6]

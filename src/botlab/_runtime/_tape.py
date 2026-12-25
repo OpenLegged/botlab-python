@@ -347,11 +347,13 @@ def _lower_motion(k, t, p, inputs, dims, row):
 
 def _lower_history(k, t, p, inputs, dims, row):
     size = p.output_buffers[0].size
-    _need(dims == [p._item_size] and _positive(p._item_size, p._source_buffer_size, p._sample_decimation))
+    reset = inputs[1]() if len(inputs) > 1 and inputs[1] else -1
+    _need(dims[0] == p._item_size and dims[1:] in ([], [1])
+          and _positive(p._item_size, p._source_buffer_size, p._sample_decimation))
     fill = p._initial_fill_value
     ring = t.adopt(p, "_ring", p._ring)
     gather = [] if p._whole_ring else [*p._slot_deltas[p._frame_of], *p._within_of]
-    row(k.HISTORY, a=inputs[0](), n=p._item_size, reals=0 if fill is None else t.real_list(fill),
+    row(k.HISTORY, a=inputs[0](), b=reset, n=p._item_size, reals=0 if fill is None else t.real_list(fill),
         ints=t.int_list([p._source_buffer_size, p._sample_decimation, fill is not None, ring, size,
                          p._whole_ring, *gather]),
         state=t.keep_state(p, "_cursor", "_step_count", "_has_sample"))
@@ -368,12 +370,17 @@ def _lower_delay(k, t, p, inputs, dims, row):
 
 def _lower_clamp(k, t, p, inputs, dims, row):
     n = p.output_buffers[0].size
+    if p._dynamic_limits:
+        _need(len(dims) == 3 and dims[0] == n and dims[1] in (1, n) and dims[2] in (1, n))
+        row(k.CLAMP, a=inputs[0](), b=inputs[1](), c=inputs[2](), n=n,
+            ints=t.int_list([dims[1], dims[2]]))
+        return
     low, high = p._min_values, p._max_values
     _need(dims == [n] and low.shape == high.shape == (n,))
     offset = t.real_list(low, high)
     # The limits may be the caller's own arrays, changed between steps.
     t.live += [(offset, low), (offset + n, high)]
-    row(k.CLAMP, a=inputs[0](), n=n, reals=offset)
+    row(k.CLAMP, a=inputs[0](), b=-1, c=-1, n=n, reals=offset)
 
 
 def _lower_pd(k, t, p, inputs, dims, row):
