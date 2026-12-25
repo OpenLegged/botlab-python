@@ -29,6 +29,9 @@ class PolicyController(Controller):
     Exactly one output is explicit: ``target`` enables BotLab position PD, while
     ``control`` writes native MuJoCo actuator controls directly. Both paths keep
     exactly one upstream ``Signal.action()`` as the previous-action/hook boundary.
+    With ``target``, ``tau_ff`` adds signed feedforward torque before effort
+    clipping. Supply a scalar, a per-joint vector, or a Signal in the same
+    order as ``target``. Omitting it retains the original position PD plan.
     ``metrics`` maps project-owned names to scalar Signals sampled by the native
     browser runtime after each control step, without a Python callback.
     """
@@ -41,6 +44,7 @@ class PolicyController(Controller):
         control=None,
         kp=None,
         kd=None,
+        tau_ff=None,
         effort_limit=None,
         reset_on_change=None,
         end_after_steps=None,
@@ -53,9 +57,9 @@ class PolicyController(Controller):
         super().__init__(robot)
 
         if control is not None:
-            if any(value is not None for value in (kp, kd, effort_limit)):
+            if any(value is not None for value in (kp, kd, tau_ff, effort_limit)):
                 raise ValueError(
-                    "PolicyController raw control does not accept kp, kd, or effort_limit"
+                    "PolicyController raw control does not accept kp, kd, tau_ff, or effort_limit"
                 )
             control = _as_signal(control, "PolicyController control")
             sink = Signal("out-mujoco", "controller", {}, (control,))
@@ -67,23 +71,25 @@ class PolicyController(Controller):
             )
         else:
             target = _as_signal(target, "PolicyController target")
-            dynamic_gains = {}
-            gain_inputs = []
-            for name, value in (("kps", kp), ("kds", kd)):
+            pd_options = {}
+            pd_inputs = []
+            for name, value in (("kps", kp), ("kds", kd), ("tauFf", tau_ff)):
                 if isinstance(value, Signal):
-                    dynamic_gains[f"{name}InputSlot"] = 3 + len(gain_inputs)
-                    gain_inputs.append(value)
-            explicit_pd_values = (kp, kd, effort_limit)
+                    pd_options[f"{name}InputSlot"] = 3 + len(pd_inputs)
+                    pd_inputs.append(value)
+            explicit_pd_values = (kp, kd, tau_ff, effort_limit)
             dimension = (
                 robot.action_dimension()
                 if any(value is not None for value in explicit_pd_values)
                 else None
             )
+            if tau_ff is not None and not isinstance(tau_ff, Signal):
+                pd_options["tauFf"] = _policy_pd_vector(tau_ff, dimension, "PolicyController tau_ff")
             pd = Signal(
                 "proc-pd",
                 "position-pd",
                 {
-                    "pdType": "position",
+                    "pdType": "position" if tau_ff is None else "position-feedforward",
                     "kps": (
                         robot.kp
                         if kp is None or isinstance(kp, Signal)
@@ -107,13 +113,13 @@ class PolicyController(Controller):
                         robot.id,
                         "actuatorJointOrder",
                     ),
-                    **dynamic_gains,
+                    **pd_options,
                 },
                 (
                     target,
                     robot.joint_position(order="native", _label="pd-joint-position"),
                     robot.joint_velocity(order="native", _label="pd-joint-velocity"),
-                    *gain_inputs,
+                    *pd_inputs,
                 ),
             )
             sink = Signal("out-mujoco", "controller", {}, (pd,))

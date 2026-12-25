@@ -66,7 +66,7 @@ def pd_frame():
 
 def pd_check():
     """A function ``(frame, ctrl_indices, qpos_indices, qvel_indices, nu, nq, nv) -> code`` over
-    a float64 ``(5, n)`` frame and int64 index columns (compiled): 0, or what
+    a float64 frame (five rows plus optional tauFf) and int64 index columns (compiled): 0, or what
     ``_tape_kernel.pd_check`` packs."""
     kernel = _tape.kernel()
     if kernel is not None:

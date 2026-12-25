@@ -271,6 +271,9 @@ class DescribeBuiltinsTest(unittest.TestCase):
     def test_configurations_a_kernel_cannot_take_over_say_why(self):
         cases = {
             "dynamic gains": (pd_plan(kpsInputSlot=3), "pd", "dynamic gains"),
+            "feedforward": (
+                pd_plan(pdType="position-feedforward", tauFf=[1.0, -2.0]), "pd", "feedforward",
+            ),
             "gathered motion columns": (
                 sample_plan(indices=[1, 0], interpolation="nearest"), "sample", "gathered",
             ),

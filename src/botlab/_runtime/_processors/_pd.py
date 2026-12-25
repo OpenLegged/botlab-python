@@ -155,7 +155,7 @@ class _PDController:
         self._effort_min64 = self._effort_min.astype(np.float64)
         self._effort_max64 = self._effort_max.astype(np.float64)
 
-    def compute(self, target, qpos, qvel, output):
+    def compute(self, target, qpos, qvel, output, tau_ff=None):
         if (
             len(target) != self._dof_count
             or len(qpos) != self._dof_count
@@ -171,6 +171,8 @@ class _PDController:
             * self._kps64
             - np.asarray(qvel, dtype=np.float64) * self._kds64
         )
+        if tau_ff is not None:
+            tau += tau_ff
         finite = np.isfinite(tau)
         if not finite.all():
             raise ValueError(
@@ -205,9 +207,8 @@ class _PDController:
             self._kds64[:] = self._kds
 
 
-def _gain_input_slot(config, name, input_dims, dof):
-    """``gainInputSlot`` (PDProcessor.ts): a connected gain input is slot >= 3
-    carrying exactly ``dof`` values."""
+def _pd_input_slot(config, name, input_dims, dof):
+    """A dynamic gain or feedforward input occupies a full joint vector after qvel."""
     if name not in config:
         return None
     raw = config[name]
@@ -226,6 +227,14 @@ def _gain_input_slot(config, name, input_dims, dof):
 
 def _resolve_pd_type(config):
     raw = config.get("pdType")
+    # Older engines reject this explicit type instead of silently dropping torque.
+    fields = int("tauFf" in config) + int("tauFfInputSlot" in config)
+    if raw == "position-feedforward":
+        if fields != 1:
+            raise ValueError("[PDProcessor] position-feedforward requires exactly one of tauFf or tauFfInputSlot")
+        return "position"
+    if fields:
+        raise ValueError("[PDProcessor] tauFf and tauFfInputSlot require pdType position-feedforward")
     if raw == "position":
         return "position"
     if raw == "velocity":
@@ -292,6 +301,8 @@ class PDProcessor:
         self._ctrl_indices = None
         self._kps_input_slot = None
         self._kds_input_slot = None
+        self._tau_ff_input_slot = None
+        self._tau_ff = None
         self._vel_kps64 = np.zeros(0, dtype=np.float64)
         self._effort_min64 = np.zeros(0, dtype=np.float64)
         self._effort_max64 = np.zeros(0, dtype=np.float64)
@@ -321,10 +332,19 @@ class PDProcessor:
             )
         self._dof_count = target_dim
         self._controller.init(config, target_dim, "PDProcessor")
-        self._kps_input_slot = _gain_input_slot(config, "kpsInputSlot", input_dims, target_dim)
-        self._kds_input_slot = _gain_input_slot(config, "kdsInputSlot", input_dims, target_dim)
+        self._kps_input_slot = _pd_input_slot(config, "kpsInputSlot", input_dims, target_dim)
+        self._kds_input_slot = _pd_input_slot(config, "kdsInputSlot", input_dims, target_dim)
         if self._kps_input_slot is not None and self._kps_input_slot == self._kds_input_slot:
             raise ValueError("[PDProcessor] kpsInputSlot and kdsInputSlot must be distinct")
+        self._tau_ff_input_slot = _pd_input_slot(config, "tauFfInputSlot", input_dims, target_dim)
+        if self._tau_ff_input_slot is not None:
+            if self._tau_ff_input_slot in (self._kps_input_slot, self._kds_input_slot):
+                raise ValueError("[PDProcessor] tauFfInputSlot must be distinct from gain inputs")
+            self._tau_ff = np.zeros(target_dim, dtype=np.float32)
+        elif "tauFf" in config:
+            self._tau_ff = self._feedforward(config["tauFf"]).copy()
+        else:
+            self._tau_ff = None
         self._target_dof_pos = np.zeros(target_dim, dtype=np.float32)
         self._target_blend_start = np.zeros(target_dim, dtype=np.float32)
         self._target_blend_steps = _optional_non_negative_integer(
@@ -406,6 +426,20 @@ class PDProcessor:
         self._target_dof_pos.fill(0)
         self._target_blend_start.fill(0)
         self._target_blend_step = 0
+        if self._tau_ff_input_slot is not None:
+            self._tau_ff.fill(0)
+
+    def _feedforward(self, values):
+        array = np.asarray(values)
+        if (array.shape != (self._dof_count,) or array.dtype.kind not in "fiu"
+                or (isinstance(values, (list, tuple)) and any(isinstance(x, bool) for x in values))):
+            raise ValueError(f"[PDProcessor] tauFf must contain exactly {self._dof_count} numbers")
+        if array.dtype != np.float32:
+            with np.errstate(over="ignore"):
+                array = array.astype(np.float32)
+        if not np.isfinite(array).all():
+            raise ValueError("[PDProcessor] tauFf must contain finite float32 values")
+        return array
 
     def _compute_position(self, inputs):
         target = inputs[0] if len(inputs) > 0 else None
@@ -415,16 +449,21 @@ class PDProcessor:
             raise ValueError(
                 "[PDProcessor] Missing required inputs for position PD"
             )
-        kps = self._gain_input(inputs, self._kps_input_slot, "kps")
-        kds = self._gain_input(inputs, self._kds_input_slot, "kds")
+        kps = self._pd_input(inputs, self._kps_input_slot, "kps")
+        kds = self._pd_input(inputs, self._kds_input_slot, "kds")
+        tau_ff = self._pd_input(inputs, self._tau_ff_input_slot, "tauFf")
+        if tau_ff is not None:
+            tau_ff = self._feedforward(tau_ff)
         if kps is not None or kds is not None:
             self._controller.update_gains(kps, kds)
+        if tau_ff is not None:
+            self._tau_ff[:] = tau_ff
         effective_target = self._position_target(target, qpos)
         self._controller.compute(
-            effective_target, qpos, qvel, self.output_buffers[0]
+            effective_target, qpos, qvel, self.output_buffers[0], self._tau_ff
         )
 
-    def _gain_input(self, inputs, slot, name):
+    def _pd_input(self, inputs, slot, name):
         if slot is None:
             return None
         if slot >= len(inputs) or inputs[slot] is None:
@@ -501,6 +540,8 @@ class PDProcessor:
             "effort_min": self._controller.effort_min,
             "effort_max": self._controller.effort_max,
         }
+        if self._tau_ff is not None:
+            view["tau_ff"] = self._tau_ff
         if self._qpos_indices is not None:
             view["qpos_indices"] = self._qpos_indices
         if self._qvel_indices is not None:

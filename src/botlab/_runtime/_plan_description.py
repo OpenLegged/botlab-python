@@ -492,21 +492,22 @@ def _describe(kind, processor):
         if (
             processor._pd_type != "position" or processor._target_blend_steps != 0
             or processor._kps_input_slot is not None or processor._kds_input_slot is not None
+            or processor._tau_ff is not None
             or type(controller) is not _PDController or not _sizes(controller._dof_count)
             or not _original(controller, "compute")
-            or not _original(processor, "_compute_position", "_gain_input", "_position_target")
+            or not _original(processor, "_compute_position", "_pd_input", "_position_target")
             or not _arrays(np.float32, processor._target_dof_pos)
             or not _arrays(np.float64, controller._kps64, controller._kds64,
                            controller._effort_min64, controller._effort_max64)
         ):
-            return None, "PD blends targets or takes dynamic gains"
+            return None, "PD blends targets, takes dynamic gains or applies feedforward"
         operation = PositionPdOp(
             processor._target_dof_pos, controller._dof_count, controller._kps64,
             controller._kds64, controller._effort_min64, controller._effort_max64,
         )
         extra = _guards(processor, "_pd_type", "_controller", "_target_dof_pos",
                         "_target_blend_steps", "_kps_input_slot", "_kds_input_slot",
-                        "_compute_position", "_gain_input", "_position_target")
+                        "_tau_ff", "_tau_ff_input_slot", "_compute_position", "_pd_input", "_position_target")
         extra += _guards(controller, "compute", "_dof_count", "_kps64", "_kds64",
                          "_effort_min64", "_effort_max64")
     elif cls is ActionHookProcessor:

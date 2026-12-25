@@ -150,9 +150,28 @@ transition 行字段：`from`（默认 any）/ `command`（指令脉冲，优先
 | `model(*inputs, input_name=, output_name=, constants=, control_decimation=, call_id=)` | 单模型推理 | 输出宽度来自 ONNX session；同模型多调用共享 session |
 | `policy_bank(mode, inputs= 或 sources=, policies=[], control_decimation=, call_id=, enabled=)` | 多策略调度 | 每 mode 唯一；`sources`+`fields` 是高层写法；`enabled=` 接一维 Signal：值 > 0 才推理，否则输出全零并把降频计数归零（上游特征照常计算） |
 | `sig.action(*, modify=None)` | 标记动作 | **全计划有且仅有一个**；`modify` 见限制章节 |
-| `PolicyController(robot, *, target= 或 control=, kp=, kd=, effort_limit=)` | 输出段 | 二选一；`target`=平台 PD，`control`=直通 actuator |
+| `PolicyController(robot, *, target= 或 control=, kp=, kd=, tau_ff=, effort_limit=)` | 输出段 | 二选一；`target`=平台 PD，`control`=直通 actuator |
 | `PositionController(robot, kp=, kd=, effort_limit=, target=)` | 定值保持 | 无策略的静止/调试工程 |
 | `robot.velocity_pd(target)` / `robot.effort_control(effort)` | 速度/力矩输出 | 产 native effort 信号，传 `control=` |
+
+### 位置 PD 的前馈力矩
+
+`PolicyController(robot, target=target, tau_ff=torques)` 允许项目给每个关节提供带正负号的前馈力矩。
+`tau_ff` 可传标量（所有关节共用）、与 `target` 同顺序的向量，或每个控制步输出等宽向量的
+`Signal`。每个物理子步都用当前的 `q`、`dq` 重新计算 PD，与本控制步的前馈相加后统一限幅。
+
+```python
+# 两个关节，前馈力矩单位与 effort_limit 相同
+controller = PolicyController(robot, target=action, tau_ff=[-0.4, 0.2])
+# 每个控制步从策略或计算节点读取前馈向量
+controller = PolicyController(robot, target=action, tau_ff=torque_signal)
+```
+
+`tau = clip(kp * (target - q) - kd * dq + tau_ff, -effort_limit, effort_limit)`
+
+省略 `tau_ff` 时前馈为零，控制图与原来一致。显式设置时控制图使用
+`pdType="position-feedforward"`，需要支持该类型的运行时，旧版会拒绝加载。
+`control=` 直接写执行器，不能同时传 `tau_ff`。
 
 ## 机器人标定（preset 读取，项目只引用）
 

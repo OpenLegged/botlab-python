@@ -177,6 +177,8 @@ OMO_COMMAND_TELEMETRY_FOLLOWS = 0x02
 OMO_COMMAND_HAS_STEP_SUBSTEPS = 0x04
 OMO_COMMAND_HAS_EXPIRES_AT = 0x08
 OMO_COMMAND_HAS_TARGETS = 0x10
+# A reader predating feedforward rejects this flag instead of ignoring the column.
+OMO_COMMAND_HAS_TAU_FF = 0x20
 OMO_OUTPUT_NONE = 0
 OMO_OUTPUT_CTRL = 1
 OMO_OUTPUT_SUBSTEP_PD = 2
@@ -192,9 +194,10 @@ MODE_NAMES = {v: k for k, v in OMO_COMMAND_MODES.items()}
 OMOB_MODE_NONE = 0xFF
 COMMAND_META_BYTES = 64
 COMMAND_FIXED_END = FIXED_META_AT + COMMAND_META_BYTES  # 112
-PD_VALUE_FIELDS = ("target", "kps", "kds", "effortMin", "effortMax")
+_PD_REQUIRED_VALUES = ("target", "kps", "kds", "effortMin", "effortMax")
+PD_VALUE_FIELDS = _PD_REQUIRED_VALUES + ("tauFf",)
 PD_INDEX_FIELDS = ("ctrlIndices", "qposIndices", "qvelIndices")
-PD_FIELDS = PD_VALUE_FIELDS + PD_INDEX_FIELDS
+PD_FIELDS = _PD_REQUIRED_VALUES + PD_INDEX_FIELDS  # required even without feedforward
 TARGET_FIELDS = {
     "effort": ("tau",),
     "position_pd": ("q_des", "dq_des", "kp", "kd", "tau_ff", "tau_min", "tau_max"),
@@ -1580,6 +1583,7 @@ def encode_omo_command_frame(command: Any) -> bytearray:
         pd = _get(output, "substep_pd", None, alias="substepPd")
     has_ctrl = ctrl_values is not None
     has_pd = pd is not None
+    has_tau_ff = has_pd and "tauFf" in pd
     mode_value = _get(command, "mode", "")
     if mode_value is None or mode_value == "":
         mode_byte = OMOB_MODE_NONE
@@ -1636,6 +1640,7 @@ def encode_omo_command_frame(command: Any) -> bytearray:
         | (OMO_COMMAND_HAS_STEP_SUBSTEPS if has_step else 0)
         | (OMO_COMMAND_HAS_EXPIRES_AT if has_expires else 0)
         | (OMO_COMMAND_HAS_TARGETS if flattened_targets else 0)
+        | (OMO_COMMAND_HAS_TAU_FF if has_tau_ff else 0)
     )
     if has_ctrl and not has_pd:
         output_kind = OMO_OUTPUT_CTRL
@@ -1662,10 +1667,15 @@ def encode_omo_command_frame(command: Any) -> bytearray:
 
     pd_count = 0
     if has_pd:
-        for field in PD_FIELDS:
-            if field not in pd or pd[field] is None:
+        for field in PD_VALUE_FIELDS + PD_INDEX_FIELDS:
+            if field not in pd or (pd[field] is None and field != "tauFf"):
                 continue
             values = pd[field]
+            if field == "tauFf":
+                values = np.asarray(values, dtype=NP_F32LE)
+                if (values.ndim != 1 or not values.size or values.shape != np.shape(pd.get("target"))
+                        or not np.isfinite(values).all()):
+                    raise ValueError("[omo] invalid substepPd.tauFf: expected a finite vector matching target")
             if field in PD_VALUE_FIELDS:
                 payload, arr = _f32_section(values, f"substepPd.{field}")
                 dtype = OMOB_F32LE
@@ -1741,7 +1751,7 @@ def decode_omo_command_frame(data: Any) -> OmoCommand:
     nu, pd_count, target_count, reserved = COMMAND_COUNTS_STRUCT.unpack_from(
         mv, FIXED_META_AT + 48
     )
-    if (flags & 0xE0) != 0 or reserved != 0:
+    if (flags & 0xC0) != 0 or reserved != 0:
         raise _broken("COMMAND sets reserved bits")
 
     def has(bit: int) -> bool:
@@ -1755,6 +1765,14 @@ def decode_omo_command_frame(data: Any) -> OmoCommand:
         if section.dtype != OMOB_F32LE:
             raise _broken(f"COMMAND substepPd.{field} is not float32")
         substep_pd[field] = reader.typed(section, NP_F32LE)
+        if field == "tauFf" and (
+            not has(OMO_COMMAND_HAS_OUTPUT) or output_kind not in (OMO_OUTPUT_SUBSTEP_PD, OMO_OUTPUT_MIXED)
+            or not pd_count or section.dims != (pd_count,) or "target" not in substep_pd
+            or substep_pd["target"].size != pd_count or not np.isfinite(substep_pd[field]).all()
+        ):
+            raise _broken("COMMAND invalid substepPd.tauFf")
+    if has(OMO_COMMAND_HAS_TAU_FF) != ("tauFf" in substep_pd):
+        raise _broken("COMMAND flag and substepPd.tauFf disagree")
     for field in PD_INDEX_FIELDS:
         section = reader.section(f"substepPd.{field}")
         if section is None:

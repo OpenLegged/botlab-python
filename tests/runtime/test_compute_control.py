@@ -1281,3 +1281,44 @@ def test_group_without_command_nodes_skips_the_readback_too(monkeypatch):
     finally:
         session.close()
         _command_input.release_all_command_nodes()
+
+
+def test_feedforward_is_sampled_once_then_added_before_each_substep_clip(tmp_path):
+    project = _project(tmp_path, '''
+from botlab import constant
+
+def create_controller(sim):
+    return PolicyController(robot, target=constant([0.5]).action(),
+                            kp=4.0, kd=0.0, effort_limit=1.0, tau_ff=-1.5 * robot.commands("gain"))
+''')
+    with open_headless(project) as run:
+        run.step()
+        first = run.last_output.substep_pd
+        assert first["target"].base.shape == (6, 1)
+        assert first["tau_ff"].base is first["target"].base
+        assert run.last_output.action_buffers()["substepPd"]["tauFf"] == [-1.5]
+        # The unbounded PD term starts at 2.0, so a separate PD clamp would give -0.5.
+        assert 0.49 < run.physics.data.ctrl[0] < 0.5
+        run.set_parameter("gain", 2)
+        run.step()
+        assert run.last_output.substep_pd["tau_ff"].tolist() == [-3.0]
+        assert first["tau_ff"].tolist() == [-1.5]
+        assert run.physics.data.ctrl[0] == -1
+
+
+def test_mixed_pd_group_zero_fills_only_the_robots_without_feedforward(tmp_path):
+    project = group_project(tmp_path, '''
+from botlab import PolicyController, constant
+
+def create_controller(sim):
+    return [
+        PolicyController(second, target=constant([0.0]).action(), kp=0, kd=0, effort_limit=4, tau_ff=-3),
+        PolicyController(first, target=constant([0.0]).action(), kp=0, kd=0, effort_limit=4),
+    ]
+''')
+    with open_headless(project) as run:
+        run.step()
+        pd = run.last_output.action_buffers()["substepPd"]
+        assert pd["ctrlIndices"] == [1, 0]
+        assert pd["tauFf"] == [-3, 0]
+        np.testing.assert_array_equal(run.physics.data.ctrl, [0, -3])

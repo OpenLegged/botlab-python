@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from .sdk._runtime_types import Frame
 
-#: ControllerAction columns of a substep PD buffer, by their JSON name.
+#: Required ControllerAction columns of a substep PD buffer, by their JSON name.
 PD_COLUMNS = {
     "target": "target",
     "kps": "kps",
@@ -145,7 +145,8 @@ class ControllerOutput:
     def action_buffers(self) -> dict:
         """The JSON form of the step's control (BotLab's ControllerAction):
         ``{"ctrl": [...]}`` and/or ``{"substepPd": {...}}`` keyed by the
-        columns of :data:`PD_COLUMNS`. A passive step still reports one
+        columns of :data:`PD_COLUMNS`, plus ``tauFf`` for feedforward PD.
+        A passive step still reports one
         frame with an empty control vector."""
         output = {}
         if self.control is not None:
@@ -154,4 +155,6 @@ class ControllerOutput:
             output["substepPd"] = {
                 name: _vector(self.substep_pd[key]) for name, key in PD_COLUMNS.items()
             }
+            if "tau_ff" in self.substep_pd:
+                output["substepPd"]["tauFf"] = _vector(self.substep_pd["tau_ff"])
         return output or {"ctrl": []}

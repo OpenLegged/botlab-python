@@ -163,6 +163,7 @@ def controller_action(robot_id, layout, action):
 
 
 _PD_VALUES = ("target", "kps", "kds", "effort_min", "effort_max")
+_PD_VALUES_FF = (*_PD_VALUES, "tau_ff")
 _PD_OFFSETS = (
     ("qpos_indices", "qpos_offset"),
     ("qvel_indices", "qvel_offset"),
@@ -226,19 +227,20 @@ def _frame_copier():
 
 
 def _pd_frame(view):
-    """The PD view's five value columns as float64, each independent of the processor's live
-    arrays and of every other frame: the standard float32 view is copied by one compiled call
-    into one ``(5, n)`` allocation; anything else column by column."""
-    columns = [view[name] for name in _PD_VALUES]
+    """Snapshot the five PD columns and optional feedforward in one float64 frame."""
+    names = _PD_VALUES_FF if "tau_ff" in view else _PD_VALUES
+    columns = [view[name] for name in names]
     target = columns[0]
     if (type(target) is np.ndarray and target.ndim == 1 and target.dtype == np.float32
             and all(type(column) is np.ndarray and column.ndim == 1 and column.dtype == np.float32
                     and column.shape == target.shape for column in columns[1:])):
-        frame = np.empty((len(_PD_VALUES), target.shape[0]), dtype=np.float64, order="C")
+        frame = np.empty((len(names), target.shape[0]), dtype=np.float64, order="C")
+        if "tau_ff" in view:
+            frame[5] = columns.pop()
         _frame_copier()(*columns, frame)
-        return {name: frame[k] for k, name in enumerate(_PD_VALUES)}
+        return {name: frame[k] for k, name in enumerate(names)}
     payload = {}
-    for name, column in zip(_PD_VALUES, columns):
+    for name, column in zip(names, columns):
         column = np.array(column, dtype=np.float64, order="C", copy=True)
         payload[name] = column if column.ndim == 1 else column.flatten()
     return payload
@@ -295,14 +297,28 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
         return ctrl, None
 
     merged = {name: [] for name in _PD_VALUES}
+    if any("tau_ff" in view for _, _, view in pd_parts):
+        merged["tau_ff"] = []
     merged.update({key: [] for key, _ in _PD_OFFSETS})
     for robot_id, layout, view in pd_parts:
         for key, absolute in _scoped_indices(robot_id, layout, view).items():
             merged[key].append(absolute)
         for name in _PD_VALUES:
             merged[name].append(np.asarray(view[name], dtype=np.float64).ravel())
+        if "tau_ff" in merged:
+            if "tau_ff" in view:
+                merged["tau_ff"].append(_feedforward(view, layout["dimension"]))
+            else:
+                merged["tau_ff"].append(np.zeros(layout["dimension"], dtype=np.float64))
 
     return ctrl, {name: np.concatenate(parts) for name, parts in merged.items()}
+
+
+def _feedforward(pd, count):
+    values = np.asarray(pd["tau_ff"], dtype=np.float64)
+    if values.shape != (count,) or not np.isfinite(values).all():
+        raise ValueError(f"[mujocoWorker] substep PD tauFf must contain {count} finite values")
+    return values
 
 
 class PreparedSubstepPd:
@@ -376,6 +392,7 @@ class PreparedSubstepPd:
         self.target = target
         self.kps = kps
         self.kds = kds
+        self.tau_ff = _feedforward(pd, action_count) if "tau_ff" in pd else None
         self.effort_min = effort_min
         self.effort_max = effort_max
         self.qpos_indices = qpos_indices
@@ -394,6 +411,8 @@ class PreparedSubstepPd:
         tau = (self.target - qpos[self.qpos_offset + indices]) * self.kps - qvel[
             self.qvel_offset + vel_indices
         ] * self.kds
+        if self.tau_ff is not None:
+            tau += self.tau_ff
         if not np.all(np.isfinite(tau)):
             bad = int(np.flatnonzero(~np.isfinite(tau))[0])
             raise ValueError(f"[mujocoWorker] substep PD tau[{bad}] is not finite")
