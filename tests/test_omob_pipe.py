@@ -241,6 +241,39 @@ def patched(raw: bytes, at: int, data: bytes) -> bytearray:
 BROKEN, TOO_LARGE = omob.OmoWireError, omob.OmoFrameTooLarge
 
 
+def test_substep_feedforward_is_flagged_and_checked_against_the_pd_count():
+    legacy = golden_frames()["command"]
+    command = omob.decode_omo_command_frame(legacy)
+    assert not legacy[50] & omob.OMO_COMMAND_HAS_TAU_FF
+    assert "tauFf" not in command.output.substep_pd
+    assert omob.encode_omo_command_frame(command) == legacy
+
+    command.output.substep_pd["tauFf"] = [-1.25]
+    raw = omob.encode_omo_command_frame(command)
+    assert raw[50] == legacy[50] | 0x20
+    read = omob.decode_omo_command_frame(raw)
+    tau = read.output.substep_pd["tauFf"]
+    assert tau.dtype == np.float32 and tau.tolist() == [-1.25]
+    assert omob.encode_omo_command_frame(read) == raw
+
+    for malformed in (
+        patched(legacy, 50, bytes([raw[50]])),  # advertised but absent
+        patched(raw, 50, bytes([legacy[50]])),  # present but unadvertised
+        patched(raw, 51, bytes([omob.OMO_OUTPUT_CTRL])),
+        patched(raw, 100, struct.pack("<I", 2)),
+    ):
+        with pytest.raises(BROKEN, match="substepPd.tauFf"):
+            omob.decode_omo_command_frame(malformed)
+    tau[0] = np.inf  # a view into the payload
+    with pytest.raises(BROKEN, match="substepPd.tauFf"):
+        omob.decode_omo_command_frame(raw)
+
+    for invalid in ([], [1, 2], [[1]], [np.nan], None):
+        command.output.substep_pd["tauFf"] = invalid
+        with pytest.raises(ValueError, match="substepPd.tauFf"):
+            omob.encode_omo_command_frame(command)
+
+
 @pytest.mark.parametrize("name,at,data,reason,error", [
     ("info", 0, b"OMOC", "not an OMOB v1 frame", BROKEN),   # a JSON-wire peer, or anything else
     ("info", 4, b"\x02", "version 2", BROKEN),

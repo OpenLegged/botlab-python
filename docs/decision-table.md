@@ -46,6 +46,7 @@
 | encoder→actor 流水线 | policy 的 `pipeline=[{...}, ...]` |
 | MJCF 自带 position actuator | `PolicyController(robot, control=目标)`（PD 在 MJCF 里） |
 | 平台 PD（preset kp/kd） | `PolicyController(robot, target=目标)` |
+| 位置 PD 加前馈力矩 | `PolicyController(robot, target=目标, tau_ff=前馈力矩)`，相加后统一限幅 |
 | 速度/力矩控制 | `robot.velocity_pd` / `robot.effort_control` + `control=` |
 | 静止/调试工程 | `PositionController` |
 

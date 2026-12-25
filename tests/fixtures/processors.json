@@ -983,6 +983,146 @@
     {
       "type": "proc-pd",
       "config": {
+        "pdType": "position-feedforward",
+        "kps": [
+          12,
+          8
+        ],
+        "kds": [
+          1,
+          2
+        ],
+        "effortLimit": [
+          10,
+          10
+        ],
+        "tauFf": [
+          -4,
+          5
+        ]
+      },
+      "inputDims": [
+        2,
+        2,
+        2
+      ],
+      "steps": [
+        {
+          "inputs": [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ],
+          "outputs": [
+            [
+              8,
+              10
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "type": "proc-pd",
+      "config": {
+        "pdType": "position-feedforward",
+        "kps": [
+          1,
+          1
+        ],
+        "kds": [
+          1,
+          2
+        ],
+        "effortLimit": [
+          10,
+          10
+        ],
+        "kpsInputSlot": 3,
+        "tauFfInputSlot": 4
+      },
+      "inputDims": [
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "steps": [
+        {
+          "inputs": [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              12,
+              8
+            ],
+            [
+              -4,
+              5
+            ]
+          ],
+          "outputs": [
+            [
+              8,
+              10
+            ]
+          ]
+        },
+        {
+          "inputs": [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              2,
+              0
+            ],
+            [
+              1,
+              -9
+            ]
+          ],
+          "outputs": [
+            [
+              3,
+              -10
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "type": "proc-pd",
+      "config": {
         "pdType": "velocity",
         "kps": [
           2,

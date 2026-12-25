@@ -74,6 +74,9 @@ with open_headless(project_dir) as run:            # 装配与 botlab-run 相同
   - `frame`、`completed`——帧与结束条件。
   - `control`——原始 ctrl 向量（模型宽度）或 `None`；`substep_pd`——子步 PD 缓冲或
     `None`，在其绝对执行器下标上优先于 `control`。缓冲是**本步的活缓冲**，下一步前取走。
+    启用前馈时，`substep_pd["tau_ff"]` 与 `target` 同序。外部物理每个子步应先计算
+    `kp * (target - q) - kd * dq + tau_ff`，再应用 `effort_min` 和 `effort_max`。
+    整组均未设置前馈时省略该列，混合组内未设置前馈的机器人对应项补零。
   - `action`——回灌给下一步的 `last_action`：float32 数组，组控制器为
     `{robot_id: array}`；自定义控制器为 `None`。
   - `metrics`（最近一次 `sim.metrics.update()` 的值，reset 前保留）、`decisions`
@@ -84,7 +87,7 @@ with open_headless(project_dir) as run:            # 装配与 botlab-run 相同
     并上 Python 控制器用 `key_pressed()` 查询过的键）、`calls` / `inference_ms`
     （本步的 ONNX 调用次数与最近一次耗时）。
   - `action_buffers()`——控制量的 JSON 形式：`{"ctrl": [...]}` 和/或
-    `{"substepPd": {...}}`（列名见 `botlab.PD_COLUMNS`）；被动步仍返回
+    `{"substepPd": {...}}`，必填列名见 `botlab.PD_COLUMNS`，可选前馈列为 `tauFf`。被动步仍返回
     `{"ctrl": []}`。
 - 会话关闭后或运行已结束时调用报 `RuntimeError`。`compute_control` **从不推进物理**。
 - `session.control_payload(data=None)`——返回本步控制器产生的 `(ctrl, substep_pd)`；

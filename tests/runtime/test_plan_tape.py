@@ -91,6 +91,10 @@ CASES = {
     "rule-index": ("proc-rule-index", [3], dict(rules=RULES, defaultValue=-2)),
     "pd": ("proc-pd", [3, 3, 3], LIMITS),
     "pd-gains": ("proc-pd", [3, 3, 3, 3, 3], dict(LIMITS, kpsInputSlot=3, kdsInputSlot=4)),
+    "pd-static-ff": ("proc-pd", [3] * 3, dict(
+        LIMITS, pdType="position-feedforward", tauFf=[3.5, -7.1, 0.0])),
+    "pd-dynamic-ff": ("proc-pd", [3] * 6, dict(
+        LIMITS, pdType="position-feedforward", kpsInputSlot=3, kdsInputSlot=4, tauFfInputSlot=5)),
     "history": ("proc-history", [3], dict(stackSize=4)),
     "history-gather": ("proc-history", [3], dict(
         stackSize=3, sourceBufferSize=6, sampleOffsets=[-6, -3, -1], sampleDecimation=2, stackMode="isaaclab",
@@ -125,7 +129,7 @@ def test_every_operation_matches_its_processor(monkeypatch, name):
                 values = np.float32([rng.choice([-1, 0, 1, 2, 3, 0.4, 0.77, 1.3])])
             else:
                 values = rng.normal(size=width).astype(np.float32)
-                if name == "pd-gains" and slot > 2 or name == "signal-sqrt":
+                if name in ("pd-gains", "pd-dynamic-ff") and slot in (3, 4) or name == "signal-sqrt":
                     values = abs(values)
             for executor in pair:
                 executor.get_processor(f"x{slot}").output_buffers[0] = values.copy()
@@ -135,6 +139,9 @@ def test_every_operation_matches_its_processor(monkeypatch, name):
         failures += errors[0] is not None
         first, second = (outputs(executor, signed_zeros=name not in ("signal-min", "signal-max")) for executor in pair)
         assert first == second, index
+        if name in ("pd-static-ff", "pd-dynamic-ff"):
+            left, right = (executor.get_processor("op").get_substep_pd() for executor in pair)
+            np.testing.assert_array_equal(left["tau_ff"], right["tau_ff"])
         if index % 100 == 99:
             for executor in pair:
                 executor.reset()
@@ -202,7 +209,7 @@ def test_descriptions_hold_after_the_loop_took_the_arrays():
     assert all(step.unsupported is None and step.still_described() for step in steps)
 
 
-@pytest.mark.parametrize("name", ["history", "delay", "pd", "pd-gains"])
+@pytest.mark.parametrize("name", ["history", "delay", "pd", "pd-gains", "pd-dynamic-ff"])
 def test_nested_reductions_restore_the_enclosing_buffers_and_keep_state(monkeypatch, name):
     kind, widths, data = CASES[name]
     nodes, edges = graph(kind, widths, **data)
@@ -219,8 +226,10 @@ def test_nested_reductions_restore_the_enclosing_buffers_and_keep_state(monkeypa
 
     def bindings():
         state = (op._ring,) if name in ("history", "delay") else (op._target_dof_pos,)
-        if name == "pd-gains":
+        if name in ("pd-gains", "pd-dynamic-ff"):
             state += (op._controller._kps, op._controller._kds)
+        if name == "pd-dynamic-ff":
+            state += (op._tau_ff,)
         return (loop._program, op.output_buffers[0], *state)
 
     def advance(index):

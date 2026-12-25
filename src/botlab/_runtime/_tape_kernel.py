@@ -454,13 +454,13 @@ PD_NONFINITE, PD_BOUNDS, PD_CTRL_INDEX, PD_QPOS_INDEX, PD_QVEL_INDEX, PD_DUPLICA
             cache=True, error_model="numpy", nogil=True)
 def pd_check(frame, ctrl_indices, qpos_indices, qvel_indices, nu, nq, nv):
     """Check a substep-PD frame as ``check_output`` does, in one pass. 0, or ``(code, column,
-    index)`` packed as ``code << 56 | column << 48 | index``: every value finite (columns 0-4),
+    index)`` packed as ``code << 56 | column << 48 | index``: every value finite (including optional tauFf),
     effortMin never above effortMax (column 3), every index in range (a ctrl index below ``nu``,
     a qpos index below ``nq``, a qvel index below ``nv``: column 3, 4, 5 of the answer), and no
     actuator named twice. The index columns are as long as the frame."""
     count = frame.shape[1]
     for k in range(count):
-        for c in range(5):
+        for c in range(frame.shape[0]):
             if not math.isfinite(frame[c, k]):
                 return (PD_NONFINITE << 56) | (c << 48) | k
     for k in range(count):
@@ -617,25 +617,32 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
                 v[out + k] = x if x < high else high
         elif op == PD:
             target, kp, kd = ints[i], ints[i + 1], ints[i + 2]
-            # Gains that arrive as signals. All are checked before any is kept.
+            tau_ff, feedforward_input = ints[i + 5], ints[i + 6]
+            # Check all signal inputs before updating the live substep buffers.
+            if feedforward_input >= 0 and not _finite(v, feedforward_input, n):
+                return row
             for slot in (ints[i + 3], ints[i + 4]):
                 if slot >= 0:
                     for k in range(slot, slot + n):
                         if not math.isfinite(v[k]) or v[k] < 0:
                             return row
-            for slot, gains in ((ints[i + 3], kp), (ints[i + 4], kd)):
+            for slot, dest in ((ints[i + 3], kp), (ints[i + 4], kd), (feedforward_input, tau_ff)):
                 if slot >= 0:
                     for k in range(n):
-                        v[gains + k] = v[slot + k]
+                        v[dest + k] = v[slot + k]
             for k in range(n):
                 x = ((np.float64(v[a + k]) - np.float64(v[b + k])) * np.float64(v[kp + k])
                      - np.float64(v[c + k]) * np.float64(v[kd + k]))
+                if tau_ff >= 0:
+                    x += np.float64(v[tau_ff + k])
                 if not math.isfinite(x):
                     return row
             for k in range(n):
                 v[target + k] = v[a + k]
                 x = ((np.float64(v[a + k]) - np.float64(v[b + k])) * np.float64(v[kp + k])
                      - np.float64(v[c + k]) * np.float64(v[kd + k]))
+                if tau_ff >= 0:
+                    x += np.float64(v[tau_ff + k])
                 low, high = reals[f + k], reals[f + n + k]
                 x = x if x > low else low
                 v[out + k] = x if x < high else high

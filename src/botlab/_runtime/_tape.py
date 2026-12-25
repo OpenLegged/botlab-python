@@ -388,6 +388,8 @@ def _lower_pd(k, t, p, inputs, dims, row):
         # The gains of a signal are kept where the substep view reads them.
         offsets.append(t.adopt([array], 0, array) if slot is None else t.adopt(gains, name, array))
     offsets += [-1 if slot is None else inputs[slot]() for slot in slots]
+    offsets.append(-1 if p._tau_ff is None else t.adopt(p, "_tau_ff", p._tau_ff))
+    offsets.append(-1 if p._tau_ff_input_slot is None else inputs[p._tau_ff_input_slot]())
     row(k.PD, a=inputs[0](), b=inputs[1](), c=inputs[2](), n=n, ints=t.int_list(offsets),
         reals=t.real_list(gains._effort_min64, gains._effort_max64))
 
