@@ -81,6 +81,7 @@ class ActionQueue:
 
     def reset(self):
         """Clear planned actions and allow the action clock to start over."""
+        self._episode = object()
         self._rows = {}
         self._now = 0
         self._last_taken = -1
@@ -104,10 +105,15 @@ class ActionQueue:
         A fully stale chunk leaves the existing plan intact. Reject a horizon
         beyond now + capacity or a malformed chunk before changing the queue.
         """
+        return self._push(rows, start=start, now=now)
+
+    def _push(self, rows, *, start, now, frozen=0, expected=None, minimum=1):
+        # Validate the full prediction, including frozen and expired rows,
+        # before replacing the editable tail. The prefix stays unblended.
         self._check_tick(now)
         _non_negative_integer(start, "ActionQueue start")
         cutoff = max(now, self._last_taken + 1)
-        first = max(start, cutoff)
+        first = max(start + frozen, cutoff)
         try:
             iterator = iter(rows)
         except TypeError as error:
@@ -125,8 +131,10 @@ class ActionQueue:
             count += 1
         if not count:
             raise ValueError("ActionQueue rows must not be empty")
+        if expected is not None and count != expected:
+            raise ValueError(f"ActionQueue expected {expected} rows, got {count}")
         self._now = now
-        if not fresh:
+        if len(fresh) < minimum:
             return 0
         overlap = self._contiguous(first, min(len(fresh), self.blend_steps))
         for i in range(overlap):

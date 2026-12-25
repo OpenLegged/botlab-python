@@ -33,6 +33,8 @@ from ._control import PD_COLUMNS, ControllerInput, ControllerOutput, Observation
 # assembly (_runtime/run.py) into a step-by-step public API.
 from ._headless import HeadlessRun, StepRecord, load_motion, open_headless  # noqa: E402
 from .sdk import (  # noqa: E402
+    ActionChunker,
+    ActionPrefix,
     ActionQueue,
     Controller,
     Frame,
@@ -129,6 +131,8 @@ from .sdk._config import _parse_restricted_yaml as parse_restricted_yaml  # noqa
 sdk.parse_restricted_yaml = parse_restricted_yaml
 
 __all__ = [
+    "ActionChunker",
+    "ActionPrefix",
     "ActionQueue",
     "Controller",
     "ControllerInput",
