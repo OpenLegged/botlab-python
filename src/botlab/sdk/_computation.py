@@ -8,7 +8,10 @@ from ._compat import create_proxy
 from ._declaration import _host_value, _non_empty_string
 from ._runtime_types import Frame
 from ._signal import Signal, _require_signal
+from ._trace_compute import try_lower_compute
 from ._vectors import _non_negative_integer, _positive_integer, require_vector
+
+_USER_INPUT_KEY_CACHE = {}
 
 
 def compute(name, *, inputs, outputs, run, reset=None):
@@ -29,6 +32,10 @@ def compute(name, *, inputs, outputs, run, reset=None):
     signals = tuple(_require_signal(inputs[k], f"{name}.{k}") for k in keys)
     dims = {_non_empty_string(k, "compute output"): _positive_integer(d, f"{name}.{k}")
             for k, d in outputs.items()}
+    if reset is None:
+        lowered = try_lower_compute(name, keys, signals, dims, run)
+        if lowered is not None:
+            return lowered
     signal = Signal("proc-python", name, {
         "computation": name, "inputNames": list(keys),
         "outputNames": list(dims), "outputDims": list(dims.values()),
@@ -139,9 +146,17 @@ class UserInput:
     """Read the keyboard and gamepads from the current graph input only."""
 
     def __init__(self, values, keys):
-        selected = _keys(keys)
+        cache_key = tuple(keys) if isinstance(keys, (list, tuple)) else None
+        cached = _USER_INPUT_KEY_CACHE.get(cache_key) if cache_key is not None else None
+        if cached is None:
+            selected = _keys(keys)
+            indices = {name: i for i, name in enumerate(selected)}
+            if cache_key is not None and len(_USER_INPUT_KEY_CACHE) < 256:
+                _USER_INPUT_KEY_CACHE[cache_key] = (selected, indices)
+        else:
+            selected, indices = cached
         self._values = require_vector(values, len(selected) + 84, "user_input")
-        self._indices = {name: i for i, name in enumerate(selected)}
+        self._indices = indices
 
     def key_pressed(self, code):
         if code not in self._indices:

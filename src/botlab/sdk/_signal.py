@@ -73,6 +73,13 @@ class Signal:
         )
 
     def clip(self, low, high):
+        if isinstance(low, Signal) or isinstance(high, Signal):
+            return Signal(
+                "proc-clamp",
+                f"{self._label}-clip",
+                {},
+                (self, _numeric_signal(low), _numeric_signal(high)),
+            )
         return Signal(
             "proc-clamp",
             f"{self._label}-clip",

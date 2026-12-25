@@ -99,8 +99,14 @@ class PythonComputationProcessor:
         if len(outputs) != len(self.output_buffers):
             raise _error("Wrong computation output count")
         for slot, buffer in enumerate(self.output_buffers):
+            raw = outputs[slot]
+            if isinstance(raw, np.ndarray) and raw.dtype == np.float32 and raw.ndim == 1:
+                if raw.shape[0] != buffer.shape[0] or not np.isfinite(raw).all():
+                    raise _error(f"Invalid computation output slot {slot}")
+                buffer[:] = raw
+                continue
             try:
-                value = np.asarray(outputs[slot], dtype=np.float64).reshape(-1)
+                value = np.asarray(raw, dtype=np.float64).reshape(-1)
             except (TypeError, ValueError):
                 raise _error(f"Invalid computation output slot {slot}") from None
             if value.shape[0] != buffer.shape[0] or not np.isfinite(value).all():
