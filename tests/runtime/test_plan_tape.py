@@ -174,7 +174,7 @@ def test_plain_nodes_between_the_stretches_and_the_clock(monkeypatch):
     edges = [edge("step", "phase"), edge("x", "a"), edge("a", "sine"), edge("sine", "b"), edge("phase", "b", 0, 1),
              edge("b", "c"), edge("clock", "c", 0, 1), edge("a", "c", 0, 2)]
     pair = compile_both(nodes, edges, monkeypatch)
-    assert {item[0] for item in pair[0]._program if type(item) is tuple} >= {"phase", "sine"}
+    assert {item[0] for item in pair[0]._program if type(item) is tuple} >= {"sine"}
     for index in range(20):
         for executor in pair:
             executor.get_processor("x").output_buffers[0] = np.float32([index, -index])

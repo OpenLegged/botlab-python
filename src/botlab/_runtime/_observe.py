@@ -26,6 +26,7 @@ every binding goes through ``fill_observation`` as before.
 """
 
 import math
+from collections.abc import Mapping
 from operator import is_ as is_same
 
 import numpy as np
@@ -64,6 +65,7 @@ from ._observations._values import (
     _number,
     configured_dim,
     constant_vector,
+    parse_number_list,
     vector_from,
 )
 
@@ -155,6 +157,27 @@ def _slice_end(config, start, length, node, label):
             f"[observations] node {node}: data.{label} slice {start}:{end} exceeds length {length}"
         )
     return end
+
+
+def _raw_slice_end(config, start, length, node, label):
+    """``_raw_state_end`` of an ``obs-qpos`` / ``obs-qvel`` binding, or ``None`` if invalid."""
+    raw_indices = config.get("indices")
+    if raw_indices is not None:
+        try:
+            indices = parse_number_list(raw_indices, "indices")
+        except ValueError:
+            return None
+        if indices:
+            if any(value < 0 or not _is_integer(value) for value in indices):
+                return None
+            end = start + int(max(indices)) + 1
+            if end > length:
+                return None
+            return end
+    try:
+        return _slice_end(config, start, length, node, label)
+    except ObservationError:
+        return None
 
 
 # --- obs-commands without physical input -------------------------------------------------------
@@ -288,7 +311,7 @@ def _command_plan(node, config, free):
     return plan
 
 
-def _lower(binding, model, scope, nq, nv):
+def _lower(binding, model, scope, nq, nv, multi_action_slots=None):
     """The row of one binding, or ``None`` when it stays with ``fill_observation``: a
     ``(kind, start, vstart, length, indices, defaults, scale)`` for what the state feeds, or a
     :class:`_Command` for a command node."""
@@ -300,7 +323,7 @@ def _lower(binding, model, scope, nq, nv):
             # A wrapped accessor, on the instance or the class, fills every binding itself.
             or ObservationProcessor.set_data is not SET_DATA
             or ObservationProcessor.set_output_data is not SET_OUTPUT_DATA
-            or len(processor.output_buffers) != 1 or binding.get("namePrefix")):
+            or len(processor.output_buffers) != 1):
         return None
     p, v = binding.get("qposOffset", 0), binding.get("qvelOffset", 0)
     if type(p) is not int or type(v) is not int:
@@ -319,7 +342,17 @@ def _lower(binding, model, scope, nq, nv):
     if (config.get("imuSensors") or config.get("targetKind") == "body"
             or config.get("gravityTargetKind") == "body"):
         return None
-    if kind == "obs-dof-pos":
+    if kind == "obs-qpos":
+        end = _raw_slice_end(config, p, nq, node, "qpos")
+        if end is None:
+            return None
+        row, length = ("dof-pos", p, v), end - p
+    elif kind == "obs-qvel":
+        end = _raw_slice_end(config, v, nv, node, "qvel")
+        if end is None:
+            return None
+        row, length = ("dof-vel", p, v), end - v
+    elif kind == "obs-dof-pos":
         start = p + (7 if free else 0)
         row, length = ("dof-pos", start, v), _slice_end(config, start, nq, node, "qpos") - start
     elif kind == "obs-dof-vel":
@@ -329,7 +362,20 @@ def _lower(binding, model, scope, nq, nv):
         dim = config.get("dim")
         if type(dim) is not int or dim <= 0:
             return None
-        row, length = ("actions", p, v), dim
+        if multi_action_slots is not None and binding.get("owner"):
+            owner = binding["owner"]
+            slot = multi_action_slots.get(owner)
+            if slot is None:
+                offset = sum(d for _off, d in multi_action_slots.values())
+                multi_action_slots[owner] = (offset, dim)
+                row, length = ("actions", offset, dim), dim
+            else:
+                offset, slot_dim = slot
+                if slot_dim < dim:
+                    return None
+                row, length = ("actions", offset, slot_dim), dim
+        else:
+            row, length = ("actions", 0, 0), dim
     elif not free:
         return None  # the base of a fixed-base robot is read from body data, not from qpos
     elif kind == "obs-base-height":
@@ -390,8 +436,10 @@ class ObservationProgram:
         # What the command rows read every step, and keep between steps.
         slots, keys, buttons, commands = [], {}, {}, []
         self._errors, self._names, poses = {}, {}, []
+        multi_owner = len({b.get("owner") for b in bindings if type(b) is dict and b.get("owner")}) > 1
+        multi_action_slots = {} if multi_owner else None
         for index, binding in enumerate(bindings):
-            row = None if index in self.skip else _lower(binding, model, scope, nq, nv)
+            row = None if index in self.skip else _lower(binding, model, scope, nq, nv, multi_action_slots)
             if row is None:
                 rest.append((index, binding))
                 continue
@@ -521,7 +569,11 @@ class ObservationProgram:
         self.ints = np.array(ints, dtype=np.int64)
         self.reals = np.array(reals, dtype=np.float64)
         self.qpos, self.qvel = np.zeros(nq, dtype=np.float64), np.zeros(nv, dtype=np.float64)
-        self.action = np.zeros(0, dtype=_FLOAT32)
+        self.multi_actions = tuple(
+            (owner, offset, dim) for owner, (offset, dim) in (multi_action_slots or {}).items()
+        )
+        multi_total = sum(dim for _owner, _offset, dim in self.multi_actions)
+        self.action = np.zeros(multi_total, dtype=_FLOAT32)
         self.quaternions = np.array(
             quaternions_of(model) if quaternions is None else quaternions, dtype=np.int64
         ).reshape(-1)
@@ -570,10 +622,22 @@ class ObservationProgram:
             np.copyto(self.qvel, qvel)
         action, length = self.action, 0
         if last_action is not None:
-            length = last_action.size
-            if length > action.size:
-                self.action = action = np.zeros(length, dtype=_FLOAT32)
-            np.copyto(action[:length], last_action)
+            if self.multi_actions:
+                length = action.size
+                for owner, offset, dim in self.multi_actions:
+                    raw = last_action.get(owner)
+                    if raw is None:
+                        action[offset:offset + dim] = 0.0
+                    else:
+                        n = raw.size
+                        action[offset:offset + n] = raw
+                        if n < dim:
+                            action[offset + n:offset + dim] = 0.0
+            else:
+                length = last_action.size
+                if length > action.size:
+                    self.action = action = np.zeros(length, dtype=_FLOAT32)
+                np.copyto(action[:length], last_action)
         params = self.params
         if params.size:
             if read is None:
@@ -692,9 +756,23 @@ class ObservationRunner:
 
     @staticmethod
     def usable(program, last_action):
-        """Whether the program can run for this action: a group's action per robot or a list is
-        ``fill_observation``'s, and with it every binding of the list, in order."""
-        return not program.has_actions or _usable_action(last_action)
+        """Whether the program can run for this action: single-robot uses a 1-D float32 array;
+        multi-robot groups accept a per-owner mapping of 1-D float32 arrays."""
+        if not program.has_actions:
+            return True
+        if program.multi_actions:
+            if last_action is None:
+                return True
+            if not isinstance(last_action, Mapping):
+                return False
+            for owner, _offset, dim in program.multi_actions:
+                raw = last_action.get(owner)
+                if raw is not None and not (
+                    type(raw) is np.ndarray and raw.ndim == 1 and raw.dtype == _FLOAT32 and raw.size <= dim
+                ):
+                    return False
+            return True
+        return _usable_action(last_action)
 
     def fill(self, bindings, context, skip=(), entry=1):
         """Fill every binding of the list from ``context["data"]`` and ``context["last_action"]``."""

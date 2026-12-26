@@ -12,12 +12,14 @@ or unsupported operation raises ``_CannotTrace`` and falls back cleanly to the
 standard ``proc-python`` node.
 """
 
+import builtins
 import inspect
 import math
 import os
+import types
 
-from ._math import absolute
-from ._signal import Signal, concat, constant
+from ._math import absolute, reduce_sum, sqrt
+from ._signal import Signal, concat, constant, where
 
 
 class _CannotTrace(Exception):
@@ -162,6 +164,26 @@ class _SymScalar:
     def __abs__(self):
         return _SymScalar("abs", (self,))
 
+    def __pow__(self, exponent):
+        if not _is_const(exponent):
+            raise _CannotTrace("non-constant exponent")
+        exp = _const_float(exponent)
+        if exp == 0.0:
+            return 1.0
+        if exp == 1.0:
+            return self
+        if exp == 2.0:
+            return self * self
+        if exp == 3.0:
+            return (self * self) * self
+        if exp == 0.5:
+            return _SymScalar("sqrt", (self,))
+        if exp == -1.0:
+            return 1.0 / self
+        if exp == -0.5:
+            return 1.0 / _SymScalar("sqrt", (self,))
+        raise _CannotTrace(f"unsupported exponent {exp}")
+
     def __lt__(self, other):
         raise _CannotTrace("runtime comparison")
 
@@ -227,6 +249,80 @@ def _as_const_operand(items):
     return vals
 
 
+def _sym_pair(op, a, b):
+    if not isinstance(a, _SymScalar):
+        a = _const_float(a)
+    if not isinstance(b, _SymScalar):
+        b = _const_float(b)
+    # Fold min(max(x, lo), hi) and max(min(x, hi), lo) directly into a single clamp op.
+    if op == "min":
+        if isinstance(a, _SymScalar) and a.op == "max":
+            x, lo = a.args
+            if _is_const(lo) and not isinstance(b, _SymScalar) and lo <= b:
+                return _SymScalar("clamp", (x, lo, b))
+            if _is_const(x) and not isinstance(b, _SymScalar) and x <= b:
+                return _SymScalar("clamp", (lo, x, b))
+            if isinstance(lo, _SymScalar) or isinstance(b, _SymScalar):
+                if not _is_const(x):
+                    return _SymScalar("clamp", (x, lo, b))
+        if isinstance(b, _SymScalar) and b.op == "max":
+            x, lo = b.args
+            if _is_const(lo) and not isinstance(a, _SymScalar) and lo <= a:
+                return _SymScalar("clamp", (x, lo, a))
+            if _is_const(x) and not isinstance(a, _SymScalar) and x <= a:
+                return _SymScalar("clamp", (lo, x, a))
+    elif op == "max":
+        if isinstance(a, _SymScalar) and a.op == "min":
+            x, hi = a.args
+            if _is_const(hi) and not isinstance(b, _SymScalar) and b <= hi:
+                return _SymScalar("clamp", (x, b, hi))
+            if _is_const(x) and not isinstance(b, _SymScalar) and b <= x:
+                return _SymScalar("clamp", (hi, b, x))
+        if isinstance(b, _SymScalar) and b.op == "min":
+            x, hi = b.args
+            if _is_const(hi) and not isinstance(a, _SymScalar) and a <= hi:
+                return _SymScalar("clamp", (x, a, hi))
+            if _is_const(x) and not isinstance(a, _SymScalar) and a <= x:
+                return _SymScalar("clamp", (hi, a, x))
+    return _SymScalar(op, (a, b))
+
+
+def _sym_min(*args, **kwargs):
+    if kwargs or len(args) < 2 or not any(isinstance(a, _SymScalar) for a in args):
+        return builtins.min(*args, **kwargs)
+    acc = args[0]
+    for nxt in args[1:]:
+        acc = _sym_pair("min", acc, nxt)
+    return acc
+
+
+def _sym_max(*args, **kwargs):
+    if kwargs or len(args) < 2 or not any(isinstance(a, _SymScalar) for a in args):
+        return builtins.max(*args, **kwargs)
+    acc = args[0]
+    for nxt in args[1:]:
+        acc = _sym_pair("max", acc, nxt)
+    return acc
+
+
+def _sym_sum(iterable, start=0):
+    items = list(iterable)
+    if not any(isinstance(a, _SymScalar) for a in items):
+        return builtins.sum(items, start)
+    if not items:
+        return start
+    base = _SymScalar("sum", (tuple(items),))
+    if start == 0:
+        return base
+    return base + _const_float(start)
+
+
+def _sym_sqrt(x):
+    if isinstance(x, _SymScalar):
+        return _SymScalar("sqrt", (x,))
+    return math.sqrt(x)
+
+
 def _emit_vector(items, depth=0):
     """Fold a list of ``N`` symbolic scalars / constants into vectorized ``Signal`` ops."""
     if depth > 64:
@@ -253,6 +349,30 @@ def _emit_vector(items, depth=0):
                 return -_emit_vector([x.args[0] for x in items], depth + 1)
             elif op == "abs":
                 return absolute(_emit_vector([x.args[0] for x in items], depth + 1))
+            elif op == "sqrt":
+                return sqrt(_emit_vector([x.args[0] for x in items], depth + 1))
+            elif op == "sum":
+                parts = [reduce_sum(_emit_vector(list(x.args[0]), depth + 1)) for x in items]
+                return parts[0] if len(parts) == 1 else concat(parts)
+            elif op == "clamp":
+                src = _emit_vector([x.args[0] for x in items], depth + 1)
+                lows = [x.args[1] for x in items]
+                highs = [x.args[2] for x in items]
+                if _all_const(lows) and _all_const(highs):
+                    lo_vals = [_const_float(v) for v in lows]
+                    hi_vals = [_const_float(v) for v in highs]
+                    if any(lo > hi for lo, hi in zip(lo_vals, hi_vals)):
+                        raise _CannotTrace("clamp lower exceeds upper")
+                    return src.clip(_as_const_operand(lo_vals), _as_const_operand(hi_vals))
+                lo_sig = constant([_const_float(v) for v in lows]) if _all_const(lows) else _emit_vector(lows, depth + 1)
+                hi_sig = constant([_const_float(v) for v in highs]) if _all_const(highs) else _emit_vector(highs, depth + 1)
+                return src.clip(lo_sig, hi_sig)
+            elif op in ("min", "max"):
+                lefts = [x.args[0] for x in items]
+                rights = [x.args[1] for x in items]
+                l = constant([_const_float(v) for v in lefts]) if _all_const(lefts) else _emit_vector(lefts, depth + 1)
+                r = constant([_const_float(v) for v in rights]) if _all_const(rights) else _emit_vector(rights, depth + 1)
+                return where(l < r, l, r) if op == "min" else where(l > r, l, r)
             elif op in ("add", "sub", "mul", "div"):
                 lefts = [x.args[0] for x in items]
                 rights = [x.args[1] for x in items]
@@ -339,8 +459,28 @@ def try_lower_compute(name, keys, signals, dims, run):
             return None
         sym_inputs[key] = _SymVector(signal, dim)
 
+    traced_run = run
+    if isinstance(run, types.FunctionType):
+        injected = {}
+        if "min" not in run.__globals__:
+            injected["min"] = _sym_min
+        if "max" not in run.__globals__:
+            injected["max"] = _sym_max
+        if "sum" not in run.__globals__:
+            injected["sum"] = _sym_sum
+        if run.__globals__.get("sqrt") is math.sqrt:
+            injected["sqrt"] = _sym_sqrt
+        if injected:
+            traced_run = types.FunctionType(
+                run.__code__,
+                {**run.__globals__, **injected},
+                run.__name__,
+                run.__defaults__,
+                run.__closure__,
+            )
+
     try:
-        raw_outputs = run(sym_inputs, _TraceFrame())
+        raw_outputs = traced_run(sym_inputs, _TraceFrame())
         if inspect.isawaitable(raw_outputs):
             if inspect.iscoroutine(raw_outputs):
                 raw_outputs.close()
@@ -360,6 +500,9 @@ def try_lower_compute(name, keys, signals, dims, run):
                     has_math = True
                     for arg in node.args:
                         _collect_used(arg)
+            elif isinstance(node, (tuple, list)):
+                for item in node:
+                    _collect_used(item)
 
         lowered = {}
         for out_key, expected_dim in dims.items():

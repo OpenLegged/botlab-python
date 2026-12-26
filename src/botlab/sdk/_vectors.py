@@ -19,7 +19,7 @@ def _finite_values(values, label):
         vector = [float(value) for value in values]
     except (TypeError, ValueError, OverflowError) as error:
         raise ValueError(f"{label} must be a finite numeric sequence") from error
-    if not all(math.isfinite(value) for value in vector):
+    if not all(map(math.isfinite, vector)):
         raise ValueError(f"{label} contains non-finite values")
     return vector
 
@@ -68,6 +68,31 @@ def _reciprocal(value, label):
 
 
 def clip(values, lower, upper):
+    if hasattr(values, "_elements") or (
+        isinstance(values, (list, tuple)) and any(hasattr(v, "op") and hasattr(v, "args") for v in values)
+    ):
+        from ._trace_compute import _SymScalar, _const_float, _is_const
+
+        items = list(values._elements) if hasattr(values, "_elements") else list(values)
+        if not items:
+            raise ValueError("clip values must not be empty")
+        n = len(items)
+        lows = [lower] * n if _is_const(lower) else (
+            list(lower._elements) if hasattr(lower, "_elements") else list(lower)
+        )
+        highs = [upper] * n if _is_const(upper) else (
+            list(upper._elements) if hasattr(upper, "_elements") else list(upper)
+        )
+        if len(lows) != n or len(highs) != n:
+            raise ValueError("clip bounds length must match values")
+        out = []
+        for x, lo, hi in zip(items, lows, highs):
+            lo_v = lo if isinstance(lo, _SymScalar) else _const_float(lo)
+            hi_v = hi if isinstance(hi, _SymScalar) else _const_float(hi)
+            if _is_const(lo_v) and _is_const(hi_v) and lo_v > hi_v:
+                raise ValueError("clip lower values must not exceed upper values")
+            out.append(_SymScalar("clamp", (x, lo_v, hi_v)))
+        return out
     vector = _finite_values(values, "clip values")
     if not vector:
         raise ValueError("clip values must not be empty")

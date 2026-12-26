@@ -295,6 +295,7 @@ class LocalRuntimeSession:
         self._executor = None
         self._compiled_plans = None
         self._groups = []
+        self._scoped_index_cache = {}
         self._plan_nodes = None
         self._plan_output = {}
         self._plan_robot_id = None
@@ -522,6 +523,7 @@ class LocalRuntimeSession:
                 errors.append(error)
         self._groups = []
         self._compiled_plans = None
+        self._scoped_index_cache.clear()
         try:
             from ._processors._python import clear_graph_computations
 
@@ -1938,7 +1940,9 @@ class LocalRuntimeSession:
             span = max(layout["actuator_start"] + layout["dimension"]
                        for layout in self._layouts.values())
             current = np.zeros(span)
-        ctrl, substep_pd = compose_scoped_actions(self._layouts, actions, current)
+        ctrl, substep_pd = compose_scoped_actions(
+            self._layouts, actions, current, self._scoped_index_cache,
+        )
         return (ctrl.tolist() if ctrl is not None else None), substep_pd
 
     def control_payload(self, data=None):

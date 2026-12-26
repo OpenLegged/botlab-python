@@ -1,9 +1,13 @@
 """mujoco access queries (mujocoAccessRegistry.ts mirror)."""
 
+import weakref
+
 import mujoco
 import numpy as np
 
 from ._values import _error, _flat, _is_integer, _number
+
+_ENTITY_INDEX_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 # Contact-derived snapshot fields published by the physics layer (T6): the
 # registry keeps the field-name contract, reads pull them from the optional
@@ -139,6 +143,17 @@ def _unsupported_query_error(query):
 
 
 def _resolve_entity_index(model, kind, count, raw_target, name_prefix=""):
+    cache = None
+    cache_key = (kind, raw_target, name_prefix)
+    try:
+        cache = _ENTITY_INDEX_CACHE.get(model)
+        if cache is not None:
+            cached = cache.get(cache_key)
+            if cached is not None and cached < count:
+                return cached
+    except TypeError:
+        cache = None
+
     target = str(raw_target if raw_target is not None else "").strip()
     if not target:
         raise _error("mujocoAccessRegistry", f"{kind} target is required")
@@ -161,6 +176,13 @@ def _resolve_entity_index(model, kind, count, raw_target, name_prefix=""):
             continue  # MuJoCo names cannot hold NUL; never hand one to the lookup.
         index = mujoco.mj_name2id(model, obj_type, candidate)
         if 0 <= index < count:
+            try:
+                if cache is None:
+                    cache = {}
+                    _ENTITY_INDEX_CACHE[model] = cache
+                cache[cache_key] = index
+            except TypeError:
+                pass
             return index
     suffix = f' (robot namespace "{name_prefix}")' if name_prefix else ""
     raise _error("mujocoAccessRegistry", f'{kind} "{target}" was not found{suffix}')

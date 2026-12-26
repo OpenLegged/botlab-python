@@ -254,7 +254,7 @@ def single_pd_payload(robot_id, layout, view, index_cache):
     return payload
 
 
-def compose_scoped_actions(layouts, actions, current_ctrl):
+def compose_scoped_actions(layouts, actions, current_ctrl, index_cache=None):
     """Compose per-robot actions into one atomic (ctrl, substep_pd) payload.
 
     ``layouts``: ``{robot_id: {"dimension", "qpos_offset", "qvel_offset",
@@ -263,23 +263,26 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
     局部值，这里统一平移到组合模型的绝对下标。对照
     src/domain/python/pythonScopedActions.ts 的 composePythonRobotActions。
     """
-    full_ctrl = np.asarray(current_ctrl, dtype=np.float64).copy()
-    owners = {}
+    full_ctrl = None
+    ranges = []
     pd_parts = []
     has_raw = False
     for robot_id, (kind, payload) in actions.items():
         layout = layouts[robot_id]
         dimension = layout["dimension"]
         actuator_start = layout["actuator_start"]
-        for index in range(actuator_start, actuator_start + dimension):
-            owner = owners.get(index)
-            if owner is not None:
+        actuator_end = actuator_start + dimension
+        for prev_start, prev_end, prev_owner in ranges:
+            if actuator_start < prev_end and prev_start < actuator_end:
+                overlap = max(actuator_start, prev_start)
                 raise RuntimeError(
                     f"[botlab] Robot actuator scopes overlap at ctrl index "
-                    f"{index}: {owner}, {robot_id}"
+                    f"{overlap}: {prev_owner}, {robot_id}"
                 )
-            owners[index] = robot_id
+        ranges.append((actuator_start, actuator_end, robot_id))
         if kind == "ctrl":
+            if full_ctrl is None:
+                full_ctrl = np.asarray(current_ctrl, dtype=np.float64).copy()
             vector = np.asarray(payload, dtype=np.float64).ravel()
             if vector.shape[0] != dimension:
                 raise ValueError(
@@ -287,7 +290,7 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
                 )
             if not np.all(np.isfinite(vector)):
                 raise ValueError(f"[botlab] {robot_id} ctrl action must be finite")
-            full_ctrl[actuator_start : actuator_start + dimension] = vector
+            full_ctrl[actuator_start:actuator_end] = vector
             has_raw = True
         else:
             pd_parts.append((robot_id, layout, payload))
@@ -301,7 +304,7 @@ def compose_scoped_actions(layouts, actions, current_ctrl):
         merged["tau_ff"] = []
     merged.update({key: [] for key, _ in _PD_OFFSETS})
     for robot_id, layout, view in pd_parts:
-        for key, absolute in _scoped_indices(robot_id, layout, view).items():
+        for key, absolute in _scoped_indices(robot_id, layout, view, index_cache).items():
             merged[key].append(absolute)
         for name in _PD_VALUES:
             merged[name].append(np.asarray(view[name], dtype=np.float64).ravel())

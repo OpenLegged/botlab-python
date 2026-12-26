@@ -312,6 +312,18 @@ class Robot:
     def base_height(self):
         return self._observation("obs-base-height", "base-height", {"dim": 1})
 
+    def root_position(self, *, scale=None):
+        """Root world position ``[x, y, z]`` from ``qpos[0:3]`` (compiled observation path)."""
+        return self._observation("obs-qpos", "root-position", _observation_data(
+            {"dim": 3}, order=[0, 1, 2], scale=scale,
+        ))
+
+    def root_quaternion(self, *, scale=None):
+        """Root orientation quaternion ``[w, x, y, z]`` from ``qpos[3:7]`` (compiled observation path)."""
+        return self._observation("obs-qpos", "root-quaternion", _observation_data(
+            {"dim": 4}, order=[3, 4, 5, 6], scale=scale,
+        ))
+
     def _entity_signal(self, query, targets, width):
         signals = [self.mujoco(query, width, target=str(target)) for target in _entity_targets(targets)]
         return signals[0] if len(signals) == 1 else concat(signals)
@@ -329,6 +341,19 @@ class Robot:
         if relative_to is None:
             return orientations
         return relative_quaternion(orientations, self.body_quaternion(relative_to))
+
+    def body_rotation_matrix(self, bodies):
+        """Row-major 3x3 world rotation matrices (9 floats per body) from ``body.xmat``."""
+        return self._entity_signal("body.xmat", bodies, 9)
+
+    def actuator_forces(self, *, order="native", scale=None):
+        """Actuator forces in ``order`` (``"native"``, ``"policy"``, or an explicit index sequence)."""
+        dim = self.action_dimension()
+        return self._observation("obs-mujoco-query", "actuator-forces", _observation_data(
+            {"query": "actuator.force.all", "dim": dim, "length": dim},
+            order=self._joint_order(order),
+            scale=scale,
+        ))
 
     def body_linear_velocity(self, bodies, *, frame="world"):
         """Velocity at each body origin, explicitly in world or its local frame."""

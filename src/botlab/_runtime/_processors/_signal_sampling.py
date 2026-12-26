@@ -23,6 +23,7 @@ import math
 import numpy as np
 
 from ._math import _error, _first_nonfinite_index, _lcg_uniforms, _require_input_dim
+from ._temporal import _Counters, _counter
 
 _SAMPLE_HOLD = "SampleHoldProcessor"
 _DROPOUT = "SignalDropoutProcessor"
@@ -76,11 +77,14 @@ class SampleHoldProcessor:
     follows control steps, not simulation time.
     """
 
+    _phase = _counter(0)
+
     def __init__(self):
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._input_dim = 0
         self._every = 1
-        # Control steps since the last sample, kept in [0, every).
+        # Control steps since the last sample, kept in [0, every): shared with the loop.
+        self._counters = _Counters(1)
         self._phase = 0
 
     def init(self, config, input_dims):
