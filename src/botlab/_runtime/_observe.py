@@ -625,7 +625,7 @@ class ObservationProgram:
             if self.multi_actions:
                 length = action.size
                 for owner, offset, dim in self.multi_actions:
-                    raw = last_action.get(owner)
+                    raw = last_action[owner]
                     if raw is None:
                         action[offset:offset + dim] = 0.0
                     else:
@@ -766,7 +766,9 @@ class ObservationRunner:
             if not isinstance(last_action, Mapping):
                 return False
             for owner, _offset, dim in program.multi_actions:
-                raw = last_action.get(owner)
+                if owner not in last_action:
+                    return False
+                raw = last_action[owner]
                 if raw is not None and not (
                     type(raw) is np.ndarray and raw.ndim == 1 and raw.dtype == _FLOAT32 and raw.size <= dim
                 ):
