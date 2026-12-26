@@ -46,9 +46,7 @@ from ._processors._parts import (
     MuxProcessor,
     OneHotProcessor,
     ReorderProcessor,
-    RerouteProcessor,
     ResizeProcessor,
-    SignalLabelProcessor,
     WhereProcessor,
 )
 from ._processors._pd import PDProcessor, _PDController

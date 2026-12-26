@@ -23,7 +23,7 @@ import math
 import numpy as np
 
 from ._math import _error, _first_nonfinite_index, _lcg_uniforms, _require_input_dim
-from ._temporal import _Counters, _counter
+from ._temporal import _counter, _Counters
 
 _SAMPLE_HOLD = "SampleHoldProcessor"
 _DROPOUT = "SignalDropoutProcessor"

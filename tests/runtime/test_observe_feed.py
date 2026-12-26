@@ -173,8 +173,8 @@ def test_every_state_observation_type_lowers_including_multi_robot_prefixes(proj
     """Guardrail: every numeric state obs-* type (including obs-qpos, obs-qvel, and multi-robot
     namePrefix/multi-owner bindings) must lower into ObservationProgram instead of silently
     falling back to per-step Python fill_observation or recompiling every step."""
-    from botlab._runtime._observe import ObservationRunner
     from botlab._runtime._observations import _OBSERVATION_READERS, ObservationProcessor
+    from botlab._runtime._observe import ObservationRunner
 
     # Only external/renderer/query/user-input readers are allowed outside ObservationProgram.
     external = {"obs-mujoco-query", "obs-user-input"}
@@ -184,7 +184,7 @@ def test_every_state_observation_type_lowers_including_multi_robot_prefixes(proj
         # Verify obs-qpos, obs-qvel, obs-dof-pos, obs-dof-vel, obs-constant, obs-actions
         # stay compiled even with multi-robot owners and non-empty namePrefix.
         bindings = []
-        for idx, (owner, prefix) in enumerate((("R1", ""), ("R2", "R2_"))):
+        for _idx, (owner, prefix) in enumerate((("R1", ""), ("R2", "R2_"))):
             for kind, data in (
                 ("obs-qpos", {"dim": 1}),
                 ("obs-qvel", {"dim": 1}),
