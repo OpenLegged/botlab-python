@@ -32,6 +32,8 @@ from ._processors._math import (
     ClampProcessor,
     ClockProcessor,
     MathProcessor,
+    PhaseClockProcessor,
+    SignalFilterProcessor,
     SignalMathProcessor,
     SpatialMathProcessor,
     VectorMathProcessor,
@@ -48,6 +50,7 @@ from ._processors._parts import (
     WhereProcessor,
 )
 from ._processors._pd import PDProcessor, _PDController
+from ._processors._signal_sampling import SampleHoldProcessor
 from ._processors._temporal import DelayProcessor, HistoryProcessor
 
 #: Switch for the compiled loop (tests turn it off to get the other paths).
@@ -395,8 +398,10 @@ def _lower_pd(k, t, p, inputs, dims, row):
         # The gains of a signal are kept where the substep view reads them.
         offsets.append(t.adopt([array], 0, array) if slot is None else t.adopt(gains, name, array))
     offsets += [-1 if slot is None else inputs[slot]() for slot in slots]
-    offsets.append(-1 if p._tau_ff is None else t.adopt(p, "_tau_ff", p._tau_ff))
-    offsets.append(-1 if p._tau_ff_input_slot is None else inputs[p._tau_ff_input_slot]())
+    tau_ff = getattr(p, "_tau_ff", None)
+    tau_ff_slot = getattr(p, "_tau_ff_input_slot", None)
+    offsets.append(-1 if tau_ff is None else t.adopt(p, "_tau_ff", tau_ff))
+    offsets.append(-1 if tau_ff_slot is None else inputs[tau_ff_slot]())
     row(k.PD, a=inputs[0](), b=inputs[1](), c=inputs[2](), n=n, ints=t.int_list(offsets),
         reals=t.real_list(gains._effort_min64, gains._effort_max64))
 
@@ -454,11 +459,30 @@ def _lower_rule_index(k, t, p, inputs, dims, row):
         ints=t.int_list([len(rules), *(token for rule in rules for token in (len(rule), *rule))]))
 
 
+def _lower_phase_clock(k, t, p, inputs, dims, row):
+    _need(dims == [1] and p._period_steps > 0)
+    row(k.PHASE_CLOCK, a=inputs[0](), n=2, reals=t.real_list([float(p._period_steps)]))
+
+
+def _lower_signal_filter(k, t, p, inputs, dims, row):
+    _need(p._kind == "ema" and dims == [p._input_dim] and p._input_dim > 0)
+    row(k.EMA_FILTER, a=inputs[0](), n=p._input_dim, reals=t.real_list([float(p._alpha)]),
+        state=t.keep_state(p, "_has_previous"))
+
+
+def _lower_sample_hold(k, t, p, inputs, dims, row):
+    _need(dims == [p._input_dim] and p._input_dim > 0 and p._every > 0)
+    row(k.SAMPLE_HOLD, a=inputs[0](), n=p._input_dim, ints=t.int_list([int(p._every)]),
+        state=t.keep_state(p, "_phase"))
+
+
 _LOWERINGS = {
     MathProcessor: _lower_scalar_math, VectorMathProcessor: _lower_vector_math,
     SignalMathProcessor: _lower_signal_math, SpatialMathProcessor: _lower_spatial,
     CompareProcessor: _lower_compare, LogicProcessor: _lower_logic, WhereProcessor: _lower_where,
     ModeSelectProcessor: _lower_mode_select, ClockProcessor: _lower_clock,
+    PhaseClockProcessor: _lower_phase_clock, SignalFilterProcessor: _lower_signal_filter,
+    SampleHoldProcessor: _lower_sample_hold,
     MotionSampleProcessor: _lower_motion, HistoryProcessor: _lower_history,
     DelayProcessor: _lower_delay, ClampProcessor: _lower_clamp, PDProcessor: _lower_pd,
     ReorderProcessor: _lower_reorder, MuxProcessor: _lower_mux, OneHotProcessor: _lower_one_hot,
@@ -726,6 +750,8 @@ class TapeUnit:
         """What is copied in at every run: ``_live`` in stretches of neighbouring places."""
         live = self._live
         self._lengths = [read[3] for read in live]
+        self._live_slots = tuple((read[0], read[1]) for read in live)
+        self._fed_checks = tuple((read[0], read[1], read[4]) for read in self._fed)
         self._copies = []
         begin = 0
         while begin < len(live):
@@ -795,16 +821,16 @@ class TapeUnit:
             self._look()
         if self._replaced:
             return False
-        for processor, slot, _offset, _length, view, _program in self._fed:
+        for processor, slot, view in self._fed_checks:
             if processor.output_buffers[slot] is not view:
                 # Something handed the processor another buffer without a fill (a replay driving
                 # the executor directly): the program no longer writes this place. Python runs
                 # the stretch from here; the next fill builds the program again around it.
                 return False
-        live = self._live
-        if live:
-            buffers = [processor.output_buffers[slot] for processor, slot, _offset, _length in live]
-            if list(map(len, buffers)) != self._lengths or not self._copy_in(buffers, self._copies):
+        live_slots = self._live_slots
+        if live_slots:
+            buffers = [processor.output_buffers[slot] for processor, slot in live_slots]
+            if [len(b) for b in buffers] != self._lengths or not self._copy_in(buffers, self._copies):
                 return False
         held = self._held
         if held:

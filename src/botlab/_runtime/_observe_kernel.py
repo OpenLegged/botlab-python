@@ -246,8 +246,9 @@ def run(code, ints, reals, qpos, qvel, action, values, quaternions, entry, actio
                     if not math.isfinite(qvel[i]):
                         return (SLICE_QVEL << 48) | (row << 24) | i
             if kind == ACTIONS:
-                for i in range(action_length):
-                    if not math.isfinite(action[i]):
+                slice_len = 0 if action_length == 0 else (vstart if vstart > 0 else action_length)
+                for i in range(slice_len):
+                    if not math.isfinite(action[start + i]):
                         return (SLICE_ACTION << 48) | (row << 24) | i
             if kind > ACTIONS:
                 # SDK root observations read a float32 quaternion and a float32 velocity before
@@ -287,7 +288,7 @@ def run(code, ints, reals, qpos, qvel, action, values, quaternions, entry, actio
                 elif kind == DOF_VEL or kind == BASE_ANG_VEL_BODY:
                     x = np.float32(qvel[vstart + index])
                 elif kind == ACTIONS:
-                    x = action[index] if index < action_length else np.float32(0.0)
+                    x = action[start + index] if index < slice_len else np.float32(0.0)
                 else:
                     x = values[scratch + index]
                 if defaults >= 0:

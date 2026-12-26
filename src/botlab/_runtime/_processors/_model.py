@@ -303,6 +303,7 @@ class ModelProcessor(InferenceObservable):
         self._binding = None
         self._use_policy_bank = False
         self._policy_runtimes = []
+        self._policy_by_mode = {}
         self._last_policy_mode = None
         self._pending_policy_reset_keys = set()
         # policy_bank(enabled=...): the scalar input slot that gates inference.
@@ -332,6 +333,7 @@ class ModelProcessor(InferenceObservable):
         self._step_count = 0
         self._use_policy_bank = isinstance(policies, (list, tuple)) and bool(policies)
         self._policy_runtimes = []
+        self._policy_by_mode = {}
         self._last_policy_mode = None
         self._pending_policy_reset_keys.clear()
         self._control_decimation = self._parse_control_decimation(config)
@@ -420,6 +422,7 @@ class ModelProcessor(InferenceObservable):
         self._constant_inputs = []
         self._recurrent_states = []
         self._policy_runtimes = []
+        self._policy_by_mode = {}
         self._pending_policy_reset_keys.clear()
 
     def _prepare_input(self, values):
@@ -558,6 +561,7 @@ class ModelProcessor(InferenceObservable):
         self._use_mode_gate = False
         self._active_modes = set()
         self._policy_runtimes = runtimes
+        self._policy_by_mode = {candidate.mode: candidate for candidate in runtimes}
         self.output_buffers[0] = np.zeros(output_dim, dtype=_FLOAT32_DTYPE)
 
     def _create_policy_stage(self, stage, label, policy, node_config):
@@ -924,37 +928,49 @@ class ModelProcessor(InferenceObservable):
 
     def _compute_policy_bank(self, inputs):
         if self._enabled_slot is not None:
-            enabled = np.asarray(inputs[self._enabled_slot]).ravel()[0] if (
-                self._enabled_slot < len(inputs) and inputs[self._enabled_slot] is not None
-            ) else None
-            if enabled is None:
+            raw_enabled = inputs[self._enabled_slot] if self._enabled_slot < len(inputs) else None
+            if raw_enabled is None:
                 raise ValueError(
                     f"[ModelProcessor] policy bank enabled input is missing for node "
                     f"{self._node_id}"
                 )
-            if float(enabled) <= 0:
+            if type(raw_enabled) is np.ndarray and raw_enabled.ndim == 1 and raw_enabled.size >= 1:
+                enabled_val = float(raw_enabled[0])
+            else:
+                enabled_val = float(np.asarray(raw_enabled).ravel()[0])
+            if enabled_val <= 0:
                 # Disabled: zeros out, the decimation counter back to its
                 # first step, no inference. Upstream features still compute.
                 self.output_buffers[0][:] = 0.0
                 self._step_count = 0
                 return
         mode_input = inputs[0] if inputs else None
-        if mode_input is None or np.size(mode_input) != 1:
+        if mode_input is None:
             raise ValueError(
                 f"[ModelProcessor] policy bank mode input is missing for node "
                 f"{self._node_id}"
             )
-        raw_mode = float(np.asarray(mode_input).ravel()[0])
+        if type(mode_input) is np.ndarray and mode_input.ndim == 1:
+            if mode_input.size != 1:
+                raise ValueError(
+                    f"[ModelProcessor] policy bank mode input is missing for node "
+                    f"{self._node_id}"
+                )
+            raw_mode = float(mode_input[0])
+        else:
+            if np.size(mode_input) != 1:
+                raise ValueError(
+                    f"[ModelProcessor] policy bank mode input is missing for node "
+                    f"{self._node_id}"
+                )
+            raw_mode = float(np.asarray(mode_input).ravel()[0])
         mode = math.trunc(raw_mode) if math.isfinite(raw_mode) else raw_mode
         mode_changed = mode != self._last_policy_mode
         if mode_changed:
             self._last_policy_mode = mode
             self.output_buffers[0][:] = 0.0
 
-        policy = next(
-            (candidate for candidate in self._policy_runtimes if candidate.mode == mode),
-            None,
-        )
+        policy = self._policy_by_mode.get(mode)
         if policy is None:
             self.output_buffers[0][:] = 0.0
             return

@@ -20,7 +20,7 @@ import numpy as np
 # Appended after the original instructions, so their numbers and ``run``'s signature stay stable.
 # Numba's cache locator stamps the hash of this whole source file, so adding or changing any
 # instruction, constant or inline helper here invalidates the cached machine code.
-DECIDE, GUARD, EMIT = range(20, 23)
+DECIDE, GUARD, EMIT, PHASE_CLOCK, EMA_FILTER, SAMPLE_HOLD = range(20, 26)
 
 #: Columns of an instruction row. ``INTS``, ``REALS`` and ``STATE`` are offsets into the tables.
 OP, MEMBER, OUT, A, B, C, N, INTS, REALS, STATE = range(10)
@@ -496,7 +496,7 @@ def nonfinite64(values):
 
 @numba.njit(
     "i8(i8[:,::1], i8, i8, i8[::1], f8[::1], f4[::1], f4[::1], i8[::1], f8, f8)",
-    cache=True, error_model="numpy",
+    cache=True, error_model="numpy", nogil=True,
 )
 def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index):
     """Run rows ``begin`` to ``end`` over the values ``v``. The first rejected row, or -1."""
@@ -681,6 +681,37 @@ def run(code, begin, end, ints, reals, table, v, state, frame_time, frame_index)
             if not _finite(v, a, n):
                 return row
             v[out] = reals[_rule(v, ints, i, reals, f, a)]
+        elif op == PHASE_CLOCK:
+            step = np.float64(v[a])
+            if not math.isfinite(step) or step < 0.0:
+                return row
+            angle = 2.0 * math.pi * step / reals[f]
+            v[out] = math.cos(angle)
+            v[out + 1] = math.sin(angle)
+        elif op == EMA_FILTER:
+            if not _finite(v, a, n):
+                return row
+            if state[s] == 0:
+                for k in range(n):
+                    v[out + k] = v[a + k]
+                state[s] = 1
+            else:
+                alpha = reals[f]
+                inv = 1.0 - alpha
+                for k in range(n):
+                    val = alpha * np.float64(v[a + k]) + inv * np.float64(v[out + k])
+                    if not math.isfinite(val):
+                        return row
+                    v[out + k] = val
+                if not _finite(v, out, n):
+                    return row
+        elif op == SAMPLE_HOLD:
+            if not _finite(v, a, n):
+                return row
+            if state[s] == 0:
+                for k in range(n):
+                    v[out + k] = v[a + k]
+            state[s] = (state[s] + 1) % ints[i]
         elif c == DOT:
             if not _dot(v, out, a, b, n, ints[i], ints[i + 1], ints[i + 2]):
                 return row

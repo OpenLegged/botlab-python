@@ -368,12 +368,16 @@ def _dim_bounded_end(node_data, start, source, label):
 
 
 def _raw_state_end(node_data, start, source, label):
-    indices = parse_number_list((node_data or {}).get("indices"), "indices")
-    if not indices:
-        return _dim_bounded_end(node_data, start, source, label)
-    if any(value < 0 or not _is_integer(value) for value in indices):
-        raise _error("mujocoObservations", "indices must be non-negative integers")
-    end = start + int(max(indices)) + 1
+    raw_indices = (node_data or {}).get("indices")
+    if isinstance(raw_indices, (list, tuple)) and raw_indices and all(type(v) is int and v >= 0 for v in raw_indices):
+        end = start + max(raw_indices) + 1
+    else:
+        indices = parse_number_list(raw_indices, "indices")
+        if not indices:
+            return _dim_bounded_end(node_data, start, source, label)
+        if any(value < 0 or not _is_integer(value) for value in indices):
+            raise _error("mujocoObservations", "indices must be non-negative integers")
+        end = start + int(max(indices)) + 1
     if source is not None:
         length = len(_flat(source, label))
         if end > length:

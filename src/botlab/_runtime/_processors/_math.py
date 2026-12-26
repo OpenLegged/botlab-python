@@ -805,7 +805,11 @@ class ClampProcessor:
 class SignalFilterProcessor:
     """Temporal signal filters: ema / moving_average / difference (proc-signal-filter)."""
 
+    _has_previous = None  # bound to _counter(0, flag=True) below for zero-copy tape state
+
     def __init__(self):
+        from ._temporal import _Counters
+
         self.output_buffers = [np.zeros(0, dtype=np.float32)]
         self._input_dim = 0
         self._kind = "ema"
@@ -817,6 +821,7 @@ class SignalFilterProcessor:
         self._sums = np.zeros(0, dtype=np.float64)
         self._cursor = 0
         self._sample_count = 0
+        self._counters = _Counters(1)
         self._has_previous = False
 
     def init(self, config, input_dims):
@@ -1080,6 +1085,10 @@ class PhaseClockProcessor:
     def reset(self):
         """Stateless by design: the phase derives from the step input each compute."""
 
+
+from ._temporal import _counter as _tape_counter  # noqa: E402
+
+SignalFilterProcessor._has_previous = _tape_counter(0, flag=True)
 
 REGISTRY = {
     "proc-math": MathProcessor,
