@@ -38,7 +38,6 @@ from ._errors import BotLabError
 from ._project import python_release_project_digest
 from ._release import (
     COMPILED_PLAN_ENTRY,
-    MAX_PROJECT_ARCHIVE_ENTRIES,
     MIME_BY_ROLE,
     WORKSPACE_ARCHIVE_FORMAT,
     WORKSPACE_ARCHIVE_MANIFEST,
@@ -46,7 +45,6 @@ from ._release import (
 )
 
 MAX_RELEASE_ZIP_BYTES = 200 * 1024 * 1024
-MAX_RELEASE_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 ASSETS_PREFIX = "assets/"
 
 SITE_RUNTIME_MANIFEST_FILE = "runtime-variants.json"
@@ -169,14 +167,13 @@ class _ZipReader:
     entry names, methods and declared sizes are fixed there, and decompression
     admits exactly the declared size."""
 
-    def __init__(self, data: bytes, label: str, *, max_entries: int | None = None):
+    def __init__(self, data: bytes, label: str):
         self.label = label
         try:
             self.archive = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, OSError) as error:
             raise BotLabError(f"{label} is not a valid ZIP archive: {error}") from error
         self.entries: dict[str, zipfile.ZipInfo] = {}
-        total_uncompressed = 0
         try:
             for info in self.archive.infolist():
                 name = info.filename
@@ -185,17 +182,12 @@ class _ZipReader:
                     raise BotLabError(f'{label} directory entry "{name}" carries content.')
                 if not _is_safe_site_path(name[:-1] if directory else name) or name in self.entries:
                     raise BotLabError(f'{label} contains an unsafe or duplicate entry "{name}".')
-                total_uncompressed += info.file_size
-                if total_uncompressed > MAX_RELEASE_UNCOMPRESSED_BYTES:
-                    raise BotLabError(f"{label} total uncompressed content exceeds the release limit.")
                 if info.flag_bits & 0x1:
                     raise BotLabError(f"{label} encrypted entries are unsupported.")
                 if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     raise BotLabError(f"{label} compression method {info.compress_type} is unsupported.")
                 if not directory:
                     self.entries[name] = info
-            if max_entries is not None and len(self.entries) > max_entries:
-                raise BotLabError(f"{label} has {len(self.entries)} entries; at most {max_entries} are accepted.")
         except BaseException:
             self.archive.close()
             raise
@@ -209,12 +201,10 @@ class _ZipReader:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def read(self, name: str, max_bytes: int) -> bytes:
+    def read(self, name: str) -> bytes:
         info = self.entries.get(name)
         if info is None:
             raise BotLabError(f'{self.label} entry "{name}" is missing.')
-        if info.file_size > max_bytes:
-            raise BotLabError(f'{self.label} entry "{name}" exceeds the {max_bytes}-byte limit.')
         try:
             with self.archive.open(info) as stream:
                 data = stream.read(info.file_size + 1)
@@ -225,7 +215,7 @@ class _ZipReader:
         return data
 
     def text(self, name: str) -> str:
-        return self.read(name, MAX_RELEASE_UNCOMPRESSED_BYTES).decode("utf-8")
+        return self.read(name).decode("utf-8")
 
 
 def _asset_of(item: Any, reader: _ZipReader, label: str) -> dict[str, str]:
@@ -272,14 +262,10 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
     label = "Project archive"
     if not 0 < len(package) <= MAX_RELEASE_ZIP_BYTES:
         raise BotLabError(f"Project archive must be between 1 and {MAX_RELEASE_ZIP_BYTES} bytes.")
-    with _ZipReader(package, label, max_entries=MAX_PROJECT_ARCHIVE_ENTRIES) as reader:
+    with _ZipReader(package, label) as reader:
         if WORKSPACE_ARCHIVE_MANIFEST not in reader.entries:
             raise BotLabError(f"{label} is missing {WORKSPACE_ARCHIVE_MANIFEST}.")
-        value = _parse_json(
-            reader.read(WORKSPACE_ARCHIVE_MANIFEST, MAX_RELEASE_UNCOMPRESSED_BYTES),
-            label,
-            WORKSPACE_ARCHIVE_MANIFEST,
-        )
+        value = _parse_json(reader.read(WORKSPACE_ARCHIVE_MANIFEST), label, WORKSPACE_ARCHIVE_MANIFEST)
         shown = value if _is_record(value) else {}
         if (
             shown.get("format") != WORKSPACE_ARCHIVE_FORMAT
@@ -337,9 +323,7 @@ def read_project_archive(package: bytes) -> dict[str, Any]:
                 "(`botlab build --site` attaches it for projects with a plan). Import the "
                 "archive into the BotLab editor to run it."
             )
-        attachment = _parse_json(
-            reader.read(COMPILED_PLAN_ENTRY, MAX_RELEASE_UNCOMPRESSED_BYTES), label, COMPILED_PLAN_ENTRY
-        )
+        attachment = _parse_json(reader.read(COMPILED_PLAN_ENTRY), label, COMPILED_PLAN_ENTRY)
         if not _is_record(attachment) or not _is_record(attachment.get("manifest")):
             raise BotLabError(f"{label} {COMPILED_PLAN_ENTRY} is missing or invalid.")
         controller = attachment.get("compiledController")

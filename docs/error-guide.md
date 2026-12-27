@@ -54,7 +54,7 @@ CLI 的错误全部是硬失败：缺什么、哪条契约破了、字段名是�
 |-----------|------|------|
 | `Failed to fetch release.zip` | 托管站点的静态服务器没起/被代理拦 | 托管 `botlab build --site` 产物的静态服务器要在跑；代理需放行 `/release.zip` |
 | `Invalid project package: project archive entry "botlab.project.json" is missing` | zip 根级没有工程清单：手工把源码压成 zip、把工程文件夹整个压进 zip（清单在下一层目录），或不是项目包的 zip | 用编辑器「下载发布包」或 `botlab build` 重新出包，不要手工拼 zip |
-| `Invalid Python release package: package size must be between` / `ZIP central directory` / `duplicate archive entry` / `total uncompressed content exceeds` | 包为空、超过 200 MB，或 zip 本身坏（被截断、条目重名、加密、ZIP64） | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
+| `Invalid Python release package: package size must be between` / `ZIP central directory` / `duplicate archive entry` | 包为空、超过 200 MB，或 zip 本身坏（被截断、条目重名、加密、ZIP64） | 重新 `botlab build`；检查代理是否改写字节（gzip 透明解压等） |
 | `Invalid Python release package: it carries no compiled plan` | 页面拿到的 `release.zip` 里没有 `compiled.json`：工程是逐帧 Python（`action(modify=…)` / `compute()` 节点 / 自定义 `Controller.step()`），或者把纯项目包（`botlab build` 的产物）当成了 `release.zip`；embed 里没有 Python | 这种包只能导入编辑器运行；要 embed 就把控制器改写成 Signal 表达式，再用 `botlab build --site` 出站点 |
 | `Compiled App does not match the project files` / `compiled controllers require the standard main.py entrypoint` | `compiled.json` 不是从包里的源码编译的，或 `main.py` 不是标准入口 | 重新 `botlab build --site`，不要手工拼包；`main.py` 用标准四行 |
 | `Unsupported or invalid BotLab project archive` / `Unsupported BotLab project runtime` | 包的格式 / 版本不对：不是 `botlab-project` version 1（编辑器「保存项目」「发布」与 `botlab build` 写的唯一格式；旧版 `botlab-python` 自己写的 v2 已删） | 两端同批升级后重新出包；旧版 `botlab-python` 产出的包读不了 |
