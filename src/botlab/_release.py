@@ -52,8 +52,6 @@ from ._project import (
 PROJECT_ARCHIVE_ENTRY = "project.botlab.zip"
 # ``release.zip`` 的根条目：派生产物，不是源码。项目包不带它；工程目录 walker 在根级跳过它。
 COMPILED_PLAN_ENTRY = "compiled.json"
-# 归档条目数上限，与 BotLab inspectPythonReleaseArchive 一致（整份 zip，compiled.json 也算一条）。
-MAX_PROJECT_ARCHIVE_ENTRIES = 1024
 
 WORKSPACE_ARCHIVE_FORMAT = "botlab-project"
 WORKSPACE_ARCHIVE_VERSION = 1
@@ -283,11 +281,6 @@ def _workspace_archive(
         (path, project.files[path].encode("utf-8"), zipfile.ZIP_DEFLATED) for path in sorted(project.files)
     )
     entries.extend((path, data, zipfile.ZIP_DEFLATED) for path, data in sorted(assets.items()))
-    if len(entries) > MAX_PROJECT_ARCHIVE_ENTRIES:
-        raise BotLabError(
-            f"Project archive has {len(entries)} entries; the editor accepts at most "
-            f"{MAX_PROJECT_ARCHIVE_ENTRIES}. Remove unused files from the project."
-        )
     return _write_zip(entries), listed
 
 

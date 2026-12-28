@@ -1,8 +1,7 @@
 """Project archive (project.botlab.zip) rules beyond the round-trip in
 test_project.py: determinism, the botlab-project v1 manifest the editor
-writes, the assets/ contract of the archive, the site's release.zip (the
-archive plus its compiled.json), and the limits the editor enforces on the
-archives it imports."""
+writes, the assets/ contract of the archive, and the site's release.zip (the
+archive plus its compiled.json)."""
 
 from __future__ import annotations
 
@@ -18,7 +17,6 @@ from botlab._host import BotLabError
 from botlab._project import load_project, python_release_project_digest
 from botlab._release import (
     COMPILED_PLAN_ENTRY,
-    MAX_PROJECT_ARCHIVE_ENTRIES,
     WORKSPACE_ARCHIVE_MANIFEST,
     create_project_archive,
     create_release_zip,
@@ -294,27 +292,56 @@ def test_declared_file_removed_after_load_is_an_error(project_dir: Path):
         create_project_archive(project)
 
 
-def test_archive_entry_limit(project_dir: Path):
+def test_project_and_release_archives_accept_more_than_1024_entries(project_dir: Path):
     project = load_project(project_dir)
-    filler = {f"helpers/m{index:04d}.py": "" for index in range(MAX_PROJECT_ARCHIVE_ENTRIES)}
+    filler = {f"helpers/m{index:04d}.py": "" for index in range(1024)}
     files = {**project.files, **filler}
     inflated = replace(
         project, files=files, project_digest=python_release_project_digest(project.manifest, files)
     )
-    with pytest.raises(BotLabError, match=f"entries; the editor accepts at most {MAX_PROJECT_ARCHIVE_ENTRIES}"):
-        create_project_archive(inflated)
+    assert set(filler) <= set(_names(create_project_archive(inflated)))
+    release = create_release_zip(inflated)
+    controller = read_project_archive(release)["config"]["project"]["compiledController"]
+    assert controller["projectDigest"] == inflated.project_digest
 
 
-def test_release_zip_counts_compiled_json_toward_the_entry_limit(project_dir: Path):
-    """The editor's entry limit applies to the whole zip, compiled.json included."""
-    project = load_project(project_dir)
-    headroom = MAX_PROJECT_ARCHIVE_ENTRIES - (1 + len(project.files) + len(project.asset_paths))
-    filler = {f"helpers/m{index:04d}.py": "" for index in range(headroom)}
-    files = {**project.files, **filler}
-    inflated = replace(
-        project, files=files, project_digest=python_release_project_digest(project.manifest, files)
-    )
-    # The package sits exactly at the limit; its plan pushes the release over.
-    assert len(_names(create_project_archive(inflated))) == MAX_PROJECT_ARCHIVE_ENTRIES
-    with pytest.raises(BotLabError, match=f"entries; the editor accepts at most {MAX_PROJECT_ARCHIVE_ENTRIES}"):
-        create_release_zip(inflated)
+def test_release_accepts_over_512_mib_of_uncompressed_assets(project_dir: Path, monkeypatch):
+    release = create_release_zip(load_project(project_dir))
+    infolist = zipfile.ZipFile.infolist
+
+    def large_assets(archive):
+        # The site reads asset metadata only. Model two 300 MiB assets without allocating them.
+        entries = infolist(archive)
+        for info in entries:
+            if info.filename.startswith("assets/"):
+                info.file_size = 300 * 1024 * 1024
+        return entries
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", large_assets)
+    assert len(read_project_archive(release)["config"]["assets"]) == 2
+
+
+def test_site_rejects_inflated_manifest_before_open(project_dir, monkeypatch):
+    release = create_release_zip(load_project(project_dir))
+    original = zipfile.ZipFile.infolist
+
+    def inflated(archive):
+        entries = original(archive)
+        next(item for item in entries if item.filename == WORKSPACE_ARCHIVE_MANIFEST).file_size = 2**32
+        return entries
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", inflated)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *_: pytest.fail("opened oversized entry"))
+    with pytest.raises(BotLabError, match="text and JSON exceed"):
+        read_project_archive(release)
+
+
+def test_site_bounds_cumulative_text_without_counting_assets(project_dir, monkeypatch):
+    release = create_release_zip(load_project(project_dir))
+    with zipfile.ZipFile(io.BytesIO(release)) as archive:
+        sizes = [info.file_size for info in archive.infolist() if not info.filename.startswith("assets/")]
+    monkeypatch.setattr("botlab._site.MAX_SITE_TEXT_BYTES", sum(sizes))
+    read_project_archive(release)
+    monkeypatch.setattr("botlab._site.MAX_SITE_TEXT_BYTES", sum(sizes) - 1)
+    with pytest.raises(BotLabError, match="text and JSON exceed"):
+        read_project_archive(release)
