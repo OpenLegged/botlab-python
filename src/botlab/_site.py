@@ -45,6 +45,8 @@ from ._release import (
 )
 
 MAX_RELEASE_ZIP_BYTES = 200 * 1024 * 1024
+# Only source text and JSON are materialized. Binary assets remain compressed.
+MAX_SITE_TEXT_BYTES = 64 * 1024 * 1024
 ASSETS_PREFIX = "assets/"
 
 SITE_RUNTIME_MANIFEST_FILE = "runtime-variants.json"
@@ -169,6 +171,7 @@ class _ZipReader:
 
     def __init__(self, data: bytes, label: str):
         self.label = label
+        self.remaining_text_bytes = MAX_SITE_TEXT_BYTES
         try:
             self.archive = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, OSError) as error:
@@ -205,6 +208,9 @@ class _ZipReader:
         info = self.entries.get(name)
         if info is None:
             raise BotLabError(f'{self.label} entry "{name}" is missing.')
+        if info.file_size > self.remaining_text_bytes:
+            raise BotLabError(f'{self.label} text and JSON exceed {MAX_SITE_TEXT_BYTES} bytes at "{name}".')
+        self.remaining_text_bytes -= info.file_size
         try:
             with self.archive.open(info) as stream:
                 data = stream.read(info.file_size + 1)

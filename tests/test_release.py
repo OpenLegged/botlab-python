@@ -319,3 +319,29 @@ def test_release_accepts_over_512_mib_of_uncompressed_assets(project_dir: Path, 
 
     monkeypatch.setattr(zipfile.ZipFile, "infolist", large_assets)
     assert len(read_project_archive(release)["config"]["assets"]) == 2
+
+
+def test_site_rejects_inflated_manifest_before_open(project_dir, monkeypatch):
+    release = create_release_zip(load_project(project_dir))
+    original = zipfile.ZipFile.infolist
+
+    def inflated(archive):
+        entries = original(archive)
+        next(item for item in entries if item.filename == WORKSPACE_ARCHIVE_MANIFEST).file_size = 2**32
+        return entries
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", inflated)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *_: pytest.fail("opened oversized entry"))
+    with pytest.raises(BotLabError, match="text and JSON exceed"):
+        read_project_archive(release)
+
+
+def test_site_bounds_cumulative_text_without_counting_assets(project_dir, monkeypatch):
+    release = create_release_zip(load_project(project_dir))
+    with zipfile.ZipFile(io.BytesIO(release)) as archive:
+        sizes = [info.file_size for info in archive.infolist() if not info.filename.startswith("assets/")]
+    monkeypatch.setattr("botlab._site.MAX_SITE_TEXT_BYTES", sum(sizes))
+    read_project_archive(release)
+    monkeypatch.setattr("botlab._site.MAX_SITE_TEXT_BYTES", sum(sizes) - 1)
+    with pytest.raises(BotLabError, match="text and JSON exceed"):
+        read_project_archive(release)
