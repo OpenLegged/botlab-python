@@ -19,6 +19,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
+from threading import Lock
 from types import MappingProxyType
 
 from .._compat import zip
@@ -40,6 +41,7 @@ from ._physics_ctrl import (
     sensor_snapshot,
     single_pd_payload,
 )
+from ._predictions import PredictionSlot
 from ._processors._model import InferenceObservable, ModelProcessor
 
 _DISPLAY_POLL_SECONDS = 0.005
@@ -173,15 +175,25 @@ class PooledModelRuntime(InferenceObservable):
         #: ``(session, dims)`` -> the session's binding for that shape: a model asked for the
         #: same shape again runs on the buffers it bound the first time.
         self._bound = {}
+        self._binding_lock = Lock()
 
     async def predict(self, resource_id, values):
         import botlab_host
+
+        return self.publish(self.infer(resource_id, botlab_host.resourceSource(resource_id), values))
+
+    def infer(self, resource_id, source, values):
+        # The same model can be used via both predict and submit. Protect
+        # writes to the cached input and reads of the output as well as run().
+        with self._binding_lock:
+            return self._infer(resource_id, source, values)
+
+    def _infer(self, resource_id, source, values):
         import numpy as np
 
         from ._checks import checker
         from ._processors._model import input_tensor_dims_from_metadata
 
-        source = botlab_host.resourceSource(resource_id)
         path = (
             self._path_resolver(source)
             if self._path_resolver is not None
@@ -222,8 +234,6 @@ class PooledModelRuntime(InferenceObservable):
         started = time.perf_counter_ns() if (timings or observers) else None
         bound.run()
         elapsed = time.perf_counter_ns() - started if started is not None else 0
-        for listen in timings:
-            listen(None, resource_id, elapsed)
         for (name, value, flat), check in zip(tensors, checks):
             bad = check(flat if flat is not None else value)
             if bad >= 0:
@@ -231,14 +241,22 @@ class PooledModelRuntime(InferenceObservable):
                     f'[Model.predict] resource "{resource_id}" output "{name}" is not '
                     f"finite at index {bad}"
                 )
+        record = None
         if observers:
             # Copies: an observer may keep the arrays, and the buffers are written again.
-            self._notify_inference(
-                None, resource_id, {primary.name: buffer.copy()},
-                {name: value.copy() for name, value, _flat in tensors},
-                elapsed,
-            )
-        return np.asarray(tensors[0][1], dtype=np.float32).ravel().tolist()
+            record = ({primary.name: buffer.copy()}, {name: value.copy() for name, value, _flat in tensors})
+        result = np.asarray(tensors[0][1], dtype=np.float32).ravel().tolist()
+        return resource_id, result, elapsed, record
+
+    def publish(self, prediction):
+        # Only the control thread may update the current step's telemetry or
+        # call project observers. Cancelled and reset jobs never reach here.
+        resource_id, result, elapsed, record = prediction
+        for listen in self.inference_timings:
+            listen(None, resource_id, elapsed)
+        if record is not None:
+            self._notify_inference(None, resource_id, *record, elapsed)
+        return result
 
 
 def _marks_filled(method, binding):
@@ -275,6 +293,7 @@ class LocalRuntimeSession:
         self.steps_completed = 0
         self._current_step = None
         self._models = models
+        self._predictions = PredictionSlot()
         # Inference observers of this session (``add_inference_observer``): told
         # about every ONNX run of the model pool and of each registered
         # model-onnx node. The step timing that ``compute_control`` reports is
@@ -498,6 +517,7 @@ class LocalRuntimeSession:
         if self._closed:
             return
         self._closed = True
+        self._predictions.close()
         errors = []
         if self._command_node_ids:
             from ._command_input import release_command_node
@@ -1435,6 +1455,44 @@ class LocalRuntimeSession:
             )
         return await self._models.predict(resource_id, inputs)
 
+    def _require_prediction_step(self):
+        if self._closed or not self._custom_step_active:
+            raise RuntimeError("[botlab] Background inference requires an active Controller.step")
+
+    def submitModel(self, resource_id, inputs):
+        import botlab_host
+
+        self._require_prediction_step()
+        if self._models is None:
+            raise RuntimeError("[botlab] Model.submit requires a model runtime")
+        if not isinstance(resource_id, str) or not resource_id.strip():
+            raise ValueError("[botlab] Model.submit requires a non-empty model id")
+        source = botlab_host.project_state().resource(resource_id, "model")["source"]
+        models = self._models
+
+        def infer(snapshot):
+            if isinstance(models, PooledModelRuntime):
+                return models.infer(resource_id, source, snapshot)
+            return asyncio.run(models.predict(resource_id, snapshot))
+
+        return self._predictions.submit(infer, inputs)
+
+    def _publish_prediction(self, result):
+        if result is not None and isinstance(self._models, PooledModelRuntime):
+            return self._models.publish(result)
+        return result
+
+    def pollPrediction(self, key):
+        self._require_prediction_step()
+        return self._publish_prediction(self._predictions.poll(key))
+
+    async def waitPrediction(self, key):
+        self._require_prediction_step()
+        return self._publish_prediction(await self._predictions.wait(key))
+
+    def cancelPrediction(self, key):
+        self._predictions.cancel(key)
+
     def readMujoco(self, robot_id, query, target=None, start=None, length=None):
         return self._physics.read_mujoco(robot_id, query, target, start, length)
 
@@ -1523,6 +1581,7 @@ class LocalRuntimeSession:
     def _apply_reset(self, reason, spec):
         """Reset the physics for a request that was already announced and
         recorded: a plan step replays a deferred request through here."""
+        self._predictions.reset()
         result = self._physics.request_reset(reason, spec)
         # Every simulation reset puts the cameras back where they started, the
         # way the browser's reset does for all of its camera renderers: the
@@ -2107,6 +2166,7 @@ class LocalRuntimeSession:
         from ._command_input import reset_input_state
         from ._observations import clear_pose_velocity_states, reset_camera_observation_state
 
+        self._predictions.reset()
         self._pending_plan_reset = None
         self._plan_step_offset = 0
         self._completed_steps = 0
@@ -2201,6 +2261,14 @@ class LocalRuntimeSession:
         return getattr(self._physics, "data", None)
 
     def _evaluate(self, inputs):
+        """A failed step must not leave a pending result for the next one."""
+        try:
+            return self._evaluate_step(inputs)
+        except BaseException:
+            self._predictions.reset()
+            raise
+
+    def _evaluate_step(self, inputs):
         """Run the controller once against a snapshot; rebuild once on reset."""
         plans = self.compiled_plans()
         if not plans and not self.has_custom_controller:
@@ -2237,6 +2305,7 @@ class LocalRuntimeSession:
             self._pending_plan_reset = None
             if attempt:
                 raise RuntimeError("[botlab] controller requested reset again on its first reset frame")
+            self._predictions.reset()
             start_time = inputs.reset(reason, spec)
             clear_pose_velocity_states()
             reset_input_state()

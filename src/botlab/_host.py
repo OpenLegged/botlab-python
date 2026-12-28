@@ -1518,6 +1518,22 @@ predictModel = _runtime_only(
     "predictModel",
     "Model.predict() requires the live ONNX runtime; the offline packager never infers.",
 )
+submitModel = _runtime_only(
+    "submitModel",
+    "Model.submit() requires the live ONNX runtime; the offline packager never infers.",
+)
+pollPrediction = _runtime_only(
+    "pollPrediction",
+    "InferenceJob.poll() requires the live ONNX runtime.",
+)
+waitPrediction = _runtime_only(
+    "waitPrediction",
+    "InferenceJob.wait() requires the live ONNX runtime.",
+)
+cancelPrediction = _runtime_only(
+    "cancelPrediction",
+    "InferenceJob.cancel() requires the live ONNX runtime.",
+)
 readMujoco = _runtime_only(
     "readMujoco",
     "Robot mujoco queries require the live simulation runtime; the offline packager never steps.",

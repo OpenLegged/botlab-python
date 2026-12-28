@@ -3,6 +3,7 @@ import array
 
 import botlab_host
 
+from ._async_inference import _submit_model
 from ._declaration import (
     _ResourceValues,
     _declare_resource,
@@ -82,6 +83,10 @@ class Model:
         handle = cls.__new__(cls)
         handle.id = resource_id
         return handle
+
+    def submit(self, values):
+        """Snapshot the input and return an InferenceJob usable across control steps."""
+        return _submit_model(self.id, values)
 
     async def predict(self, values):
         # The browser host returns the inference output as a Float32Array, which
