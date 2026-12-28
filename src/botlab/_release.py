@@ -329,7 +329,10 @@ def _package(project: LoadedProject, *, plan: tuple[dict, bytes] | None, compile
     # project archive catches the same faults as its release.zip.
     archive, listed = _workspace_archive(project, compiled_bytes=plan[1] if compiled_json else None)
     _validate_onnx_assets(listed, None if plan is None else plan[0])
-    if not 0 < len(archive) <= MAX_PYTHON_RELEASE_PACKAGE_BYTES:
+    if not archive:
+        raise BotLabError("Cannot create project archive: archive is empty.")
+    # Only the site's release.zip carries compiled.json and must fit the embed reader's limit.
+    if compiled_json and len(archive) > MAX_PYTHON_RELEASE_PACKAGE_BYTES:
         raise BotLabError(
             f"Cannot create project archive: archive is {len(archive)} bytes, "
             f"outside the 1..{MAX_PYTHON_RELEASE_PACKAGE_BYTES}-byte range."

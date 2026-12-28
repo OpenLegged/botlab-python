@@ -91,6 +91,18 @@ def test_build_rejects_missing_output_directory(project_dir):
     assert main(["build", str(project_dir), "--out", str(target)]) == 2
 
 
+def test_only_site_build_enforces_the_release_size_limit(project_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("botlab._release.MAX_PYTHON_RELEASE_PACKAGE_BYTES", 1)
+    assert main(["build", str(project_dir)]) == 0
+    assert (project_dir / "project.botlab.zip").stat().st_size > 1
+    assert main(["validate", str(project_dir)]) == 0
+
+    site = tmp_path / "site"
+    assert main(["build", str(project_dir), "--site", str(site)]) == 2
+    assert "outside the 1..1-byte range" in capsys.readouterr().err
+    assert not site.exists()
+
+
 def test_validate_reports_archive_size(project_dir, capsys):
     assert main(["validate", str(project_dir)]) == 0
     assert "project archive would be" in capsys.readouterr().out
