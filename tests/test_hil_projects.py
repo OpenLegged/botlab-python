@@ -88,6 +88,25 @@ def load(state, owner, value):
                                   "build_id": value["manifest"]["build_id"]})
 
 
+def test_controller_manifest_kind_is_accepted():
+    """The web page deploys controller/omo manifests; the store validates them too."""
+    manifest = {
+        "schema": 1, "project": {"id": "project-one", "name": "Example"},
+        "execution_kind": "controller", "backend": "omo",
+        "project_digest": hashlib.sha256(b"controller").hexdigest(),
+        "control_hz": 50, "physics_hz": 200,
+        "resources": [{
+            "kind": "archive", "id": "project", "config": {"files": 1},
+            "sha256": hashlib.sha256(b"archive").hexdigest(), "size": 7,
+            "path": "blobs/" + hashlib.sha256(b"archive").hexdigest(),
+        }],
+    }
+    manifest["build_id"] = build_digest(manifest)
+    assert validate_artifact({"manifest": manifest, "files": {
+        manifest["resources"][0]["path"]: base64.b64encode(b"archive").decode(),
+    }})[0]["execution_kind"] == "controller"
+
+
 def test_persistent_multiple_projects_and_idempotent_deployment(state):
     owner = object()
     first, second = artifact(), artifact("second", "Example")

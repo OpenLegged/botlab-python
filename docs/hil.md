@@ -396,10 +396,9 @@ On-device `onnxruntime` inference uses `CPUExecutionProvider` with
 
 The standalone ONNX Runtime backend uses sequential CPU execution, full graph
 optimization and preallocated I/O binding for static positive FP32 shapes.
-Use `--ort-threads N` (1–64, default 2) to set intra-op threads. Thread spinning
-is off by default. Use `--ort-spinning` to enable it. Both options work with
-`botlab-agent`, `botlab-agent connect` and `botlab-agent install`. The hello
-response reports the backend settings.
+`BOTLAB_ORT_THREADS` (1–64, default 2) sets intra-op threads and
+`BOTLAB_ORT_CPU_OPT=1` enables the CPU tuning options. The hello response
+reports the backend settings.
 
 For benchmark runs, set `BOTLAB_HIL_TIMING=1` before starting the standalone
 Agent to collect stage timings. On the standalone gateway set that variable
@@ -409,19 +408,20 @@ frame size and timestamps as JSON Lines. Both are disabled by default. See
 
 The generic Linux adapter can be reused across compatible boards. A new
 accelerator requires a compatible build/conversion path and execution backend,
-not just another IP address. The existing direct-agent backend interface is:
+not just another IP address. The `botlab.inference` backend contract is:
 
 ```python
-describe()  # {backend, provider, dtypes, ...}
-load(path)  # (handle, input_ports, output_ports)
-infer(handle, inputs)  # named wire tensors
-close(handle)
+describe()  # {backend, provider, dtypes, formats, ...}
+open(model: ModelSource, options=None)  # -> InferenceSession
+# InferenceSession: get_inputs() / get_outputs() / bind(shapes) -> BoundInference / close()
 ```
 
-Factories can be supplied to a manually installed Agent as
-`--backend vendor_module:create_backend`. Automatic provisioning and the current
-persistent deployment format only support `onnxruntime`; custom accelerator
-build/dependency plugins are not implemented by that extension point alone.
+Any installed package registering a factory under the `botlab.inference.backends`
+entry-point group is used when `BOTLAB_BACKEND` (or the process prefix's
+`{PREFIX}_BACKEND`) names it; a `module:factory` import spec works there too.
+A named backend that is missing or fails to open is a hard error; nothing falls
+back to CPU. Without a name, `onnxruntime` is used with the provider policy
+described above.
 
 ### Compatibility with direct TCP targets
 
@@ -458,7 +458,7 @@ botlab-hil-gateway --host 127.0.0.1 --port 50060 --print-token
 # after link loss:
 BOTLAB_HIL_TOKEN=<token> botlab-agent connect \
   --gateway ws://127.0.0.1:50060 --device rdk-x5-desk \
-  --backend onnxruntime --root ~/botlab
+  --root ~/botlab
 
 # On the user's computer, keep this SSH tunnel running in a separate terminal:
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \

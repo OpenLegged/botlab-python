@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import types
 from pathlib import Path
 from typing import Any
@@ -498,6 +499,68 @@ def test_router_default_backend_applies_without_per_model_bindings(monkeypatch, 
     assert session.info["backend"] == "default-npu"
     assert len(plugin.opened) == 1
     pool.clear()
+
+
+# -- 5b. {prefix}_BACKEND and ORT auto provider --------------------------------
+
+
+def test_ort_backend_auto_prefers_installed_accelerator_and_keeps_cpu_last(monkeypatch):
+    ort = pytest.importorskip("onnxruntime")
+    recorded = {}
+
+    class RecordingSession:
+        def __init__(self, *args, **kwargs):
+            recorded["providers"] = kwargs.get("providers")
+            recorded["bytes"] = args[0]
+
+        def get_inputs(self):
+            return []
+
+        def get_outputs(self):
+            return []
+
+        def get_providers(self):
+            return ["CustomAccelExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setattr(
+        ort, "get_available_providers",
+        lambda: ["CPUExecutionProvider", "CustomAccelExecutionProvider"],
+    )
+    monkeypatch.setattr(ort, "InferenceSession", RecordingSession)
+    backend = OnnxRuntimeBackend()
+    session = backend.open(ModelSource.from_bytes("m", MODEL_BYTES))
+    assert recorded["providers"] == ["CustomAccelExecutionProvider", "CPUExecutionProvider"]
+    assert session.info["provider"] == "CustomAccelExecutionProvider"
+
+
+def test_configured_backend_env_opens_models_on_the_named_plugin(monkeypatch, tmp_path):
+    model_file = tmp_path / "policy.onnx"
+    model_file.write_bytes(MODEL_BYTES)
+    plugin = FakeAcceleratorBackend(name="acme-npu", scale=5.0)
+    monkeypatch.setattr(_inference, "_policy", _inference.policy())
+    monkeypatch.setenv("BOTLAB_BACKEND", "tests.test_inference_backends:_configured_plugin_factory")
+
+    def factory(**options):
+        return plugin
+
+    monkeypatch.setattr(sys.modules[__name__], "_configured_plugin_factory", factory, raising=False)
+    pool = OnnxSessionPool(available_providers=["CPUExecutionProvider"])
+    session = pool.get("res-env", str(model_file))
+    assert session.info["backend"] == "acme-npu"
+    assert len(plugin.opened) == 1
+    assert plugin.opened[0][0].onnx_sha256 == MODEL_SHA
+    pool.clear()
+    assert session.closed is True
+
+
+def test_unknown_configured_backend_hard_fails(monkeypatch, tmp_path):
+    model_file = tmp_path / "policy.onnx"
+    model_file.write_bytes(MODEL_BYTES)
+    monkeypatch.setattr(_inference, "_policy", _inference.policy())
+    monkeypatch.setenv("BOTLAB_BACKEND", "no-such-backend")
+    pool = OnnxSessionPool(available_providers=["CPUExecutionProvider"])
+    with pytest.raises(RuntimeError, match="no-such-backend"):
+        pool.get("res-missing", str(model_file))
 
 
 # -- 6. Strict vendor neutrality guard ----------------------------------------

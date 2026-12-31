@@ -41,6 +41,19 @@ class ExecutionProviderSelectionTest(unittest.TestCase):
         self.assertEqual(providers, ["CPUExecutionProvider"])
         self.assertIsNone(warning)
 
+    def test_installed_accelerator_ep_is_preferred_over_cpu(self):
+        providers, warning = _deps.select_execution_providers(
+            ["CPUExecutionProvider", "OpenVINOExecutionProvider"]
+        )
+        self.assertEqual(providers, ["OpenVINOExecutionProvider", "CPUExecutionProvider"])
+        self.assertIsNone(warning)
+
+    def test_remote_azure_provider_is_not_a_local_accelerator(self):
+        providers, _ = _deps.select_execution_providers(
+            ["AzureExecutionProvider", "CPUExecutionProvider"]
+        )
+        self.assertEqual(providers, ["CPUExecutionProvider"])
+
     def test_missing_cuda_when_gpu_requested_warns_and_falls_back(self):
         providers, warning = _deps.select_execution_providers(
             ["CPUExecutionProvider"],
