@@ -94,3 +94,18 @@ def controller_inference_info(*, available=None, selections=None):
                 f"{', '.join(missing_fallbacks)}. Installed providers: {', '.join(available)}"
             )
     return info
+
+
+def configured_backend():
+    """The inference backend named by ``{prefix}_BACKEND``, or None for the ORT policy.
+
+    A name is an installed ``botlab.inference.backends`` entry point or a
+    ``module:factory`` import spec. ``auto`` and an unset variable leave the
+    built-in ORT policy in charge; a named backend that cannot load raises.
+    """
+    name = os.environ.get(f"{_policy.prefix}_BACKEND")
+    if name is None or not name.strip() or name.strip() == "auto":
+        return None
+    from ._inference_backends import create_inference_backend
+
+    return create_inference_backend(name.strip())

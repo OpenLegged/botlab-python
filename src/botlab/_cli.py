@@ -510,7 +510,6 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--iterations", type=int, default=200, help="bench inference iterations")
     target.add_argument("--budget-ms", type=float, default=20.0,
                         help="wall-clock budget per inference (control_hz=50 → 20)")
-    target.add_argument("--backend", default="onnxruntime")
     target.add_argument("--ssh-host")
     target.add_argument("--user")
     target.add_argument("--ssh-port", type=int, default=22)

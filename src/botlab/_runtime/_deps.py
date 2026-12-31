@@ -27,6 +27,22 @@ def describe_missing(missing):
     return f"local simulation needs {names}, which are not installed. {RUNTIME_INSTALL_HINT}"
 
 
+def auto_execution_providers(available):
+    """Installed accelerator EPs in ORT's order, then CPU as the last resort.
+
+    ORT lists CPU first when only CPU is installed; any other installed local EP
+    (a vendor wheel's) is an accelerator and is tried before CPU. The remote
+    Azure provider is not a local accelerator. CPU stays last so operators a
+    vendor EP cannot run fall back per node.
+    """
+    providers = [
+        ep for ep in available
+        if ep not in ("CPUExecutionProvider", "AzureExecutionProvider")
+    ]
+    providers.append("CPUExecutionProvider")
+    return providers
+
+
 def select_execution_providers(available, requested="auto"):
     """Pick onnxruntime execution providers, preferring CUDA when present.
 
@@ -34,14 +50,7 @@ def select_execution_providers(available, requested="auto"):
     asked for CUDA and it is unavailable, in which case the fallback to CPU
     is reported so it can be surfaced, not swallowed.
     """
-    providers = []
-    if "CUDAExecutionProvider" in available:
-        providers.append("CUDAExecutionProvider")
-    if "CPUExecutionProvider" in available:
-        providers.append("CPUExecutionProvider")
-    else:
-        providers.append("CPUExecutionProvider")
-
+    providers = auto_execution_providers(available)
     warning = None
     if requested == "cuda" and "CUDAExecutionProvider" not in providers:
         warning = (

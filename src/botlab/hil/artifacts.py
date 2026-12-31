@@ -320,8 +320,8 @@ def validate_manifest(value):
         raise HilError("Invalid deployment manifest")
     if value["schema"] != 1 or type(value["schema"]) is not int:
         raise HilError("Unsupported deployment schema")
-    if value["execution_kind"] != "model-service":
-        raise HilError("This deployment format supports model-service only")
+    if value["execution_kind"] not in ("model-service", "controller"):
+        raise HilError("This deployment format supports model-service and controller deployments")
     if not isinstance(value["backend"], str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,200}", value["backend"]):
         raise HilError("Invalid deployment backend name")
     _digest(value["project_digest"])

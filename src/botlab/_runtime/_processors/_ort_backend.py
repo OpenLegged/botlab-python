@@ -11,6 +11,7 @@ import platform
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .. import _deps
 from .._inference_backends import (
     BoundInference,
     ModelSource,
@@ -212,15 +213,11 @@ class OnnxRuntimeBackend:
         else:
             if fallback_providers:
                 raise ValueError("fallback_providers requires an explicit primary provider")
-            selected_auto = (
-                "CPUExecutionProvider"
-                if "CPUExecutionProvider" in available
-                else (available[0] if available else "CPUExecutionProvider")
-            )
+            auto_providers = _deps.auto_execution_providers(available)
             providers = (
-                [(selected_auto, dict(provider_options))]
+                [(auto_providers[0], dict(provider_options)), *auto_providers[1:]]
                 if provider_options
-                else [selected_auto]
+                else auto_providers
             )
 
         sess_options = ort.SessionOptions()

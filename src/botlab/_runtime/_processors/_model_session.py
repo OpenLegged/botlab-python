@@ -171,6 +171,8 @@ class OnnxSessionPool:
             session = None
             if self._session_factory is None and policy().open_selected is not None:
                 session = policy().open_selected(model_bytes, selections)
+            if session is None and self._session_factory is None:
+                session = self._configured_backend_session(resource_id, model_bytes)
             if session is None:
                 session = self._ort_session(resource_id, model_bytes, provider, available, config)
         except Exception as error:
@@ -182,6 +184,16 @@ class OnnxSessionPool:
         if self._session_factory is None and policy().open_selected is not None:
             print(f"{policy().prefix.lower()}-inference:", json.dumps({resource_id: _session_info(session)}), file=sys.stderr)
         return session
+
+    def _configured_backend_session(self, resource_id, model_bytes):
+        """Open the model on the backend named by ``{prefix}_BACKEND``, or None for ORT."""
+        from .._inference import configured_backend
+        from .._inference_backends import ModelSource
+
+        backend = configured_backend()
+        if backend is None:
+            return None
+        return backend.open(ModelSource.from_bytes(resource_id, model_bytes))
 
     def _ort_session(self, resource_id, model_bytes, provider, available, config):
         requested, compatibility_warning = provider
@@ -226,7 +238,7 @@ class OnnxSessionPool:
         sessions, self._sessions = self._sessions, {}
         with ExitStack() as stack:
             for session in sessions.values():
-                if isinstance(session, policy().session_type):
+                if isinstance(session, policy().session_type) or callable(getattr(session, "close", None)):
                     stack.callback(session.close)
 
 
