@@ -54,6 +54,16 @@ class ExecutionProviderSelectionTest(unittest.TestCase):
         )
         self.assertEqual(providers, ["CPUExecutionProvider"])
 
+    def test_cuda_request_prefers_cuda_over_other_installed_eps(self):
+        providers, _ = _deps.select_execution_providers(
+            ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"],
+            requested="cuda",
+        )
+        self.assertEqual(
+            providers[:2], ["CUDAExecutionProvider", "TensorrtExecutionProvider"]
+        )
+        self.assertEqual(providers[-1], "CPUExecutionProvider")
+
     def test_missing_cuda_when_gpu_requested_warns_and_falls_back(self):
         providers, warning = _deps.select_execution_providers(
             ["CPUExecutionProvider"],

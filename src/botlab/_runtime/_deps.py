@@ -51,6 +51,8 @@ def select_execution_providers(available, requested="auto"):
     is reported so it can be surfaced, not swallowed.
     """
     providers = auto_execution_providers(available)
+    if requested == "cuda" and "CUDAExecutionProvider" in providers:
+        providers = ["CUDAExecutionProvider", *(ep for ep in providers if ep != "CUDAExecutionProvider")]
     warning = None
     if requested == "cuda" and "CUDAExecutionProvider" not in providers:
         warning = (
