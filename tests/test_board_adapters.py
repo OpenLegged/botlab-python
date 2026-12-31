@@ -52,6 +52,22 @@ def test_model_adapter_selection_reuse_and_shutdown(monkeypatch, tmp_path):
         controller_inference_info()
 
 
+def test_policy_without_selection_keeps_unselected_models_on_cpu(monkeypatch, tmp_path):
+    """Installed accelerator EPs alone never opt a model into acceleration when a board policy is set."""
+    monkeypatch.setattr(_inference, "_policy", _inference.policy())
+    configure_inference(prefix="BOARD", selected=dict, open_selected=lambda model, entries: None,
+                        session_type=type(None))
+    model_path = tmp_path / "policy.onnx"
+    model_path.write_bytes(b"policy")
+    seen = []
+    pool = OnnxSessionPool(
+        session_factory=lambda data, providers: seen.append(providers) or object(),
+        available_providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    pool.get("id", str(model_path))
+    assert seen == [["CPUExecutionProvider"]]
+
+
 def test_gateway_on_websockets_13(monkeypatch):
     client = pytest.importorskip("websockets.sync.client")
     from botlab import _websocket

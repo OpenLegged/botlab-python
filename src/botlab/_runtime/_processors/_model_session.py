@@ -198,9 +198,12 @@ class OnnxSessionPool:
     def _ort_session(self, resource_id, model_bytes, provider, available, config):
         requested, compatibility_warning = provider
         if config["provider"] == "auto":
-            # Installed hardware alone must never opt a model into acceleration.
-            if requested == "cpu" or (requested != "cuda" and policy().open_selected is not None):
-                available = [p for p in available if p != "CUDAExecutionProvider"]
+            # Installed hardware alone must never opt a model into acceleration:
+            # with a board policy, only its verified selection may leave the CPU.
+            if requested == "cpu":
+                available = [p for p in available if p == "CPUExecutionProvider"]
+            elif requested != "cuda" and policy().open_selected is not None:
+                available = [p for p in available if p == "CPUExecutionProvider"]
             providers, selection_warning = _deps.select_execution_providers(available, requested)
             for warning in (compatibility_warning, selection_warning):
                 if warning:
