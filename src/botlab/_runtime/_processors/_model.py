@@ -1022,7 +1022,11 @@ class ModelProcessor(InferenceObservable):
                 self, runtime, recurrent_states, constant_inputs, input_array.size,
             )
         if binding.output_size != output_buffer.size:
-            output_buffer = np.zeros(binding.output_size, dtype=_FLOAT32_DTYPE)
+            raise ValueError(
+                f'[ModelProcessor] node {self._node_id} model {runtime.resource_id} '
+                f'output "{runtime.output_name}" expects {output_buffer.size} values, '
+                f'got {binding.output_size}'
+            )
         return self._run_bound(binding, input_array, output_buffer)
 
     def _run_bound(self, binding, input_array, output_buffer):
