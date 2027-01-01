@@ -66,6 +66,19 @@ def tensor_dims_from_metadata(metadata, label):
     return dims
 
 
+def validate_output_shape(shape, actual, input_shape, dims, label):
+    """Static axes and named axes shared with the input are known at bind time."""
+    if not shape:
+        return
+    symbols = {name: size for name, size in zip(input_shape or (), dims)
+               if isinstance(name, str) and name}
+    expected = [symbols.get(dim, dim) for dim in shape]
+    if len(expected) != len(actual) or any(
+        isinstance(dim, int) and dim != size for dim, size in zip(expected, actual)
+    ):
+        raise ValueError(f"{label} expects shape {expected}, got {list(actual)}")
+
+
 def input_tensor_dims_from_metadata(metadata, label, input_length):
     """Resolve the primary input shape for ``input_length`` flat values.
 
@@ -73,6 +86,8 @@ def input_tensor_dims_from_metadata(metadata, label, input_length):
     static shape must match exactly; one dynamic dim (or a leading dynamic
     pair) absorbs the remainder; anything more is ambiguous and fails.
     """
+    if input_length <= 0:
+        raise ValueError(f"[ModelProcessor] {label} requires a positive input length")
     shape = metadata.get("shape") if metadata and metadata.get("is_tensor") else None
     if not shape:
         return [1, input_length]
@@ -81,18 +96,17 @@ def input_tensor_dims_from_metadata(metadata, label, input_length):
     unknown_indices = []
     known_product = 1
     for index, dim in enumerate(shape):
-        if (
-            not isinstance(dim, bool)
-            and isinstance(dim, (int, float))
-            and math.isfinite(dim)
-            and dim > 0
-        ):
-            value = math.floor(dim)
-            dims.append(value)
-            known_product *= value
-            continue
-        dims.append(1)
-        unknown_indices.append(index)
+        if dim is None or isinstance(dim, str):
+            dims.append(1)
+            unknown_indices.append(index)
+        elif (type(dim) in (int, float) and 0 < dim <= 2**53 - 1
+              and float(dim).is_integer()):
+            dims.append(int(dim))
+            known_product *= int(dim)
+            if known_product > 2**53 - 1:
+                raise ValueError(f'[ModelProcessor] {label} invalid dimension "{dim}"')
+        else:
+            raise ValueError(f'[ModelProcessor] {label} invalid dimension "{dim}"')
 
     if not unknown_indices:
         if known_product != input_length:
@@ -104,7 +118,7 @@ def input_tensor_dims_from_metadata(metadata, label, input_length):
     if input_length % known_product != 0:
         raise ValueError(
             f"[ModelProcessor] {label} shape {_shape_text(shape)} cannot fit "
-            f"{input_length} input values"
+            f"{input_length} input values (expected a multiple of {known_product})"
         )
 
     remaining = input_length // known_product

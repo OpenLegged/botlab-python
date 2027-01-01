@@ -51,14 +51,16 @@ def cpu_session_pool():
     import onnxruntime as ort
 
     from botlab._runtime._processors import _model_session
+    from botlab._runtime._processors._ort_binding import bound_session
 
     def cpu_session(model_bytes, _providers):
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
-        return ort.InferenceSession(
+        session = ort.InferenceSession(
             model_bytes, sess_options=options, providers=["CPUExecutionProvider"]
         )
+        return bound_session(session)
 
     previous = _model_session._SHARED_SESSION_POOL
     _model_session._SHARED_SESSION_POOL = _model_session.OnnxSessionPool(

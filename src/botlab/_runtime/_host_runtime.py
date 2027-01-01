@@ -192,7 +192,7 @@ class PooledModelRuntime(InferenceObservable):
         import numpy as np
 
         from ._checks import checker
-        from ._processors._model import input_tensor_dims_from_metadata
+        from ._processors._model_spec import input_tensor_dims_from_metadata, validate_output_shape
 
         path = (
             self._path_resolver(source)
@@ -200,20 +200,37 @@ class PooledModelRuntime(InferenceObservable):
             else source
         )
         session = self._pool.get(resource_id, path)
-        array = np.asarray(values, dtype=np.float32)
+        array = np.asarray(values)
+        if array.ndim != 1 or array.dtype.kind not in "iuf":
+            raise ValueError(f'Model "{resource_id}" predict input must be a flat numeric array')
+        array = array.astype(np.float32, copy=False)
         inputs = session.get_inputs()
+        if len(inputs) != 1:
+            raise ValueError(f'Model "{resource_id}" predict() requires exactly one input')
         primary = inputs[0]
         metadata = {"is_tensor": True, "shape": list(primary.shape)}
         dims = input_tensor_dims_from_metadata(
-            metadata, f'input "{primary.name}"', int(array.size)
+            metadata, f'model "{resource_id}" input "{primary.name}"', int(array.size)
         )
         key = (session, tuple(dims))
         binding = self._bound.get(key)
         if binding is None:
             bound = session.bind({primary.name: tuple(dims)})
+            if bound.inputs[primary.name].shape != tuple(dims):
+                raise ValueError(f'Model "{resource_id}" input "{primary.name}" expects shape {dims}')
+            if bound.inputs[primary.name].dtype != np.float32:
+                raise ValueError(f'Model "{resource_id}" input "{primary.name}" must be float32')
             ports, checks, tensors = session.get_outputs(), [], []
+            if not ports:
+                raise ValueError(f'Model "{resource_id}" predict() requires an output')
             for port in ports:
                 value = bound.outputs[port.name]
+                if value.dtype.kind not in "biuf":
+                    raise ValueError(f'Model "{resource_id}" output "{port.name}" must be numeric')
+                validate_output_shape(
+                    getattr(port, "shape", None), value.shape, primary.shape, dims,
+                    f'Model "{resource_id}" output "{port.name}"',
+                )
                 # Each check reads its own tensor: the compiled one a contiguous float32
                 # array, NumPy's anything else (an integer or float64 output, a strided view).
                 flat = value.reshape(-1) if value.flags.c_contiguous else None
@@ -245,7 +262,11 @@ class PooledModelRuntime(InferenceObservable):
         if observers:
             # Copies: an observer may keep the arrays, and the buffers are written again.
             record = ({primary.name: buffer.copy()}, {name: value.copy() for name, value, _flat in tensors})
-        result = np.asarray(tensors[0][1], dtype=np.float32).ravel().tolist()
+        primary_output = tensors[0][1]
+        converted = np.asarray(primary_output, dtype=np.float32)
+        if converted is not primary_output and not np.isfinite(converted).all():
+            raise ValueError(f'Model "{resource_id}" output "{tensors[0][0]}" overflows float32')
+        result = converted.ravel().tolist()
         return resource_id, result, elapsed, record
 
     def publish(self, prediction):

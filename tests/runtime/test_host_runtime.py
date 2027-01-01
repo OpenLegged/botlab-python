@@ -1946,6 +1946,26 @@ class PooledModelBindingTest(unittest.TestCase):
 
         return _host_runtime.PooledModelRuntime(pool=Pool())
 
+    def test_predict_dynamic_width_and_validation(self):
+        class Session:
+            def get_inputs(self):
+                return [SimpleNamespace(name="obs", shape=["batch", 2])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="action", shape=["batch", 2])]
+
+            def bind(self, shapes):
+                buffer = np.zeros(shapes["obs"], np.float32)
+                return SimpleNamespace(inputs={"obs": buffer}, outputs={"action": buffer}, run=lambda: None)
+
+        runtime = self._runtime(Session())
+        for values in ([1, 2], [1, 2, 3, 4], [3, 4]):
+            self.assertEqual(asyncio.run(runtime.predict("actor", values)), values)
+        for values, error in (([1], "cannot fit"), ([1, float("inf")], "not finite"),
+                              (["1", "2"], "flat numeric"), ([[1, 2]], "flat numeric")):
+            with self.assertRaisesRegex(ValueError, error):
+                asyncio.run(runtime.predict("actor", values))
+
     def test_predict_binds_once_per_shape(self):
         class Input:
             name, shape = "input", [1, 2]

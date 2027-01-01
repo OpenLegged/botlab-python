@@ -43,6 +43,7 @@ from ._model_spec import (
     input_tensor_dims_from_metadata,
     tensor_dims_from_metadata,
     tensor_element_count,
+    validate_output_shape,
 )
 
 _FLOAT32_DTYPE = np.dtype(np.float32)
@@ -165,6 +166,21 @@ class _Binding:
         self.bound, self.resource_id = bound, resource_id
         self.input_name, self.output_name = runtime.input_name, runtime.output_name
         self.input_size, self.output_size = input_size, outputs[runtime.output_name].size
+        label = f'[ModelProcessor] node {node_id} model {resource_id} output "{runtime.output_name}"'
+        output_shape = runtime.output_metadata[0]["shape"]
+        input_axes = runtime.input_metadata[0]["shape"]
+        # Only inferred widths can follow a changing batch. Explicit action widths stay fixed.
+        expected = runtime.output_dim
+        if (processor._configured_output_dim is None and not processor._use_policy_bank
+                and input_axes and output_shape and isinstance(input_axes[0], str)
+                and input_axes[0] and output_shape[0] == input_axes[0]
+                and all(type(dim) is int and dim > 0 for dim in output_shape[1:])):
+            expected = input_shape[0] * tensor_element_count(output_shape[1:])
+        if self.output_size != expected:
+            raise ValueError(f"{label} expects {expected} values, got {self.output_size}")
+        validate_output_shape(
+            output_shape, outputs[runtime.output_name].shape, input_axes, input_shape, label,
+        )
         self.nonfinite = nonfinite()
 
         def view(array):
