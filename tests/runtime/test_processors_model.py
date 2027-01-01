@@ -360,7 +360,7 @@ class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", ["batch", 4])],
             outputs=[_FakeNodeArg("out", ["batch", 2])],
-            output_fn=lambda names, feeds: [feeds["obs"].ravel()[:2] * 0.5],
+            output_fn=lambda names, feeds: [feeds["obs"][:, :2] * 0.5],
         )
         processor = self.init_processor(session, [4])
         self.assertEqual(processor.output_buffers[0].size, 2)  # inferred from metadata
@@ -449,7 +449,7 @@ class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
         def roll(names, feeds):
             obs = feeds["obs"].ravel()
             state = feeds["state"].ravel()
-            return [obs + state, obs + state]
+            return [(obs + state)[None, :], obs + state]
 
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", ["batch", 2]), _FakeNodeArg("state", [2])],
@@ -541,7 +541,7 @@ class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
         def roll(names, feeds):
             obs = feeds["obs"].ravel()
             state = feeds["state"].ravel()
-            return [obs + state, obs + state]
+            return [(obs + state)[None, :], obs + state]
 
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", ["batch", 2]), _FakeNodeArg("state", [2])],
@@ -614,6 +614,16 @@ class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             processor.compute([np.zeros(2, np.float32)])
         self.assertIn('binds no numeric output "out"', str(ctx.exception))
+
+    def test_output_rejects_transposed_batch_with_same_element_count(self):
+        session = _FakeSession(
+            inputs=[_FakeNodeArg("obs", ["batch", 2])],
+            outputs=[_FakeNodeArg("out", ["batch", 2])],
+            output_fn=lambda names, feeds: [np.zeros((2, 1), np.float32)],
+        )
+        processor = self.init_processor(session, [2])
+        with self.assertRaisesRegex(ValueError, "expects shape"):
+            processor.compute([np.zeros(2, np.float32)])
 
     def test_output_buffer_rejects_unexpected_output_size(self):
         session = _FakeSession(
@@ -898,7 +908,7 @@ class TestModelProcessorFakes(_ProcessorHarness, unittest.TestCase):
         session = _FakeSession(
             inputs=[_FakeNodeArg("obs", ["batch", 2])],
             outputs=[_FakeNodeArg("latent", ["batch", "latent_dim"])],
-            output_fn=lambda names, feeds: [np.array([1.0, 2.0, 3.0], np.float32)],
+            output_fn=lambda names, feeds: [np.array([[1.0, 2.0, 3.0]], np.float32)],
         )
         path = self.attach(session)
         resource_id = f"dynamic-policy-{id(self)}"

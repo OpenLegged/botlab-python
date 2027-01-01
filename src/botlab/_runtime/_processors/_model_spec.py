@@ -66,6 +66,19 @@ def tensor_dims_from_metadata(metadata, label):
     return dims
 
 
+def validate_output_shape(shape, actual, input_shape, dims, label):
+    """Static axes and named axes shared with the input are known at bind time."""
+    if not shape:
+        return
+    symbols = {name: size for name, size in zip(input_shape or (), dims)
+               if isinstance(name, str) and name}
+    expected = [symbols.get(dim, dim) for dim in shape]
+    if len(expected) != len(actual) or any(
+        isinstance(dim, int) and dim != size for dim, size in zip(expected, actual)
+    ):
+        raise ValueError(f"{label} expects shape {expected}, got {list(actual)}")
+
+
 def input_tensor_dims_from_metadata(metadata, label, input_length):
     """Resolve the primary input shape for ``input_length`` flat values.
 

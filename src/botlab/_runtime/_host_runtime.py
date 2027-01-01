@@ -192,7 +192,7 @@ class PooledModelRuntime(InferenceObservable):
         import numpy as np
 
         from ._checks import checker
-        from ._processors._model import input_tensor_dims_from_metadata
+        from ._processors._model_spec import input_tensor_dims_from_metadata, validate_output_shape
 
         path = (
             self._path_resolver(source)
@@ -227,15 +227,10 @@ class PooledModelRuntime(InferenceObservable):
                 value = bound.outputs[port.name]
                 if value.dtype.kind not in "biuf":
                     raise ValueError(f'Model "{resource_id}" output "{port.name}" must be numeric')
-                shape = getattr(port, "shape", None)
-                if shape and (len(shape) != value.ndim or any(
-                    isinstance(dim, int) and dim != actual
-                    for dim, actual in zip(shape, value.shape)
-                )):
-                    raise ValueError(
-                        f'Model "{resource_id}" output "{port.name}" expects shape {shape}, '
-                        f'got {value.shape}'
-                    )
+                validate_output_shape(
+                    getattr(port, "shape", None), value.shape, primary.shape, dims,
+                    f'Model "{resource_id}" output "{port.name}"',
+                )
                 # Each check reads its own tensor: the compiled one a contiguous float32
                 # array, NumPy's anything else (an integer or float64 output, a strided view).
                 flat = value.reshape(-1) if value.flags.c_contiguous else None
